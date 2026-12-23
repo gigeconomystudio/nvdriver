@@ -371,6 +371,9 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
+        // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
+        0x2080_8536 => Some(24_532),
+        0x2080_a0f1 => Some(9_216),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
         0x2081_0108 => Some(1_376),
