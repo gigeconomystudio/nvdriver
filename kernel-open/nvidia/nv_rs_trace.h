@@ -3,7 +3,7 @@
  * Tracepoints of nvidia_rs, nvidia_rs_modeset and nvidia_rs_drm (system "nvidia_rs").
  * Defined once, in nvidia_rs.ko (nv_rs_trace.c); the sibling modules and the Rust core reach
  * them through the plain-C emitters in common/nv_rs_trace_emit.h. Record with
- * `trace-cmd record -e nvidia_rs` (docs/TRACING.md).
+ * `trace-cmd record -e nvidia_rs`.
  */
 #undef TRACE_SYSTEM
 #define TRACE_SYSTEM nvidia_rs
