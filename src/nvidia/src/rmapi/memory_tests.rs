@@ -1559,6 +1559,8 @@ fn vulkan_heap_allocation_cost_by_live_count() {
     const LIVE: usize = 4000;
     const BLOCK: usize = 500;
     let (mut node, who, client) = tu104_node_with::<0>();
+    // time what the driver does, not the tests' check of the occupied extents it keeps
+    node.classes.memory.check_space_unions = false;
     let mut os = Recorder {
         page_tables: true,
         ..Default::default()
@@ -1693,6 +1695,8 @@ fn vulkan_sparse_mix_cost_by_live_count() {
     const LIVE: usize = 4000;
     const BLOCK: usize = 500;
     let (mut node, who, client) = tu104_node_with::<0>();
+    // time what the driver does, not the tests' check of the occupied extents it keeps
+    node.classes.memory.check_space_unions = false;
     let mut os = Recorder {
         page_tables: true,
         ..Default::default()
