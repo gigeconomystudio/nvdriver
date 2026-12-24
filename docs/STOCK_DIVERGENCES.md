@@ -1986,8 +1986,9 @@ a new entry starts at SD-26.
 - **nvdriver:** on the GSP-RM route `vaRangeLo` for `hVASpace` 0 is 1 MiB, except on a device that has had a
   `0x801812` that may have applied (GSP-RM accepted it, or its outcome was lost after the request was posted) and
   on a duplicate of such a device made afterwards: there GSP-RM's answer stays. GSP-RM starts a space made without
-  a base at 64 MiB, so when the default was set from a 0x90f1 made without `vaBase`, ours says 64 MiB where stock
-  says 1 MiB. A device that shares (`hClientShare`) another client's device whose default was set, and a duplicate
+  a base at 64 MiB, so when the default was set from a 0x90f1 made without `vaBase` and without
+  `NV_VASPACE_ALLOCATION_FLAGS_ALLOW_ZERO_ADDRESS`, ours says 64 MiB where stock says 1 MiB (with that flag stock
+  starts the space at 0, `gpu_vaspace.c:1029`; GSP-RM's answer for that case is not established). A device that shares (`hClientShare`) another client's device whose default was set, and a duplicate
   made before a set through its source (or the source after a set through the duplicate), is answered 1 MiB.
 - **Why:** the kernel side does not follow which 0x90f1 a `0x801812` names, share chains, or which mirrors are
   duplicates of one device, on this route.
