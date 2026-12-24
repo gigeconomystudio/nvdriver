@@ -6689,8 +6689,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             },
         );
-        // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
-        // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
+        // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`), stock
+        // divergence SD-109: when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
         // fall back to the matching uncompressed Turing+ kind, clear the granted compression
         // and ZBC flags in `reply`, and scrub with the uncompressed kind.
         // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
