@@ -945,6 +945,15 @@ void fixture_tlb_invalidate_stuck(bool stuck)
         }
     }
 }
+/* Whether the register at `offset` was read or written since the window was last switched on. */
+bool fixture_gsp_reg_touched(u64 offset);
+bool fixture_gsp_reg_touched(u64 offset)
+{
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] == offset)
+            return true;
+    return false;
+}
 static u32 *gsp_reg(u64 offset)
 {
     for (unsigned i = 0; i < gsp_reg_count; i++)
