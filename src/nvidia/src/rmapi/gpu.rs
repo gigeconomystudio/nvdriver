@@ -8959,6 +8959,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         handle: u32,
         mut f: impl FnMut(&DmaMapRecord),
     ) {
+        // the indexes answer whether a record names the handle, so a free with none left (the usual case: the maps
+        // went first) does not scan every record; client 0 is not indexed
+        if client != 0 && !self.dma_maps_active_may_ref(client, handle) {
+            return;
+        }
         for rec in self.dma_maps.iter().flatten() {
             if !rec.pending_cleanup
                 && rec.client == client
@@ -16773,6 +16778,51 @@ mod lowest_indexed_slot_tests {
         classes.cancel_dma_map(1, 0x10, 0x80_0000);
         assert_eq!(slot_of(&classes, 0x3000), None);
         assert_eq!(slot_of(&classes, 0x4000), newer);
+    }
+
+    /// The records of a handle are the live ones that name it as DMA object, memory or resolved memory.
+    #[test]
+    fn the_dma_maps_of_a_handle_name_it() {
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        let rec = DmaMapRecord {
+            client: 1,
+            dma: 0x10,
+            memory: 0x20,
+            resolved_mem: 0x30,
+            gpu: 1,
+            space_pdb: 0x1000,
+            space_id: 1,
+            va: 0x20_0000,
+            size: 0x1_0000,
+            phys_gpu: 1,
+            phys_size: 0x1_0000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+        };
+        let vas_of = |classes: &GpuClasses<0>, client: u32, handle: u32| {
+            let mut vas = std::vec::Vec::new();
+            classes.for_each_dma_map_for_handle(client, handle, |r| vas.push(r.va));
+            vas
+        };
+        assert_eq!(classes.record_dma_map(rec), Ok(None));
+        let second = DmaMapRecord {
+            dma: 0x11,
+            va: 0x40_0000,
+            ..rec
+        };
+        assert_eq!(classes.record_dma_map(second), Ok(None));
+        assert_eq!(vas_of(&classes, 1, 0x10), [0x20_0000]);
+        assert_eq!(vas_of(&classes, 1, 0x20), [0x20_0000, 0x40_0000]);
+        assert_eq!(vas_of(&classes, 1, 0x30), [0x20_0000, 0x40_0000]);
+        assert!(vas_of(&classes, 1, 0x40).is_empty());
+        assert!(vas_of(&classes, 2, 0x10).is_empty());
+        let found = classes.find_dma_map(1, 0x10, 0x20, 0x20_0000).unwrap();
+        assert!(classes.demote_dma_map_pending(&found, found.size, true));
+        assert!(vas_of(&classes, 1, 0x10).is_empty());
+        assert_eq!(vas_of(&classes, 1, 0x20), [0x40_0000]);
     }
 
     #[test]
