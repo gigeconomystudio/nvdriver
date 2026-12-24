@@ -943,19 +943,19 @@ impl<A: RmAlloc> VirtCacheSlot<A> {
 }
 
 /// Number of [`SpaceUnionSlot`]s: the address spaces allocated in at the same time.
-const SPACE_UNION_SLOTS: usize = 4;
+const SPACE_UNION_SLOTS: usize = 8;
 
-/// The address space whose occupied extents a [`SpaceUnionSlot`] holds: what
-/// [`Table::virtual_alloc_reserved_indexed_for_geom`] collects for it, without the reserved ranges it is given. That is
-/// the objects and reserving mappings [`Table::collect_matching_virtual_extents_indexed`] takes and, with
-/// `with_dma_maps`, the DMA maps of the space (`gpu::GpuClasses` reports them through
-/// [`Table::space_unions_on_dma_map`]).
+/// The address space whose occupied extents a [`SpaceUnionSlot`] holds: with `with_objects`, what
+/// [`Table::virtual_alloc_reserved_indexed_for_geom`] collects for it without the reserved ranges it is given, the
+/// objects and reserving mappings [`Table::collect_matching_virtual_extents_indexed`] takes; with `with_dma_maps`, the
+/// DMA maps of the space (`gpu::GpuClasses` reports them through [`Table::space_unions_on_dma_map`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SpaceQuery {
     gpu: u32,
     explicit_new: bool,
     space_pdb: u64,
     space_id: u64,
+    with_objects: bool,
     with_dma_maps: bool,
 }
 
@@ -965,6 +965,7 @@ impl SpaceQuery {
         explicit_new: false,
         space_pdb: 0,
         space_id: 0,
+        with_objects: false,
         with_dma_maps: false,
     };
 
@@ -978,7 +979,7 @@ impl SpaceQuery {
     /// the union of the index chains it walks for this query and of the conditions it puts on each. The tests check
     /// every cached answer against a fresh collection.
     fn takes_stamp(self, st: VirtRootStamp) -> bool {
-        if !(st.stamped && st.valid && st.gpu == self.gpu) {
+        if !(self.with_objects && st.stamped && st.valid && st.gpu == self.gpu) {
             return false;
         }
         let (pdb, sid) = (self.space_pdb, self.space_id);
@@ -1031,6 +1032,12 @@ fn virt_object_extent(backing: &Backing) -> Option<(Extent, bool)> {
         Backing::QuarantinedVirtual { range, .. } => Some((range, true)),
         _ => None,
     }
+}
+
+/// Whether one of `merged` (sorted, disjoint) meets `[base, last]`.
+fn extents_meet(merged: &[Extent], base: u64, last: u64) -> bool {
+    let i = merged.partition_point(|e| e.last < base);
+    merged.get(i).is_some_and(|e| e.base <= last)
 }
 
 /// Whether two of the extents, sorted by base, overlap.
@@ -3701,6 +3708,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over live (`handle != 0`) `FLAG_SPARSE` ranged virtual objects.
     sparse_virt_index: HandleIndex<A>,
     sparse_virt_live: usize,
+    /// Live `Backing::QuarantinedVirtual` objects.
+    quarantined_live: usize,
     /// O(1) chained hash index over stamped `reserves_va` `dma_mappings` with `space_id != 0`.
     dma_va_by_sid: HandleIndex<A>,
     dma_va_sid_live: usize,
@@ -3909,6 +3918,7 @@ impl<A: RmAlloc> Table<A> {
             virt_zero_sid_live: 0,
             sparse_virt_index: HandleIndex::new(),
             sparse_virt_live: 0,
+            quarantined_live: 0,
             dma_va_by_sid: HandleIndex::new(),
             dma_va_sid_live: 0,
             dma_va_by_pdb: HandleIndex::new(),
@@ -6863,6 +6873,7 @@ impl<A: RmAlloc> Table<A> {
             explicit_new,
             space_pdb,
             space_id,
+            with_objects: true,
             with_dma_maps: false,
         };
         let query = cached.map(|with_dma_maps| SpaceQuery {
@@ -6926,6 +6937,69 @@ impl<A: RmAlloc> Table<A> {
             turing_plus,
             geom,
         )
+    }
+
+    /// Whether `[va, end)` may meet a DMA map of the address space `(gpu, space_pdb, space_id)`: `false` only when
+    /// their kept extents show it meets none. `collect` pushes the extents of those maps when they are not kept (what
+    /// [`Self::space_unions_on_dma_map`] is told about the space).
+    pub(crate) fn dma_maps_may_meet(
+        &mut self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+        collect: impl FnOnce(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> bool {
+        if va >= end {
+            return false;
+        }
+        let query = SpaceQuery {
+            gpu,
+            explicit_new: false,
+            space_pdb,
+            space_id,
+            with_objects: false,
+            with_dma_maps: true,
+        };
+        let hit = self.space_union_slot(query);
+        let len = match hit {
+            Some(slot) if !self.checks_space_unions() => {
+                let union = &self.space_unions[slot];
+                return extents_meet(&union.extents.as_slice()[..union.len], va, end - 1);
+            }
+            _ => {
+                self.scratch.clear();
+                let scratch = &mut self.scratch;
+                if !collect(&mut |ext| scratch.try_push(ext)) {
+                    return true;
+                }
+                sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+                let aliased = sorted_extents_alias(self.scratch.as_slice());
+                let len = merge_sorted_extents(self.scratch.as_mut_slice());
+                match hit {
+                    #[cfg(test)]
+                    Some(slot) => {
+                        self.space_union_checks += 1;
+                        let union = &self.space_unions[slot];
+                        assert_eq!(
+                            &union.extents.as_slice()[..union.len],
+                            &self.scratch.as_slice()[..len],
+                            "the DMA maps kept for gpu {gpu}, pdb {space_pdb:#x}, space id {space_id}",
+                        );
+                    }
+                    _ => space_union_fill(
+                        &mut self.space_unions,
+                        self.space_union_tick,
+                        query,
+                        aliased,
+                        &self.scratch.as_slice()[..len],
+                    ),
+                }
+                len
+            }
+        };
+        extents_meet(&self.scratch.as_slice()[..len], va, end - 1)
     }
 
     #[inline(always)]
@@ -7525,6 +7599,7 @@ impl<A: RmAlloc> Table<A> {
                 space_id,
                 ..
             } => {
+                self.quarantined_live += 1;
                 self.set_virt_object_stamp(
                     slot,
                     VirtRootStamp::resolved(object.gpu, false, space_pdb, space_id),
@@ -7540,6 +7615,9 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn unlink_virt_object_slot(&mut self, slot: usize, removed: &Object) {
+        if matches!(removed.backing, Backing::QuarantinedVirtual { .. }) {
+            self.quarantined_live = self.quarantined_live.saturating_sub(1);
+        }
         if let Backing::Virtual {
             range: Some(ext),
             sparse: true,
@@ -7562,6 +7640,10 @@ impl<A: RmAlloc> Table<A> {
     }
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
+    }
+    /// Whether a quarantined virtual range is live.
+    pub(crate) fn has_quarantined(&self) -> bool {
+        self.quarantined_live != 0
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
@@ -8760,8 +8842,10 @@ mod tests {
         tables[1].check_space_unions = false;
         let mut objects = std::vec::Vec::new();
         let mut mappings = std::vec::Vec::new();
+        // DMA maps the test keeps for `dma_maps_may_meet`: `(gpu, space_pdb, space_id, extent)`
+        let mut dma_maps: std::vec::Vec<(u32, u64, u64, Extent)> = std::vec::Vec::new();
         let mut next_handle = 0x100u32;
-        let mut placed = 0usize;
+        let (mut placed, mut met) = (0usize, 0usize);
         for step in 0..8000 {
             match random(13) {
                 0 | 1 => {
@@ -8868,6 +8952,60 @@ mod tests {
                         t.set_dma_mapping_stamp(slot, st);
                     }
                 }
+                8 => {
+                    let st = stamp(&mut random);
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let map = (gpu, pdb, sid, range(&mut random));
+                    dma_maps.push(map);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, true, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                9 if !dma_maps.is_empty() && random(3) == 0 => {
+                    let map = dma_maps.swap_remove(random(dma_maps.len() as u64) as usize);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, false, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                10 => {
+                    // whether a range meets a DMA map of its space, mostly in one space
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        let st = stamp(&mut random);
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let ext = range(&mut random);
+                    let ext = Extent {
+                        base: ext.base + random(2) * 0x8000,
+                        last: ext.last - random(2) * 0x7fff,
+                    };
+                    let of_space =
+                        |&&(g, p, i, _): &&(u32, u64, u64, Extent)| (g, p, i) == (gpu, pdb, sid);
+                    let expected = dma_maps
+                        .iter()
+                        .filter(of_space)
+                        .any(|m| m.3.base <= ext.last && m.3.last >= ext.base);
+                    for t in &mut tables {
+                        let got =
+                            t.dma_maps_may_meet(gpu, pdb, sid, ext.base, ext.last + 1, |push| {
+                                dma_maps.iter().filter(of_space).all(|m| push(m.3))
+                            });
+                        assert_eq!(
+                            got, expected,
+                            "step {step}: {ext:x?} meets a DMA map of its space"
+                        );
+                    }
+                    met += expected as usize;
+                }
                 _ => {
                     // mostly the same three spaces, so their extents stay kept; one of them (a new space by id alone)
                     // does not take quarantined ranges
@@ -8904,7 +9042,39 @@ mod tests {
             "{} checks",
             tables[0].space_union_checks
         );
-        assert!(placed > 500, "{placed} placed");
+        assert!(placed > 500 && met > 100, "{placed} placed, {met} met");
+    }
+
+    /// `extents_meet` on a merged list: a range meets an extent that shares one byte with it.
+    #[test]
+    fn a_range_meets_the_merged_extents_it_shares_a_byte_with() {
+        let merged = [
+            Extent {
+                base: 0x1000,
+                last: 0x1fff,
+            },
+            Extent {
+                base: 0x4000,
+                last: 0x4fff,
+            },
+        ];
+        for (base, last, meets) in [
+            (0, 0xfff, false),
+            (0, 0x1000, true),
+            (0x1fff, 0x3fff, true),
+            (0x2000, 0x3fff, false),
+            (0x2000, 0x4000, true),
+            (0x4fff, 0x5000, true),
+            (0x5000, u64::MAX, false),
+            (0, u64::MAX, true),
+        ] {
+            assert_eq!(
+                extents_meet(&merged, base, last),
+                meets,
+                "{base:#x}..={last:#x}"
+            );
+        }
+        assert!(!extents_meet(&[], 0, u64::MAX));
     }
 
     #[test]
