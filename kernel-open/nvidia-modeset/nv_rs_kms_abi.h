@@ -207,6 +207,7 @@ struct nv_rs_kms_memory {
 	u32 rm_ctxdma_handle;
 	u64 sysmem_pin_token;
 	struct page **pages;
+	u32 cpu_cache;        /* CPU mappings of pages[]: 0 cached, 1 uncached, 2 write-combined */
 	void *kmap_addr;
 	u32 refcount;
 };

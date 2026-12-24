@@ -474,6 +474,26 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
 
+## Channel preemption
+
+### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
+
+- **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
+  it services the pending interrupts (`_nv037739rm`).
+- **nvdriver**: waits 100 ms (`PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads status registers.
+- **Why**: the wait holds the RM node lock. That lock also holds off the fault and recovery workers, so a hung group
+  must reach the caller's recovery soon. A teardown waits one or more times for each channel, and the total has to stay
+  under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
+- **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
+  interrupts in the wait.
+- **Suspect it when**: a shader or compute kernel that runs longer than 100 ms is on the GPU, and `0xa06c0105`
+  (`NVA06C_CTRL_CMD_PREEMPT`) or the destroy of a UVM copy-engine channel returns `TIMEOUT` (0x65). `EVICT_CTX` returns OK
+  after a timeout and leaves its target channel disabled: the sign is a channel that no longer runs. A channel free
+  returns nothing: the sign is an engine recovery that stops the work of another channel
+  of the group, or GPU memory of the freed channel that stays in use until the next schedule on its runlist.
+- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
+- **Status**: Open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, not OK
@@ -708,6 +728,26 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
 - **Status:** open.
 
+### SD-98: teardown stops the display FE by clearing the instance memory pointer, and the next session writes it back
+- **Stock:** RM writes the display instance memory pointer (FE `0x610010` enable and aperture, `0x610014` address >> 16)
+  once, at GPU state init, through `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (620.85.02
+  `disp_inst_mem.c:362-399`, `instmemStateInitLocked`); it is not written on a channel allocation. nvidia-modeset
+  never touches the FE: it frees its channels through RM.
+- **nvdriver:** when the last NVKMS client of a GPU closes, teardown clears both registers before it detaches the
+  channels from their push buffers (#1181), and keeps the values it read per GPU. The next display session on that GPU
+  writes them back, address first, before its first RM object, but only while both registers still read 0.
+- **Why:** the clearing keeps the FE from polling channel memory that is being freed, so the next driver can allocate
+  its core channel (on TU106 stock's core channel alloc failed with `NV_ERR_TIMEOUT` after a session that scanned
+  out). Without the write-back every later session in the same load fails: `[O]` on an RTX 3090 the new core channel
+  stopped at GET `0x50` of PUT 200 ("core channel init did not complete", no windows, ALLOC_DEVICE `-EIO`).
+- **Stock's likely reason:** RM owns the register for the GPU's lifetime and nothing else writes it.
+- **Suspect it when:** a display session after the first one in a load logs "core channel init did not complete", or
+  "display instance memory pointer restored" is followed by display faults (the kept pointer no longer matches RM's
+  instance memory, for example after a GPU reinit that left both registers 0).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_put_device_locked`, `kms_save_disp_instmem`,
+  `kms_restore_disp_instmem`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
@@ -724,6 +764,16 @@ a new entry starts at SD-26.
 - **Suspect it when:** not expected to matter.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`,
   `nv_rs_ioctl_syncobj_get_syncfd`).
+- **Status:** open.
+
+### SD-95: another device's DMA-BUF attach fails for memory without system pages
+- **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
+  succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
+- **nvdriver:** `nv_rs_gem_pin` refuses the attach. An import by the same device does not attach and still works.
+- **Why:** i915 imports without mapping, so the failure otherwise comes from the importer's later GPU work.
+- **Stock's likely reason:** none known.
+- **Suspect it when:** another driver cannot import a video memory DMA-BUF that it never maps.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_gem_pin`).
 - **Status:** open.
 
 ### SD-89: a head is detached with two updates, the window first
