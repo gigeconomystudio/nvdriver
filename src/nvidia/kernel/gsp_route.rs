@@ -3056,6 +3056,23 @@ pub(crate) fn pre(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    pre_for_file(node, engine, owner, owner, control_node, escape, top, params, nested)
+}
+
+/// [`pre`] for an ioctl of the file `file_owner` (the issuing fd, which may be registered to `owner`'s control
+/// file): the R620 reply translations follow that file's own negotiation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pre_for_file(
+    node: &mut Node,
+    engine: &mut dyn Engine,
+    owner: u64,
+    file_owner: u64,
+    control_node: bool,
+    escape: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> Option<i32> {
     clear_pre_unmapped_dma();
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
@@ -4277,7 +4294,7 @@ pub(crate) fn pre(
         return Some(0);
     }
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, m.class, cmd, top, params) else {
-        r620_reply_on_580(node, owner, g, m.class, cmd, top, params);
+        r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
         return Some(0);
     };
     if try_get_info_cached(g, m.class, cmd, params) {
@@ -4669,16 +4686,19 @@ pub(crate) fn pre(
         }
     }
     wr(top, 28, 0);
-    r620_reply_on_580(node, owner, g, m.class, cmd, top, params);
+    r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
     Some(0)
 }
 
 /// A reply of 580 GSP-RM (cached or fresh, cache entries keep the 580 answer) to a control whose
 /// answer 620 GSP-RM computes differently, rewritten for a caller that negotiated R620 or later.
 /// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-126); a failed control is
-/// left alone.
+/// left alone. The version is the issuing file's explicit negotiation (`file_owner` first, then a registered
+/// target `owner`), never the driver's advertised one, so an unnegotiated caller keeps the 580 answer.
+#[allow(clippy::too_many_arguments)]
 fn r620_reply_on_580(
     node: &Node,
+    file_owner: u64,
     owner: u64,
     g: &Ga10xGpu,
     class: u32,
@@ -4686,7 +4706,7 @@ fn r620_reply_on_580(
     top: &[u8],
     params: &mut [u8],
 ) {
-    let r620_caller = || node.negotiated_major(owner).is_some_and(|major| major >= 620);
+    let r620_caller = || node.userspace_from_r620_for(file_owner, owner);
     rewrite_r620_reply_on_580(r620_caller, g.gmc(), class, cmd, top, params);
 }
 
