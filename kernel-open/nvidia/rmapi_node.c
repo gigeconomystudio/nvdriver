@@ -1229,7 +1229,6 @@ static inline void nv_rs_rmapi_fast_nonstall_reset(void) {}
 #endif
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
-static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
 /*
@@ -1511,6 +1510,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
         .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
+        .grdma_pci_topo_check_override = nv_rs_dmabuf_topo_check_override(),
     };
 
     (void)v;
@@ -3839,7 +3839,6 @@ u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_base_out);
 u32 nv_rs_rmapi_os_page_dma_peek_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
-void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
@@ -11137,14 +11136,6 @@ void nv_rs_current_comm(u8 *out, size_t len)
     rcu_read_unlock();
 }
 
-/* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
- * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
- * mapping, which these nodes do not have. Counted, nothing else. */
-void nv_rs_rmapi_os_flush_gpu_cache(void)
-{
-    nv_rs_rmapi_gpu_cache_flushes++;
-}
-
 /* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
  * `/dev/nvidiactl` file it refers to, or 0 if invalid or not a control node file.
  * Caller holds nv_rs_rmapi_lock, preventing concurrent release of that owner. */
@@ -11172,6 +11163,21 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 {
     return nv_rs_rmapi_fd_owner(descriptor, true);
+}
+
+/* Owner token of a retained `/dev/nvidiactl` export file, or 0 when `filp` is not one.
+ * The caller already holds a reference, so this does not fget. */
+u64 nv_rs_rmapi_os_file_owner(struct file *filp);
+u64 nv_rs_rmapi_os_file_owner(struct file *filp)
+{
+    struct nv_rs_rmapi_file *context;
+
+    if (!filp)
+        return 0;
+    context = filp->private_data;
+    if (filp->f_op == &nv_rs_rmapi_operations && context && context->gpu < 0)
+        return context->owner;
+    return 0;
 }
 
 /* The init-namespace TGID `pid` as the calling task's PID namespace sees it
@@ -12836,10 +12842,15 @@ static void nv_rs_rmapi_bar1_publish_state(u32 gpu_id, bool runtime_live, u64 st
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_dyn_bar1_lock);
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
-    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock: revoke any raw BAR1 dma-buf
-     * exported before activation that extends beyond the verified static BAR1 ceiling. */
+    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock (importers take the latter to
+     * unmap): revoke any dma-buf exported before activation that extends beyond the verified
+     * static BAR1 ceiling, then drop the pins of those that hold video memory. */
     if (pdev) {
-        nv_rs_dmabuf_revoke_raw_bar1_above(pdev, static_end);
+        nv_rs_dmabuf_revoke_bar1_above(pdev, static_end);
+        nv_rs_dmabuf_flush_unpins();
+        nv_rs_rmapi_lock_acquire();
+        nv_rs_dmabuf_drop_pdev_pins(pdev);
+        mutex_unlock(&nv_rs_rmapi_lock);
         pci_dev_put(pdev);
     }
 }
