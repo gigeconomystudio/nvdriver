@@ -1681,7 +1681,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
   (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
 
-### SD-126: R620 userspace on 580 GSP-RM is told the 620 ZBC depth table size, not the firmware's own
+### SD-127: R620 userspace on 580 GSP-RM is told the 620 ZBC depth table size, not the firmware's own
 - **Stock:** 620.85.02 CPU-RM forwards `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`0x9096_0106`, ROUTE_TO_PHYSICAL)
   to 620 GSP-RM, whose handler answers DEPTH from a per-chip size HAL (3 on every variant that is not the 0 stub, so `(1, 2)`) and an
   unknown table type with `(0, 0)` (`gsp_ga10x.bin` 620.85.02, ZbcApi export table). A GA102 capture shows

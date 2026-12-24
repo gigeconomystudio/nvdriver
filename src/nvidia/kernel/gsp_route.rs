@@ -4675,7 +4675,7 @@ pub(crate) fn pre(
 
 /// A reply of 580 GSP-RM (cached or fresh, cache entries keep the 580 answer) to a control whose
 /// answer 620 GSP-RM computes differently, rewritten for a caller that negotiated R620 or later.
-/// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-126); a failed control is
+/// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-127); a failed control is
 /// left alone.
 fn r620_reply_on_580(
     node: &Node,
