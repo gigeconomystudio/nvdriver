@@ -377,8 +377,14 @@ a new entry starts at SD-26.
   and that frees every sub-level whose counts reached zero and writes the parent entry invalid (or sparse). A table
   that holds nothing does not outlive the operation that emptied it.
 - **nvdriver:** keeps no counts (it reads the tables back instead). `unsparsify_range`, which frees a sparse reservation,
-  frees a PD0 table and the Big and Small page tables under it, and clears the 512 MiB entry, only when the range covers
-  the whole 512 MiB region and every one of those tables is in the VA space's list. Every other table stays until the
+  frees tables only in a 512 MiB region the range covers whole, under a PD0 table in the VA space's list:
+  - Each slot whose Big and Small page tables are in the list is cleared and those tables are freed. A slot that points
+    to a table outside the list keeps it and is unmapped as before.
+  - When every slot was freed that way, the PD0 table is freed too and the 512 MiB entry cleared. One kept slot keeps
+    the PD0 table and the entry.
+
+  The freed tables stay allocated until the caller has flushed FB and invalidated the TLB
+  (`retire_detached_tables`); when that fails they go back to the VA space's list. Every other table stays until the
   VA space is destroyed: one emptied by an unmap, one under a region the free only partly covers, and one that is not
   in the list.
 - **Why:** freeing a table any other time needs to know it is empty. Without counts that means reading all its
@@ -387,7 +393,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** kernel-side video memory (`kernel-side video memory: peak, in use at teardown` at unload)
   grows with a workload that maps and unmaps without freeing its reservations, or a sparse reservation or free over
   a region that was mapped before is much slower than over a fresh one.
-- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`unsparsify_range`, `release_slot`, `release_vas_page`).
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`unsparsify_range`, `release_slot`, `detach_vas_page`,
+  `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
 - **Status:** open.
 
 ## UVM
