@@ -2394,7 +2394,8 @@ impl Ga10xMem {
     /// Settles the tables [`Self::unsparsify_range`] detached from `root`, after its caller flushed FB and invalidated
     /// the TLB (`invalidated`: both succeeded). Then every detached table of `root` is freed: the invalidation also drops
     /// any reference an earlier failed one left. Otherwise the GPU may still hold their addresses, so they stay detached
-    /// until a later call that succeeds, or until the VA space is freed under its own retirement rule (`vas_release`).
+    /// until a later call here that follows a successful invalidation (a sparse free or unmap; DMA map and unmap
+    /// through `sync_dma_vas` invalidate without calling this), or until the VA space is freed (`vas_release`).
     #[inline(never)]
     pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
         if !invalidated {

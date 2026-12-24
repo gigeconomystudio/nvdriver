@@ -384,8 +384,10 @@ a new entry starts at SD-26.
     the PD0 table and the entry.
 
   The freed tables stay allocated until the caller has flushed FB and invalidated the TLB
-  (`retire_detached_tables`); when that fails they stay allocated until a later invalidation of the same VA space
-  succeeds, or until the VA space is freed. Every other table stays until the
+  (`retire_detached_tables`); when that fails they stay allocated until a later sparse free or unmap of the same VA
+  space flushes and invalidates successfully and calls `retire_detached_tables`, or until the VA space is freed.
+  Other paths that flush and invalidate (DMA map and unmap through `sync_dma_vas`) do not retire them, so after a
+  failed invalidation the detached tables count as retained video memory until one of those. Every other table stays until the
   VA space is destroyed: one emptied by an unmap, one under a region the free only partly covers, and one that is not
   in the list.
 - **Why:** freeing a table any other time needs to know it is empty. Without counts that means reading all its
