@@ -649,18 +649,78 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     heapsort_by_key(extents, |extent| extent.base);
 }
 
-/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
-/// the same base (any sort gives it the same extents). A natural merge sort through `buf`: O(n) when the extents come
-/// in a few ascending or descending runs, as the extents of one VA space do (each index yields its own in insertion
-/// order), and O(n log n) at worst. [`sort_extents_by_base`]'s heapsort is O(n log n) on every input, and running it
-/// on each allocation of an address space made every allocation cost O(n log n) in the live ones. When `buf` cannot
-/// grow to `extents.len()` the heapsort runs instead, with the same merged result.
-fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<Extent, A>) {
+/// Most monotone lanes [`sort_extents_for_merge`] deals its input into before it leaves the sort to the heapsort. The
+/// lanes (16 bytes each) are zeroed with stores the compiler keeps inline: past 128 bytes it calls `memset`, which the
+/// kernel object must not.
+const SORT_LANES: usize = 6;
+
+/// One lane of [`sort_extents_for_merge`]: the extents dealt to it so far keep their order and are monotone in `base`.
+#[derive(Clone, Copy)]
+struct SortLane {
+    /// Base of the last extent dealt to it.
+    last: u64,
+    len: u32,
+    /// 0 while it holds one extent, then 1 (non-decreasing) or -1 (non-increasing).
+    dir: i8,
+}
+
+impl SortLane {
+    const EMPTY: Self = Self {
+        last: 0,
+        len: 0,
+        dir: 0,
+    };
+}
+
+/// Deals the extent at `base` to the first of `lanes[..*used]` it keeps monotone, or to a new lane: its index, or
+/// `None` when all [`SORT_LANES`] are taken and none fits.
+#[inline(always)]
+fn deal_extent(lanes: &mut [SortLane; SORT_LANES], used: &mut usize, base: u64) -> Option<usize> {
+    for (i, lane) in lanes[..*used].iter_mut().enumerate() {
+        let fits = match lane.dir {
+            0 => true,
+            1 => base >= lane.last,
+            _ => base <= lane.last,
+        };
+        if fits {
+            if lane.dir == 0 {
+                lane.dir = if base >= lane.last { 1 } else { -1 };
+            }
+            lane.last = base;
+            lane.len += 1;
+            return Some(i);
+        }
+    }
+    if *used == SORT_LANES {
+        return None;
+    }
+    lanes[*used] = SortLane {
+        last: base,
+        len: 1,
+        dir: 0,
+    };
+    *used += 1;
+    Some(*used - 1)
+}
+
+/// Most natural runs [`sort_extents_for_merge`] merges as they come; more go through the lanes.
+const FEW_RUNS: usize = 8;
+
+/// Reverses the falling natural runs of `extents` in place, so all of them ascend, and returns how many there are.
+/// Past [`FEW_RUNS`] it puts back what it reversed and returns `FEW_RUNS + 1`.
+fn rise_extent_runs(extents: &mut [Extent]) -> usize {
     let n = extents.len();
-    // Descending runs become ascending ones; one run left is sorted.
+    let (mut fall_start, mut fall_end) = ([0usize; FEW_RUNS], [0usize; FEW_RUNS]);
+    let mut falls = 0usize;
     let mut runs = 0usize;
     let mut i = 0usize;
     while i < n {
+        if runs == FEW_RUNS {
+            for k in 0..falls {
+                extents[fall_start[k]..fall_end[k]].reverse();
+            }
+            return FEW_RUNS + 1;
+        }
         let start = i;
         i += 1;
         if i < n && extents[i].base < extents[i - 1].base {
@@ -668,6 +728,9 @@ fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<E
                 i += 1;
             }
             extents[start..i].reverse();
+            fall_start[falls] = start;
+            fall_end[falls] = i;
+            falls += 1;
         } else {
             while i < n && extents[i].base >= extents[i - 1].base {
                 i += 1;
@@ -675,23 +738,85 @@ fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<E
         }
         runs += 1;
     }
+    runs
+}
+
+/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
+/// the same base (any sort gives it the same extents). The extents of a VA space come from per-space index chains
+/// newest first, so each allocator direction gives one monotone sequence: bottom-up allocations fall, top-down ones
+/// (sparse reservations) rise. Up to [`FEW_RUNS`] natural runs (one index after another) are reversed in place where
+/// they fall and merged pairwise through `buf`. When the two directions interleave in one chain a run ends every few
+/// extents, and a natural merge sort costs O(n log n); the extents are then dealt, in order, into at most
+/// [`SORT_LANES`] monotone lanes laid out one after another in `buf`, the falling ones are reversed and the lanes are
+/// merged pairwise. Either is O(n) for the fixed bounds. [`sort_extents_by_base`]'s heapsort is O(n log n) on every
+/// input, and running it on each allocation of an address space made every allocation cost O(n log n) in the live
+/// ones. It still runs when the extents need more lanes or `buf` cannot grow to `extents.len()`, with the same merged
+/// result. Returns how many merge passes it made (none when one run, or the heapsort, sorted the extents).
+#[inline(never)]
+fn sort_extents_for_merge<A: RmAlloc>(
+    extents: &mut [Extent],
+    buf: &mut DynVec<Extent, A>,
+) -> usize {
+    let n = extents.len();
+    let runs = rise_extent_runs(extents);
     if runs <= 1 {
-        return;
+        return 0;
+    }
+    let mut lanes = [SortLane::EMPTY; SORT_LANES];
+    let mut used = 0usize;
+    if runs > FEW_RUNS {
+        if n > u32::MAX as usize {
+            sort_extents_by_base(extents);
+            return 0;
+        }
+        for ext in extents.iter() {
+            if deal_extent(&mut lanes, &mut used, ext.base).is_none() {
+                sort_extents_by_base(extents);
+                return 0;
+            }
+        }
     }
     if !buf.reserve_total(n) {
         sort_extents_by_base(extents);
-        return;
+        return 0;
     }
     while buf.len() < n {
         if !buf.try_push(Extent { base: 0, last: 0 }) {
             sort_extents_by_base(extents);
-            return;
+            return 0;
         }
     }
     let buf = &mut buf.as_mut_slice()[..n];
-    let mut in_extents = true;
+    // where the ascending runs are: in `extents`, or one per lane in `buf`
+    let mut in_extents = used == 0;
+    if !in_extents {
+        // Each lane's place in `buf`; dealing again from no lanes (a new lane is written whole) deals every extent to
+        // the same lane.
+        let mut next = [0usize; SORT_LANES];
+        let mut at = 0usize;
+        for i in 0..used {
+            next[i] = at;
+            at += lanes[i].len as usize;
+        }
+        used = 0;
+        for ext in extents.iter() {
+            let Some(i) = deal_extent(&mut lanes, &mut used, ext.base) else {
+                return 0; // not reached: the first deal fitted every extent
+            };
+            buf[next[i]] = *ext;
+            next[i] += 1;
+        }
+        for i in 0..used {
+            let start = next[i] - lanes[i].len as usize;
+            if lanes[i].dir < 0 {
+                buf[start..next[i]].reverse();
+            }
+        }
+    }
+    let mut passes = 0usize;
     loop {
-        runs = if in_extents {
+        passes += 1;
+        let runs = if in_extents {
             merge_extent_runs(extents, buf)
         } else {
             merge_extent_runs(buf, extents)
@@ -707,6 +832,7 @@ fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<E
             extents[k] = core::hint::black_box(buf[k]);
         }
     }
+    passes
 }
 
 /// One pass of [`sort_extents_for_merge`]: merges each pair of adjacent ascending runs of `src` into `dst` (same
@@ -8239,6 +8365,13 @@ mod tests {
         runs.extend((0..n).rev().map(|i| at(2 * i)));
         runs.extend((0..n).map(|i| at(2 * i + 1)));
         orders.push(("runs", runs));
+        // newest first, a bottom-up allocation and two top-down ones each time (a Vulkan heap's virtual range and its
+        // sparse reservations): one falling and one rising lane, interleaved
+        let mut interleaved = std::vec![at(n * 4), at(n * 4 + 7)];
+        for i in (0..n).rev() {
+            interleaved.extend([at(3 * n - 2 * i - 1), at(3 * n - 2 * i), at(i)]);
+        }
+        orders.push(("interleaved", interleaved));
         orders.push(("random", (0..n).map(|_| at(random() % (n + 1))).collect()));
         // equal bases with different ends, overlaps and duplicates
         orders.push((
@@ -8265,15 +8398,34 @@ mod tests {
     }
 
     #[test]
-    fn the_run_merge_sort_merges_to_what_the_heapsort_does() {
+    fn the_lane_sort_merges_to_what_the_heapsort_does() {
         for n in [0u64, 1, 2, 3, 7, 64, 1000] {
             for (name, extents) in extent_orders(n) {
                 let expected = merged_by(&extents, sort_extents_by_base);
                 let mut buf: DynVec<Extent> = DynVec::new();
-                let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+                let got = merged_by(&extents, |v| {
+                    sort_extents_for_merge(v, &mut buf);
+                });
                 assert_eq!(got, expected, "{name}, {n} extents");
                 let mut v = extents.clone();
-                sort_extents_for_merge(&mut v, &mut buf);
+                // a pass merges pairs of ascending runs: the natural ones, up to FEW_RUNS, or one per lane
+                let runs = rise_extent_runs(&mut extents.clone());
+                let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+                let dealt = extents
+                    .iter()
+                    .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+                let ascending = match runs {
+                    0 | 1 => 1,
+                    r if r <= FEW_RUNS => r,
+                    _ if dealt => used,
+                    _ => 1, // the heapsort
+                };
+                let passes = sort_extents_for_merge(&mut v, &mut buf);
+                assert_eq!(
+                    passes,
+                    ascending.next_power_of_two().trailing_zeros() as usize,
+                    "{name}, {n}: merge passes for {ascending} ascending runs"
+                );
                 assert!(
                     v.windows(2).all(|w| w[0].base <= w[1].base),
                     "{name}, {n}: sorted"
@@ -8283,19 +8435,63 @@ mod tests {
     }
 
     #[test]
-    fn the_run_merge_sort_falls_back_to_the_heapsort_without_a_buffer() {
+    fn the_lane_sort_falls_back_to_the_heapsort_without_a_buffer() {
         for (name, extents) in extent_orders(300) {
             let expected = merged_by(&extents, sort_extents_by_base);
             let mut buf: DynVec<Extent> = DynVec::new();
             crate::rmapi::slab::fail::set(Some("Extent"));
-            let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+            let got = merged_by(&extents, |v| {
+                sort_extents_for_merge(v, &mut buf);
+            });
             let refused = crate::rmapi::slab::fail::hits();
             crate::rmapi::slab::fail::set(None);
             assert_eq!(got, expected, "{name}");
-            if name != "ascending" && name != "descending" {
-                assert!(refused > 0, "{name}: the buffer was asked for");
+            // the buffer is asked for when the extents come in two to FEW_RUNS runs, or in more that fit the lanes
+            let runs = rise_extent_runs(&mut extents.clone());
+            let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+            let dealt = extents
+                .iter()
+                .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+            match name {
+                "runs" => assert!(runs > 1 && runs <= FEW_RUNS, "{name}: {runs} runs"),
+                "interleaved" => {
+                    assert!(runs > FEW_RUNS && dealt && used > 1, "{name}: {used} lanes")
+                }
+                "random" => assert!(runs > FEW_RUNS && !dealt, "{name}: {used} lanes"),
+                _ => {}
             }
+            assert_eq!(
+                refused > 0,
+                runs > 1 && (runs <= FEW_RUNS || dealt),
+                "{name}: the buffer was asked for"
+            );
             assert_eq!(buf.len(), 0, "{name}");
+        }
+    }
+
+    /// Up to FEW_RUNS runs all ascend afterwards; past that the extents are left as they came (the lanes deal them in
+    /// that order).
+    #[test]
+    fn rising_the_runs_puts_them_back_past_few_runs() {
+        let at = |base: u64| Extent {
+            base,
+            last: base + 0xfff,
+        };
+        for runs in 1..=FEW_RUNS + 3 {
+            // falling runs of three, each above the last
+            let extents: std::vec::Vec<Extent> = (0..runs as u64)
+                .flat_map(|r| (0..3u64).rev().map(move |k| at(0x1_0000 * (r * 3 + k))))
+                .collect();
+            let mut v = extents.clone();
+            let got = rise_extent_runs(&mut v);
+            if runs <= FEW_RUNS {
+                // the runs join into one ascending sequence
+                assert_eq!(got, runs, "{runs} runs");
+                assert!(v.windows(2).all(|w| w[0].base <= w[1].base), "{runs} runs");
+            } else {
+                assert_eq!(got, FEW_RUNS + 1, "{runs} runs");
+                assert_eq!(v, extents, "{runs} runs: put back");
+            }
         }
     }
 
