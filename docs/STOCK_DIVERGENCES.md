@@ -2467,3 +2467,28 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `pmu_fan_group_set`, `teardown_gv100_pmu_fan`,
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.
+
+### SD-161: a GA10x GPU's BAR1 availability leaves out the static BAR1 prefix
+
+- **Stock:** `memmgrGetBAR1InfoForDevice` answers `FB_GET_INFO` `BAR1_SIZE` (`0x05`), `BAR1_AVAIL_SIZE` (`0x1d`) and
+  `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` (`0x1f`) from the BAR1 VA space's heap (`kern_mem_sys_ctrl.c` 580.178.04
+  296-326): its length and what it has free (`eheapInfoForRange`), in KiB. On an idle 256 MiB BAR1 Turing board stock
+  reports 2688 KiB of BAR1 in use.
+- **nvdriver:** on the GA10x GSP-RM route with a dynamic BAR1 window (`plan_gsp_dynamic_bar1`), BAR1 VA
+  `[0, static_end)` is a permanent 1:1 map of the bottom of VRAM (106 MiB on a GA102 with a 256 MiB BAR1: GSP-RM's
+  reserved heap, the internal pool and an 8 MiB client prefix), which stock does not have. `0x1d` and `0x1f` are the
+  aperture less stock's idle 2688 KiB less what the dynamic window maps (`0x1f` also less 64 KiB and the window's
+  free space outside its largest block, `gpu::bar1_stats`). Before, `0x1d` was the window's free space, so the
+  prefix counted as used. The 2688 KiB is stock's Turing value; GA102's own idle value has not been recorded.
+- **Why:** 620.85.02's Vulkan budget (`libnvidia-glcore`, the function at `0xac1860`) counts `BAR1_SIZE -
+  BAR1_AVAIL_SIZE` as the BAR1 heap's usage and gives it a budget of the heap size less that usage less a reserve.
+  With the prefix counted, usage started at 106 MiB, and after a second device's mappings the budget fell to the
+  usage (`dEQP-VK.info.device_memory_budget_multi_instance`).
+- **Stock's likely reason:** not applicable (stock has no static prefix).
+- **Suspect it when:** a program maps more device-local host-visible memory than the window has room for while
+  `BAR1_AVAIL_SIZE` or the Vulkan budget still shows space (the values can claim up to `static_end` - 2688 KiB more
+  than the window can map; the map then fails with `NV_ERR_NO_MEMORY`, as a full BAR1 does on stock); nvidia-smi's
+  BAR1 use differs from stock on a GA10x GPU.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`), `src/nvidia/kernel/gsp_route.rs` (`bar1_stats`),
+  comments `stock divergence SD-161`.
+- **Status:** open.
