@@ -271,7 +271,7 @@ fn retire(g: &mut Ga10xGpu) -> bool {
 /// on Turing, Ampere and Ada only: before a BAR0 doorbell 580.178.04 also flushes video memory on Hopper and later
 /// (`kbusFlushPcieForBar0Doorbell_GH100`, `channel_utils.c:537`; a stub on the earlier chips). Those chips, and a
 /// USERD page outside the BAR1 window, go through the BAR0 window with a read back and an FB flush:
-/// stock divergence SD-147.
+/// stock divergence SD-160.
 fn publish_gp_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
     let at = g.scrub.userd_pa + USERD_GPPUT_OFF;
     if g.mem.flush_mode == fw::SysmembarFlush::LegacyUflush && g.mem.wc_wr32(at, put) {
@@ -407,7 +407,7 @@ fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
 
 /// The channel's zeroed USERD page: in the BAR1 window when it has room, where [`publish_gp_put`] writes `GP_PUT` as
 /// stock does through its BAR1 mapping of USERD; elsewhere in the area otherwise, said once in the log, and `GP_PUT`
-/// then goes through the BAR0 window (stock divergence SD-147).
+/// then goes through the BAR0 window (stock divergence SD-160).
 #[inline(never)]
 fn alloc_userd(g: &mut Ga10xGpu) -> Option<u64> {
     if let Some(pa) = g.mem.alloc_pt() {
@@ -1548,7 +1548,7 @@ mod tests {
 
     /// Each submit's bus accesses after the pushbuffer and GPFIFO entry (system memory, not on the bus): on Ampere with
     /// USERD in the BAR1 window, `GP_PUT` through the window and the doorbell, nothing read (stock
-    /// `channelFillGpFifo`); with USERD outside it, the BAR0 window with a read back and an FB flush (SD-147); on
+    /// `channelFillGpFifo`); with USERD outside it, the BAR0 window with a read back and an FB flush (SD-160); on
     /// Hopper and later the same BAR0 path, which flushes before the doorbell.
     #[test]
     fn submit_push_bus_accesses() {
