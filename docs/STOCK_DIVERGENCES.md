@@ -398,6 +398,7 @@ a new entry starts at SD-26.
   a region that was mapped before is much slower than over a fresh one.
 - **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`unsparsify_range`, `release_slot`, `detach_vas_page`,
   `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
+- **Status:** open.
 
 ### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
 - **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
