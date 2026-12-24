@@ -3765,6 +3765,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     video_aliases: DynVec<Extent, A>,
     video_aliases_len: usize,
     video_aliases_overflow: bool,
+    /// Counts every change of any GPU's occupied video memory ([`Self::video_epoch`]).
+    video_epoch: u64,
     /// 4-slot LRU cache of sorted, disjoint, maximally-merged occupied virtual extents per
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
@@ -3949,6 +3951,7 @@ impl<A: RmAlloc> Table<A> {
             video_cache: DynVec::new(),
             video_aliases: DynVec::new(),
             video_aliases_len: 0,
+            video_epoch: 0,
             video_aliases_overflow: false,
             virt_caches: [
                 VirtCacheSlot::new(),
@@ -4354,6 +4357,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
+        self.video_epoch = self.video_epoch.wrapping_add(1);
         if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
         }
@@ -4396,6 +4400,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn video_cache_on_remove(&mut self, gpu: u32, backing: Backing) {
+        self.video_epoch = self.video_epoch.wrapping_add(1);
         if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
         }
@@ -4476,6 +4481,7 @@ impl<A: RmAlloc> Table<A> {
         {
             return Err(status::NO_MEMORY);
         }
+        self.video_epoch = self.video_epoch.wrapping_add(1);
         if self.video_cache_gpu == gpu {
             self.video_cache_valid = false;
         }
@@ -8012,6 +8018,12 @@ impl<A: RmAlloc> Table<A> {
             &self.scratch.as_slice()[..merged_len],
         ))
     }
+    /// A number that changes whenever an object, export pin or CPU map pin takes or gives back video memory on
+    /// any GPU, or a GPU's retired pages change: a caller that keeps [`Self::video_heap_stats`] results knows
+    /// they still hold while it reads the same number.
+    pub fn video_epoch(&self) -> u64 {
+        self.video_epoch
+    }
     /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` using the
     /// cached sorted merged occupied extents (duped or IPC-aliased handles, scatter segments,
     /// and export pins are counted once).
@@ -8745,6 +8757,48 @@ mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads
+    /// and system memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).
+    #[test]
+    fn the_video_epoch_follows_video_memory_changes() {
+        let mut t: Table = Table::new();
+        let video = |handle, gpu| Object {
+            client: 1,
+            handle,
+            gpu,
+            size: 0x1_0000,
+            backing: Backing::Video {
+                offset: 0x10_0000 * u64::from(handle),
+                bytes: 0x1_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let e0 = t.video_epoch();
+        t.insert(video(1, 7)).unwrap();
+        let e1 = t.video_epoch();
+        assert_ne!(e1, e0);
+        let region = Extent {
+            base: 0,
+            last: 0x100_0000 - 1,
+        };
+        assert_eq!(t.video_heap_stats(7, region).map(|s| s.0), Ok(0x1_0000));
+        assert_eq!(t.video_epoch(), e1);
+        // another GPU's memory, which the cache does not hold, moves it too
+        t.insert(video(2, 8)).unwrap();
+        let e2 = t.video_epoch();
+        assert_ne!(e2, e1);
+        t.remove(1, 1).unwrap();
+        let e3 = t.video_epoch();
+        assert_ne!(e3, e2);
+        t.set_retired_pfns(7, &[0x1234]).unwrap();
+        assert_ne!(t.video_epoch(), e3);
+    }
 
     /// Extents of `n` 64 KiB ranges in the orders the VA-space indexes yield them, and some others.
     fn extent_orders(n: u64) -> std::vec::Vec<(&'static str, std::vec::Vec<Extent>)> {

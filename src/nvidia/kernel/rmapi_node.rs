@@ -12121,6 +12121,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 MODESET_OWNER,
                 value,
             );
+            // RUSD's CPU-RM sections as the escape left the memory
+            crate::gsp_route::rusd_mem_refresh(&mut *node);
         }
         #[cfg(not(nv_rs_edu_guest))]
         publish_e0af_locked_range(
@@ -12536,6 +12538,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 owner,
                 value,
             );
+            // RUSD's CPU-RM sections as the escape left the memory
+            crate::gsp_route::rusd_mem_refresh(&mut *node);
         }
         #[cfg(not(nv_rs_edu_guest))]
         if value == 0 {
@@ -12995,8 +12999,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 owner,
             ) as i32;
-            // the RUSD objects of the closed clients drop out of what GSP-RM polls
+            // the RUSD objects of the closed clients drop out of what GSP-RM polls, and RUSD's memory sections
+            // show what their memory gave back
             crate::gsp_route::rusd_reconcile(&mut *node);
+            crate::gsp_route::rusd_mem_refresh(&mut *node);
             drop(fast_sync_guard);
             #[cfg(not(feature = "host"))]
             crate::uvm_interface_ffi::notify_backing_retirement();
@@ -13757,6 +13763,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             if freed > 0 {
                 crate::gsp_route::sync_gpu(&mut *node, gpu_id);
                 crate::gsp_route::rusd_reconcile(&mut *node);
+                crate::gsp_route::rusd_mem_refresh(&mut *node);
             }
             freed > 0
         } else {
