@@ -880,15 +880,18 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKey; 32] =
+static LIVE_CLOCK_STATE_GPU_IDS: [nv_rs_core::gpu::telemetry_validity::GpuSlotKey; 32] =
     [const { nv_rs_core::gpu::telemetry_validity::GpuSlotKey::empty() }; 32];
 
 #[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_VALUES: [core::sync::atomic::AtomicBool; 32] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; 32];
+static LIVE_CLOCK_STATE_VALUES: [core::sync::atomic::AtomicU32; 32] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+/// In `LIVE_CLOCK_STATE_VALUES`, next to the `CLOCK_REASON_*` bits: the P8 low-power state.
+#[cfg(not(nv_rs_edu_guest))]
+const LIVE_CLOCK_STATE_LOW_POWER: u32 = 1 << 31;
 
 #[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_DIRTY: core::sync::atomic::AtomicBool =
+static LIVE_CLOCK_STATE_DIRTY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1209,36 +1212,40 @@ pub(crate) mod live_fan {
     }
 }
 
-/// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state
-/// without blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the
-/// runtime worker to service a GR reset).
+/// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state, and
+/// why the worker holds the GPC clock below its target (`thermal_power::CLOCK_REASON_*`), without
+/// blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the runtime
+/// worker to service a GR reset).
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn set_live_pstate_low_power(gpu_id: u32, low_power: bool) {
+pub(crate) fn set_live_clock_state(gpu_id: u32, low_power: bool, reasons: u32) {
     use core::sync::atomic::Ordering;
     if let Some(index) = nv_rs_core::gpu::telemetry_validity::find_or_claim_gpu_slot(
-        &LIVE_PSTATE_LOW_POWER_GPU_IDS,
+        &LIVE_CLOCK_STATE_GPU_IDS,
         gpu_id,
     ) {
-        LIVE_PSTATE_LOW_POWER_VALUES[index].store(low_power, Ordering::Release);
-        LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
+        let low_power = if low_power { LIVE_CLOCK_STATE_LOW_POWER } else { 0 };
+        LIVE_CLOCK_STATE_VALUES[index].store(low_power | reasons, Ordering::Release);
+        LIVE_CLOCK_STATE_DIRTY.store(true, Ordering::Release);
     }
 }
 
-/// Applies any nonblocking runtime-worker P8 low-power state updates into `node.gpus` while the
+/// Applies any nonblocking runtime-worker clock state updates into `node.gpus` while the
 /// caller already holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-fn sync_live_pstate_low_power(node: &mut Node) {
+fn sync_live_clock_state(node: &mut Node) {
     use core::sync::atomic::Ordering;
-    if !LIVE_PSTATE_LOW_POWER_DIRTY.swap(false, Ordering::AcqRel) {
+    if !LIVE_CLOCK_STATE_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
-    for (index, key) in LIVE_PSTATE_LOW_POWER_GPU_IDS.iter().enumerate() {
+    for (index, key) in LIVE_CLOCK_STATE_GPU_IDS.iter().enumerate() {
         let gpu_id = key.load();
         if gpu_id == u32::MAX {
             continue;
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
-            f.live_pstate_low_power = LIVE_PSTATE_LOW_POWER_VALUES[index].load(Ordering::Acquire);
+            let state = LIVE_CLOCK_STATE_VALUES[index].load(Ordering::Acquire);
+            f.live_pstate_low_power = state & LIVE_CLOCK_STATE_LOW_POWER != 0;
+            f.clock_reasons = state & !LIVE_CLOCK_STATE_LOW_POWER;
         }
     }
 }
@@ -1247,9 +1254,37 @@ fn sync_live_pstate_low_power(node: &mut Node) {
 #[cfg(not(nv_rs_edu_guest))]
 fn live_pstate_low_power_for(gpu_id: u32) -> Option<bool> {
     use core::sync::atomic::Ordering;
-    let index =
-        nv_rs_core::gpu::telemetry_validity::find_gpu_slot(&LIVE_PSTATE_LOW_POWER_GPU_IDS, gpu_id)?;
-    Some(LIVE_PSTATE_LOW_POWER_VALUES[index].load(Ordering::Acquire))
+    let index = nv_rs_core::gpu::telemetry_validity::find_gpu_slot(
+        &LIVE_CLOCK_STATE_GPU_IDS,
+        gpu_id,
+    )?;
+    let state = LIVE_CLOCK_STATE_VALUES[index].load(Ordering::Acquire);
+    Some(state & LIVE_CLOCK_STATE_LOW_POWER != 0)
+}
+
+/// The runtime worker's clock state reaches the facts of its GPU, and ends with the worker.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn live_clock_state_carries_the_reasons_next_to_the_low_power_state() {
+    use nv_rs_core::gpu::thermal_power::{CLOCK_REASON_SW_POWER_CAP, CLOCK_REASON_SW_THERMAL};
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x6b, 0x1db5, 0x1400_00a1);
+    for (low_power, reasons) in [
+        (false, CLOCK_REASON_SW_POWER_CAP | CLOCK_REASON_SW_THERMAL),
+        (true, 0),
+        (false, CLOCK_REASON_SW_THERMAL),
+        (false, 0),
+    ] {
+        set_live_clock_state(gpu_id, low_power, reasons);
+        assert_eq!(live_pstate_low_power_for(gpu_id), Some(low_power));
+        // SAFETY: the test owns the node.
+        let facts = unsafe {
+            sync_live_clock_state(&mut *test_node.node);
+            (*test_node.node).gpus.facts(gpu_id).unwrap()
+        };
+        assert_eq!((facts.live_pstate_low_power, facts.clock_reasons), (low_power, reasons));
+    }
 }
 
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (`bar1_bringup`'s
@@ -3711,6 +3746,7 @@ unsafe fn refresh_flash_inforom(
         return;
     }
     facts.gp100_inforom = None;
+    facts.ecc_modes = None;
     let Some(function) = function else {
         return;
     };
@@ -3727,6 +3763,16 @@ unsafe fn refresh_flash_inforom(
         // SAFETY: the caller's node lock protects the slot, and no facts row refers to it.
         unsafe { gp100_inforom_release_slot(gpu_id, slot) };
     }
+}
+
+/// Stores the answer to `0x20800133` once the InfoROM of this activation is published. GV100 always answers from it, a
+/// Pascal board only if it is mounted: a refused mount can be this driver's own rule (stock divergence SD-97).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_ecc_modes(facts: &mut nv_rs_core::rmapi::gpu::GpuFacts, disabled: bool, rd: impl Fn(u64) -> Option<u32>) {
+    let inforom = facts.flash_inforom();
+    let skip = disabled || facts.props.is_virtual || (inforom.is_none() && !facts.is_gv100());
+    facts.ecc_modes = (!skip).then(|| nv_rs_core::rmapi::nvml_ctrl::read_ecc_modes(inforom, rd));
 }
 
 /// Kernel-mutex-synchronized static slot pool for `rmapi_node` per-GPU VBIOS tables,
@@ -4160,6 +4206,54 @@ fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
         nv_rs_rmapi_gpu_inforom_remove(v100, 0);
     }
     assert!(!owns_slot(v100));
+}
+
+/// `0x20800133` follows the activation's InfoROM. A Pascal board without a mounted one and a virtual GPU store none.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn an_activation_stores_the_ecc_modes_of_its_inforom() {
+    use nv_rs_core::{gpu::gp100_inforom::read_into, le::idx::copy};
+    let _pool = lock_test_engine_pool();
+    let test = test_rmapi_node();
+    // `EEN` asks for ECC. BIT token `'i'`: version 2, 0x60 bytes at 0x400, default off, gate open.
+    let mut prom = flash_image_with_pbl(&[0; 0x70]);
+    copy(&mut prom[0x1080..], b"\x0eEEN");
+    copy(&mut prom[0x1090..], b"EEN\x01\0\x70\0\0\x01");
+    copy(&mut prom[0x1b0..], b"\xff\xb8BIT\0\0\0\x0c\x06\x01\0i\x02\x60\0\0\x04");
+    prom[0x443] = 1;
+    let blank = &(|_: u64| Some(u32::MAX)) as &dyn Fn(u64) -> _;
+    let (on, refused) = (Some(Ok((true, false))), Some(Err(NvStatus::NOT_SUPPORTED)));
+    for (bus, device, boot0, virtual_gpu, disabled, want) in [
+        (0x6a, 0x1db5, 0x1400_00a1, false, false, [refused, refused, refused, refused, on, refused]),
+        (0x6e, 0x1db5, 0x1400_00a1, false, true, [None; 6]),
+        (0x6b, 0x15f8, 0x1300_00a1, false, false, [None, refused, refused, refused, on, refused]),
+        (0x6c, 0x1b38, 0x1320_00a1, false, false, [None, refused, refused, refused, on, refused]),
+        (0x6d, 0x1b38, 0x1320_00a1, true, false, [None; 6]),
+    ] {
+        let gpu_id = add_test_gpu(test.node, bus, device, boot0);
+        // The versions are read first, then `EEN` from the same block. After a failure its subversion (0x1094) is 1.
+        let (seen, failed) = (core::cell::Cell::new(false), core::cell::Cell::new(false));
+        let word = |off: u64| nv_rs_core::le::idx::u32(&prom, (off - 0x30_0000) as usize);
+        let read = |off: u64| Some(word(off) | u32::from(failed.get() && off == 0x30_1094));
+        let fails = |off: u64| read(off).filter(|_| off != 0x30_1090 || !seen.replace(true));
+        // SAFETY: the test owns the node and, with the engine pool lock, the InfoROM slots; the last call ends that.
+        unsafe {
+            let activate = |rd: &dyn Fn(u64) -> Option<u32>| {
+                inforom::activate_gp100_inforom(test.node, gpu_id, 0, false, || true, |_| false, |i| read_into(rd, i));
+                let facts = (*test.node).gpus.facts_mut(gpu_id).unwrap();
+                facts.props.is_virtual = virtual_gpu;
+                refresh_flash_inforom(facts, gpu_id, Some(0), rd);
+                assert!(!facts.is_gv100() || facts.ecc_modes.is_none(), "kept without its InfoROM");
+                let version = facts.gp100_inforom.and_then(|ir| ir.object_version(b"EEN"));
+                assert!(facts.is_gv100() || version.is_none_or(|it| it == (1, 0)), "only `EEN` is taken again");
+                failed.set(failed.get() || seen.replace(false));
+                refresh_ecc_modes(facts, disabled, rd);
+                facts.ecc_modes
+            };
+            assert_eq!([blank, &fails, blank, &fails, &read, blank].map(activate), want, "{device:#x}");
+            inforom::nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+        }
+    }
 }
 
 /// A PROM image whose flash file system, with its area at 0x1000, holds `list` as its `PBL` object
@@ -5167,6 +5261,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             refresh_flash_inforom(f, gpu_id, function, try_rd);
+            refresh_ecc_modes(f, ecc_report_disabled(), try_rd);
             // GR is loaded by now, so its FECS register can be read (plain read, no retry).
             // `disable_ecc=1` leaves the units unknown: stored bit 0 of `0x9a050c` decides (stock divergence SD-113).
             if f.is_gv100() {
@@ -5233,7 +5328,8 @@ unsafe fn flush_gpu_cache(node: *mut Node, gpu_id: u32) {
 }
 
 /// Reads VBIOS PROM facts into `facts`: BIOS version, P0 clocks, perf test spec, ECC gate,
-/// factory OC, voltage/PWM table, `PWR_POLICY` limits, INA3221 configuration and chip SKU.
+/// factory OC, voltage/PWM table, `PWR_POLICY` limits, INA3221 configuration, chip SKU and the
+/// auto boost flag.
 /// Reads the chip's PROM first, then the ACPI `_ROM` fallback, and returns the BIOS version
 /// tuple for `publish_bios_version` plus the `PWR_POLICY` limits for
 /// [`apply_vbios_power_limits`]. The read does not change `facts.vbios_pwr_limits`, the
@@ -5268,10 +5364,12 @@ unsafe fn read_vbios_facts(
         if thermal_policy.is_some() {
             facts.vbios_thermal_policy = None;
         }
-        let mut vbios_pwr_limits = None;
+        let mut vbios_pwr = None;
         // Chip SKU carried by the ACPI `_ROM` image, read in the fallback block below;
         // the final read imports it and keeps the BAR0 value only when `_ROM` had none.
         let mut acpi_chip_sku: Option<[u8; 4]> = None;
+        let mut acpi_boost_caps = None;
+        let [arch, implementation, _] = facts.arch();
         // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
         let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
         if perf_spec_without_bios_version {
@@ -5295,7 +5393,7 @@ unsafe fn read_vbios_facts(
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-            vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+            vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
             facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
         } else {
             // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
@@ -5324,6 +5422,17 @@ unsafe fn read_vbios_facts(
                     } else {
                         acpi_sku
                     };
+                    if facts.is_pre_gsp() {
+                        // On its own, as the thermal policy below: a page that failed for another
+                        // reader is fetched again here, and one that fails here is fetched again
+                        // for the clocks.
+                        acpi_cache.clear_failed_page();
+                        acpi_boost_caps = nv_rs_core::rmapi::nvml_ctrl::read_prom_boost_caps(
+                            [arch, implementation],
+                            |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                        );
+                        acpi_cache.clear_failed_page();
+                    }
                     let acpi_clocks =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
                             acpi_cache.read32(addr, acpi_fetch)
@@ -5377,7 +5486,7 @@ unsafe fn read_vbios_facts(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
                     });
                     let acpi_pwr =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(|addr| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(|addr| {
                             acpi_cache.read32(addr, acpi_fetch)
                         });
                     let acpi_pwr = if acpi_cache.take_read_failure() {
@@ -5385,8 +5494,8 @@ unsafe fn read_vbios_facts(
                     } else {
                         acpi_pwr
                     };
-                    vbios_pwr_limits = acpi_pwr
-                        .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd));
+                    vbios_pwr = acpi_pwr
+                        .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd));
                     let acpi_ina = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|addr| {
                         acpi_cache.read32(addr, acpi_fetch)
                     });
@@ -5486,7 +5595,7 @@ unsafe fn read_vbios_facts(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
-                vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+                vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 if let Some(slot) = thermal_policy.as_deref_mut() {
                     *slot = decode_vbios_thermal_policy(try_rd);
@@ -5504,7 +5613,17 @@ unsafe fn read_vbios_facts(
         facts.vbios_chip_sku = acpi_chip_sku
             .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd))
             .unwrap_or([0; 4]);
-        (bios, vbios_pwr_limits)
+        // Likewise on every activation, from `_ROM` first. GSP-RM answers `0x2080a084` for the
+        // later GPUs.
+        facts.vbios_boost_caps = if facts.is_pre_gsp() {
+            acpi_boost_caps.or_else(|| {
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_boost_caps([arch, implementation], try_rd)
+            })
+        } else {
+            None
+        };
+        facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
+        (bios, vbios_pwr.map(|policy| policy.limits))
     }
 }
 
@@ -5910,16 +6029,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        // GP100 sizes arrive from the caller already admitted (physical probe
-        // present, at least 256 MiB) and clamped; they are passed through
-        // unchanged - the synthetic 16 GiB fallback must never re-promote an
-        // admitted GP100 size. Other legacy chips keep the historical
-        // fallback for sizes below 256 MiB.
-        let raw_vram = nv_rs_core::mmu::vram::legacy_raw_vram(profile.id, vram_bytes);
-        let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
-            raw_vram,
-            crate::adapter_start::effective_vram_limit_mb(pci),
-        );
+        // The caller measured this size and clamped it to `vram_limit_mb`.
+        let total_vram = vram_bytes;
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
             pci,
@@ -5929,7 +6040,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             vram_probed,
         )?;
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+            nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(
@@ -6011,6 +6122,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         // before the publications that take it themselves (`publish_bios_version`,
         // `publish_vbios_thermal_device`, `flush_gpu_cache`).
         if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
+            refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
             let ecc_ctl = rd(0x9a_050c);
@@ -9089,7 +9201,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            set_live_pstate_low_power(gpu_id, false);
+            set_live_clock_state(gpu_id, false, 0);
             // Revoke user/kernel dynamic BAR1 mappings while GSP-RM is still live so
             // `DynamicBar1Hw::teardown_and_free` can re-sparsify and return all PT pages.
             (*node)
@@ -11875,7 +11987,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             refresh_invalidated_ce_states(&mut *node);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        sync_live_pstate_low_power(&mut *node);
+        sync_live_clock_state(&mut *node);
         #[cfg(not(nv_rs_edu_guest))]
         sync_live_fan_state(&mut *node);
         ptr::write(build_major, 0);
@@ -15551,6 +15663,31 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     assert_eq!(facts.power_limit_mw, 260_000);
     assert_eq!(facts.vbios_pwr_limits, Some(expected_limits));
     assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
+    assert!(!facts.vbios_pwr_limits_not_tgp);
+
+    // No TGP policy (index 0xff): the index at header byte 0x0d gives the limits, and the facts
+    // tell the two apart.
+    prom[0x401] = 0x0e;
+    prom[0x40a..0x40e].copy_from_slice(&[0xff, 0xff, 0xff, 0]);
+    prom[0x40e] = 0x0a;
+    put_u32(&mut prom, 0x40e + 2, 1);
+    put_u32(&mut prom, 0x40e + 6, 5_001_000);
+    put_u32(&mut prom, 0x40e + 10, 5_001_000);
+    let rd = |addr: u64| -> u32 {
+        addr.checked_sub(0x30_0000)
+            .and_then(|off| prom.get(off as usize..off as usize + 4))
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let pci = core::ptr::null_mut();
+    let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
+    let (_, limits) = unsafe { read_vbios_facts(pci, &mut facts, rd, try_rd, true, None, None) };
+    assert_eq!(limits.map(|l| l.default_mw), Some(5_001_000));
+    assert!(facts.vbios_pwr_limits_not_tgp);
+    // The mark goes with the limits when the next read finds nothing.
+    let none = |_: u64| -> Option<u32> { None };
+    let (_, limits) = unsafe { read_vbios_facts(pci, &mut facts, |_| 0, none, true, None, None) };
+    assert_eq!(limits, None);
+    assert!(!facts.vbios_pwr_limits_not_tgp);
     reset_gpu_power_limit_slot(gpu_id);
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }
@@ -15731,6 +15868,99 @@ fn read_vbios_facts_imports_chip_sku_from_acpi_rom_fallback() {
         facts.vbios_chip_sku, *b"1E3\0",
         "a chip SKU readable only from the ACPI `_ROM` image must be imported"
     );
+}
+
+/// The auto boost flag of `0x2080a084` comes from the ACPI `_ROM` image when that one gave the
+/// version, else from the PROM window. A read that fails replaces the value of an earlier
+/// activation, and a GPU that uses GSP-RM gets none.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_takes_the_auto_boost_flag() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_image_set(img: *const u8);
+    }
+    const AUTO: Option<u32> = Some(0x0100_0001);
+    // A version token and BIT 'i' data with the flag byte.
+    let image = |flags: u8| {
+        let mut rom = [0u8; 0x1000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+        prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+        prom_token(&mut rom, 0x112, b'i', 2, 0x46, 0x500);
+        rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+        put_u32(&mut rom, 0x200, 0x8600_0000);
+        rom[0x545] = flags;
+        rom
+    };
+    let (with, without, none) = (image(0x12), image(0x02), [0u8; 0x1000]);
+    let read = |boot0: u32, prom: &[u8], acpi: Option<&[u8; 0x1000]>, fails: bool| {
+        let try_rd = |addr: u64| {
+            let at = addr.checked_sub(0x30_0000)? as usize;
+            let word = prom.get(at..at + 4)?;
+            (!fails || at != 0x544).then(|| u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1b38_10de, 0, 0xa1);
+        facts.vbios_boost_caps = Some(0x5555);
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_image_set(acpi.map_or(ptr::null(), |rom| rom.as_ptr()));
+            let rd = |addr| try_rd(addr).unwrap_or(0);
+            read_vbios_facts(ptr::null_mut(), &mut facts, rd, try_rd, false, None, None);
+            nv_rs_test_rom_acpi_image_set(ptr::null());
+        }
+        facts.vbios_boost_caps
+    };
+    for boot0 in [0x1170_00a1, 0x1320_00a1, 0x1400_00a1] {
+        assert_eq!(read(boot0, &with, None, false), AUTO, "{boot0:#x}");
+        assert_eq!(read(boot0, &without, None, false), Some(0), "{boot0:#x}");
+        assert_eq!(read(boot0, &with, None, true), None, "{boot0:#x}");
+        assert_eq!(read(boot0, &none, Some(&without), false), Some(0), "{boot0:#x}");
+        assert_eq!(read(boot0, &none, Some(&with), false), AUTO, "{boot0:#x}");
+        assert_eq!(read(boot0, &none, None, false), None, "{boot0:#x}");
+    }
+    assert_eq!(read(0x1620_00a1, &with, None, false), None);
+}
+
+/// The boost flag and the P0 memory clock are on the second page of the `_ROM` image, and the first
+/// fetch of that page fails. The flag is then unknown, but the clock is still read. A GPU that uses
+/// GSP-RM does not read the flag, so nothing fetches that page before its clock read.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
+        fn nv_rs_test_rom_acpi_fail_once(offset: u32);
+        fn nv_rs_test_rom_acpi_reset();
+    }
+    let mut rom = [0u8; 0x2000];
+    rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x03");
+    prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+    // The flag byte 0x45 is at 0x1000; the bytes that the other readers use are before it.
+    prom_token(&mut rom, 0x112, b'i', 2, 0x46, 0xfbb);
+    prom_token(&mut rom, 0x118, b'P', 2, 4, 0x300);
+    rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
+    put_u32(&mut rom, 0x200, 0x8200_0000);
+    rom[0x1000] = 0x10;
+    // P-state table 4.0 with one entry: P0, memory clock (domain 3) 2700 MHz.
+    put_u32(&mut rom, 0x300, 0x1100);
+    rom[0x1100..0x1107].copy_from_slice(&[0x40, 6, 1, 2, 4, 1, 0x0f]);
+    rom[0x110d..0x110f].copy_from_slice(&2700u16.to_le_bytes());
+    let read = |boot0: u32, fail: u32| {
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1380_10de, 0, 0xa1);
+        // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
+        unsafe {
+            nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
+            nv_rs_test_rom_acpi_fail_once(fail);
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            nv_rs_test_rom_acpi_reset();
+        }
+        (facts.vbios_boost_caps, facts.vbios_clocks.map(|clocks| clocks.p0_mclk_khz))
+    };
+    assert_eq!(read(0x1170_00a2, 0), (Some(0x0100_0001), Some(2_700_000)));
+    assert_eq!(read(0x1170_00a2, 0x1000), (None, Some(2_700_000)));
+    assert_eq!(read(0x1620_00a1, 0), (None, Some(2_700_000)));
+    assert_eq!(read(0x1620_00a1, 0x1000), (None, None), "the clock read is the first to fetch it");
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
