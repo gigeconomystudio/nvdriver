@@ -3066,7 +3066,7 @@ impl Ga10xMem {
                 rem -= region;
                 continue;
             }
-            if pd1_e == SPARSE_PDE {
+            let pd0 = if pd1_e == SPARSE_PDE {
                 if region == 0x2000_0000 {
                     self.wr64(pd1 + pd1_idx * 8, 0);
                     self.invalidate_pd0_cache_va(root, cur_va);
@@ -3074,12 +3074,14 @@ impl Ga10xMem {
                     rem -= region;
                     continue;
                 }
-                self.ensure_pd0(root, cur_va)?;
-            }
+                Some(self.ensure_pd0(root, cur_va)?)
+            } else {
+                self.pde_target(pd1_e)
+            };
             let region_end = cur_va + region;
             while cur_va < region_end {
                 let step = (region_end - cur_va).min(0x20_0000 - (cur_va & 0x1f_ffff));
-                self.unsparsify_slot(root, cur_va, step)?;
+                self.unsparsify_slot(root, pd0, cur_va, step)?;
                 cur_va += step;
                 rem -= step;
             }
@@ -3087,10 +3089,11 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot whose 512 MiB entry is a directory.
+    /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot, whose PD0 table is `pd0` (`None`: the
+    /// 512 MiB entry is not a directory).
     #[inline(never)]
-    fn unsparsify_slot(&mut self, root: u64, va: u64, len: u64) -> Result<(), i32> {
-        if let Some(pd0) = self.find_pd0(root, va) {
+    fn unsparsify_slot(&mut self, root: u64, pd0: Option<u64>, va: u64, len: u64) -> Result<(), i32> {
+        if let Some(pd0) = pd0 {
             let slot_off = ((va >> 21) & 0xff) * 16;
             let low = self.rd64(pd0 + slot_off);
             let high = self.rd64(pd0 + slot_off + 8);
@@ -3739,12 +3742,14 @@ mod tests {
         for i in 0..32u64 {
             assert_eq!(mem.rd64(pd0 + i * 16), SPARSE_PDE, "slot {i} after sparsify");
         }
+        // A mapping 32 GiB up takes the same `pd0_cache` slot, so the free starts with that region's PD0 not cached.
+        mem.map4k(root, base + (64 << 29), 0x2000_1000, false).unwrap();
 
         // Two words a slot, plus the walk to the 512 MiB entry and that entry once (was five reads a slot).
         test_reset_pt_counters();
         mem.unsparsify_range(root, base, 32 << 21).unwrap();
         let reads = test_rd64_calls();
-        assert!(reads <= 32 * 2 + 6, "{reads} reads");
+        assert_eq!(reads, 32 * 2 + 3, "{reads} reads");
         for i in 0..32u64 {
             assert_eq!(mem.rd64(pd0 + i * 16), 0, "slot {i} after unsparsify");
         }
