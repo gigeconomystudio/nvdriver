@@ -2392,25 +2392,19 @@ impl Ga10xMem {
     }
 
     /// Settles the tables [`Self::unsparsify_range`] detached from `root`, after its caller flushed FB and invalidated
-    /// the TLB (`invalidated`: both succeeded). Then they are freed. Otherwise the GPU may still hold their addresses,
-    /// so they go back to `root`'s list and are freed with the VA space, under its own retirement rule
-    /// (`vas_release`). One that finds no room there stays detached and is freed the same way.
+    /// the TLB (`invalidated`: both succeeded). Then every detached table of `root` is freed: the invalidation also drops
+    /// any reference an earlier failed one left. Otherwise the GPU may still hold their addresses, so they stay detached
+    /// until a later call that succeeds, or until the VA space is freed under its own retirement rule (`vas_release`).
     #[inline(never)]
     pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
+        if !invalidated {
+            return;
+        }
         let Some(idx) = self.vas_pages.iter().position(|e| root != 0 && e.root == root) else {
             return;
         };
-        while let Some(page) = self.vas_pages.as_slice()[idx].detached.as_slice().last().copied() {
-            if invalidated {
-                self.vas_pages.as_mut_slice()[idx].detached.pop();
-                self.free(page, 0x1000);
-            } else {
-                let entry = &mut self.vas_pages.as_mut_slice()[idx];
-                if entry.pages.push(page).is_none() {
-                    return;
-                }
-                entry.detached.pop();
-            }
+        while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+            self.free(page, 0x1000);
         }
     }
 
@@ -4047,7 +4041,7 @@ mod tests {
     }
 
     #[test]
-    fn retire_detached_tables_keeps_them_when_the_tlb_was_not_invalidated_v2() {
+    fn retire_detached_tables_waits_for_an_invalidation_that_succeeds_v2() {
         // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
         // paired with `fixture_pci_close` at the end of this test.
         let pci = unsafe { fixture_pci_create() };
@@ -4071,11 +4065,14 @@ mod tests {
         mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
         assert_eq!(mem.test_detached_count(root), Some(2));
 
-        // A failed invalidation puts them back in the list: nothing is freed, and the VA space frees them later.
+        // A failed invalidation keeps them detached and allocated; a later one that succeeds frees them.
         mem.retire_detached_tables(root, false);
-        assert_eq!(mem.test_detached_count(root), Some(0));
-        assert_eq!(mem.test_vas_page_count(root), Some(tables));
+        assert_eq!(mem.test_detached_count(root), Some(2));
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 2));
         assert_eq!(mem.int_used, used);
+        mem.retire_detached_tables(root, true);
+        assert_eq!(mem.test_detached_count(root), Some(0));
+        assert_eq!(mem.int_used, used - 2 * 0x1000);
 
         // Tables still detached when the VA space goes are freed with it: the next region's PD0 table and Small-PT.
         let next = base + 0x2000_0000;
