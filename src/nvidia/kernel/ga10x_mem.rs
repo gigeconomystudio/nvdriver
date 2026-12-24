@@ -3089,8 +3089,11 @@ impl Ga10xMem {
             return fw::v3_unsparsify(&mut v3t, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
         }
         // The 512 MiB entry is read once for all the 2 MiB slots under it: nothing below changes it (stock reads none
-        // of these, #2506).
+        // of these, #2506). The slots of a region are read ahead in blocks: each is visited once and the visit writes
+        // only that slot.
+        let mut slots = Pd0Slots::new();
         while rem > 0 {
+            slots.forget();
             let region = rem.min(0x2000_0000 - (cur_va & 0x1fff_ffff));
             let Some(pd1) = self.find_pd1(root, cur_va) else {
                 cur_va += region;
@@ -3119,7 +3122,13 @@ impl Ga10xMem {
             let region_end = cur_va + region;
             while cur_va < region_end {
                 let step = (region_end - cur_va).min(0x20_0000 - (cur_va & 0x1f_ffff));
-                self.unsparsify_slot(root, pd0, cur_va, step)?;
+                let slot = pd0.map(|pd0| {
+                    let idx = (cur_va >> 21) & 0xff;
+                    let ahead = ((cur_va & 0x1f_ffff) + (region_end - cur_va)).div_ceil(0x20_0000);
+                    let (low, high) = slots.get(self, pd0, idx, ahead);
+                    (pd0 + idx * 16, low, high)
+                });
+                self.unsparsify_slot(root, slot, cur_va, step)?;
                 cur_va += step;
                 rem -= step;
             }
@@ -3127,17 +3136,14 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot, whose PD0 table is `pd0` (`None`: the
-    /// 512 MiB entry is not a directory).
+    /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot: `slot` is its PD0 entry's address and its
+    /// low and high words (`None`: the 512 MiB entry is not a directory).
     #[inline(never)]
-    fn unsparsify_slot(&mut self, root: u64, pd0: Option<u64>, va: u64, len: u64) -> Result<(), i32> {
-        if let Some(pd0) = pd0 {
-            let slot_off = ((va >> 21) & 0xff) * 16;
-            let low = self.rd64(pd0 + slot_off);
-            let high = self.rd64(pd0 + slot_off + 8);
+    fn unsparsify_slot(&mut self, root: u64, slot: Option<(u64, u64, u64)>, va: u64, len: u64) -> Result<(), i32> {
+        if let Some((entry, low, high)) = slot {
             if low == SPARSE_PDE && high == 0 {
                 if (va & 0x1f_ffff) == 0 && len == 0x20_0000 {
-                    self.wr64(pd0 + slot_off, 0);
+                    self.wr64(entry, 0);
                 } else {
                     let pt_idx = (va >> 12) & 0x1ff;
                     let small_pt = self.prepare_small_pt(root, va, pt_idx, len >> 12)?;
@@ -3888,6 +3894,15 @@ mod tests {
             }
         }
         assert_eq!(mem.rd64(pd0 + 10 * 16), 0, "slot 10 is outside the range");
+        // Freeing the range again leaves no page and no sparse entry in any of the ten slots.
+        mem.unsparsify_range(root, base, 10 << 21).unwrap();
+        for i in 0..10u64 {
+            let low = mem.rd64(pd0 + i * 16);
+            assert!(low != SPARSE_PDE && low & 1 == 0, "slot {i} after unsparsify: {low:#x}");
+            for page in [0u64, 0x5000, 0x9000, 0x1f_f000] {
+                assert_eq!(mem.probe4k(root, base + (i << 21) + page).1, 0, "slot {i} page {page:#x}");
+            }
+        }
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
         assert!(sys_pool.close());
