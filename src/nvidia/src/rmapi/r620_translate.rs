@@ -349,7 +349,7 @@ pub const CMD_GET_ZBC_CLEAR_TABLE_SIZE: u32 = 0x9096_0106;
 /// Stock 620.85.02 on a GA102 answers COLOR `(1, 30)`, DEPTH `(1, 2)`, STENCIL `(1, 15)` (ioctl capture of a
 /// Vulkan CTS case); 580 GSP-RM answers DEPTH `(1, 15)`, so 620 userspace read 13 more depth entries
 /// (`0x9096_0107`) per table walk. COLOR and STENCIL are left as 580 answered. The 580 firmware's depth table
-/// still holds 15 entries: stock divergence SD-126.
+/// still holds 15 entries: stock divergence SD-127.
 pub fn zbc_table_size_reply_r620(params: &mut [u8]) {
     if params.len() < 12 {
         return;

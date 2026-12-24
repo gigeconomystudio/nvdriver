@@ -4692,7 +4692,7 @@ pub(crate) fn pre_for_file(
 
 /// A reply of 580 GSP-RM (cached or fresh, cache entries keep the 580 answer) to a control whose
 /// answer 620 GSP-RM computes differently, rewritten for a caller that negotiated R620 or later.
-/// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-126); a failed control is
+/// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-127); a failed control is
 /// left alone. The version is the issuing file's explicit negotiation (`file_owner` first, then a registered
 /// target `owner`), never the driver's advertised one, so an unnegotiated caller keeps the 580 answer.
 #[allow(clippy::too_many_arguments)]
