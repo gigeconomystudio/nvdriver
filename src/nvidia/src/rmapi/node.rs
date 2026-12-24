@@ -1620,13 +1620,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// `NV_ESC_RM_MAP_MEMORY` for a caller of any userspace version: the 580 answer, and for an R620+
     /// caller the reply flags without the 580 caching-type field (`memory::map_flags_returned_r620`).
-    fn map_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &mut [u8]) -> NvStatus {
+    ///
+    /// The reply layout follows the issuing file's explicit negotiation (`file_owner` first, then a
+    /// registered target's), as the other R620 layouts do; an unnegotiated caller keeps the 580 answer.
+    fn map_memory(
+        &mut self,
+        os: &mut dyn OsMemory,
+        caller: &Caller,
+        file_owner: u64,
+        top: &mut [u8],
+    ) -> NvStatus {
         let sent = word(top, 44);
         let result = self.map_memory_580(os, caller, top);
-        if self
-            .negotiated_major(caller.owner)
-            .is_some_and(|major| major >= 620)
-        {
+        if self.userspace_from_r620_for_caller(file_owner, caller.owner, caller.pid, None) {
             set_word(
                 top,
                 44,
@@ -5059,7 +5065,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_DUP_OBJECT => self.dup_object(os, engine, caller, top),
             escape::RM_SHARE => self.share_object(caller, top),
-            escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
+            escape::RM_MAP_MEMORY => self.map_memory(os, caller, file_owner, top),
             escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
             0x57 => self.map_memory_dma(os, engine, caller, top),
             0x58 => self.unmap_memory_dma(os, engine, caller, top),
