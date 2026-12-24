@@ -1984,14 +1984,18 @@ a new entry starts at SD-26.
   base (`vaStart` 0), but a default set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x801812`, privileged) is a
   0x90f1 object's space and starts at that object's `vaBase`.
 - **nvdriver:** on the GSP-RM route `vaRangeLo` for `hVASpace` 0 is 1 MiB, except on a device that has had a
-  successful `0x801812`: there GSP-RM's answer stays. GSP-RM starts a space made without a base at 64 MiB, so
-  when the default was set from a 0x90f1 made without `vaBase`, ours says 64 MiB where stock says 1 MiB. A device
-  that shares (`hClientShare`) another client's device whose default was set is answered 1 MiB.
-- **Why:** the kernel side does not follow which 0x90f1 a `0x801812` names, or share chains, on this route.
+  `0x801812` that may have applied (GSP-RM accepted it, or its outcome was lost after the request was posted) and
+  on a duplicate of such a device made afterwards: there GSP-RM's answer stays. GSP-RM starts a space made without
+  a base at 64 MiB, so when the default was set from a 0x90f1 made without `vaBase`, ours says 64 MiB where stock
+  says 1 MiB. A device that shares (`hClientShare`) another client's device whose default was set, and a duplicate
+  made before a set through its source (or the source after a set through the duplicate), is answered 1 MiB.
+- **Why:** the kernel side does not follow which 0x90f1 a `0x801812` names, share chains, or which mirrors are
+  duplicates of one device, on this route.
 - **Stock's likely reason:** not applicable (CPU-RM owns these objects).
 - **Suspect it when:** a kernel client (UVM) that sets a device default space sees a different `vaRangeLo` than
   under stock, or allocates VA below 64 MiB on stock and not on ours.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`answer_cpu_rm_device_dma`, `Mirror::default_vaspace_set`).
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`answer_cpu_rm_device_dma`, `mark_default_vaspace_set`,
+  `Mirror::default_vaspace_set`, `post_dup_object`).
 - **Status:** open.
 
 ### SD-132: only the fan policy's thermal channel comes from the ROM
