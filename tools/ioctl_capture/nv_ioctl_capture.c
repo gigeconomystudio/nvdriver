@@ -4,8 +4,9 @@
 //   gcc -shared -fPIC -O1 -pthread -o nv_ioctl_capture.so nv_ioctl_capture.c -ldl
 //   NV_CAPTURE_OUT=/path/capture.jsonl LD_PRELOAD=./nv_ioctl_capture.so <workload>
 //
-// Per record: seq, tid, t_ns (CLOCK_MONOTONIC when the call started, comparable across the processes of
-// one boot), dur_ns, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
+// Per record: seq, tid, t_ns (CLOCK_MONOTONIC when the call started; comparable across the processes of
+// one boot that share a time namespace, since each namespace may offset the clock), dur_ns, dev, request,
+// nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b), NVKMS (0x0), and DRM buffer ioctls the nested
 // parameter buffer "pin"/"pout", heap-allocated per call up to MAX_PARAM_BYTES (16 MiB).
 // If a requested parameter buffer exceeds MAX_PARAM_BYTES, cannot be allocated, or cannot be read
