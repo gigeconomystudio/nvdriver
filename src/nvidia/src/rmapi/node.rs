@@ -1622,7 +1622,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// caller the reply flags without the 580 caching-type field (`memory::map_flags_returned_r620`).
     ///
     /// The reply layout follows the issuing file's explicit negotiation (`file_owner` first, then a
-    /// registered target's), as the other R620 layouts do; an unnegotiated caller keeps the 580 answer.
+    /// registered target's); an unnegotiated caller keeps the 580 answer, whatever another file of the
+    /// same process negotiated.
     fn map_memory(
         &mut self,
         os: &mut dyn OsMemory,
@@ -1632,7 +1633,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) -> NvStatus {
         let sent = word(top, 44);
         let result = self.map_memory_580(os, caller, top);
-        if self.userspace_from_r620_for_caller(file_owner, caller.owner, caller.pid, None) {
+        if self.userspace_from_r620_for(file_owner, caller.owner) {
             set_word(
                 top,
                 44,

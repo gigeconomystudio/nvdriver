@@ -1153,6 +1153,7 @@ fn map_memory_returns_the_caching_type_to_580_userspace_only() {
     let (r620, r580) = (0x6200u64, 0x5800u64);
     let replies = map_memory_replies(
         b"580.178.04",
+        0,
         &[(r620, b"620.85.02"), (r580, b"580.178.04")],
         &[(r620, r620), (r580, r580)],
     );
@@ -1178,6 +1179,7 @@ fn map_memory_reply_follows_the_issuing_files_negotiation() {
     let (r620, r580) = (0x6200u64, 0x5800u64);
     let replies = map_memory_replies(
         b"580.178.04",
+        0,
         &[(r620, b"620.85.02"), (r580, b"580.178.04")],
         &[(r580, r620), (r620, r580)],
     );
@@ -1192,18 +1194,35 @@ fn map_memory_reply_follows_the_issuing_files_negotiation() {
 #[test]
 fn map_memory_gives_an_unnegotiated_caller_the_580_flags() {
     let owner = 0x7000u64;
-    let replies = map_memory_replies(b"620.85.02", &[], &[(owner, owner)]);
+    let replies = map_memory_replies(b"620.85.02", 0, &[], &[(owner, owner)]);
     assert_eq!(
         &replies[..2],
         &[(owner, 0, 0x300_8000), (owner, 1, 0x300_8001)]
     );
 }
 
-/// Negotiates each `(owner, version)`, then for each `(issuing file, caller)` makes a client, a device and a
+/// Another file of the same process that negotiated R620 does not make an unnegotiated issuing file R620.
+#[test]
+fn map_memory_ignores_another_files_negotiation_in_the_same_process() {
+    let (r620, quiet) = (0x6200u64, 0x7000u64);
+    let replies = map_memory_replies(
+        b"580.178.04",
+        4242,
+        &[(r620, b"620.85.02")],
+        &[(quiet, quiet)],
+    );
+    assert_eq!(
+        &replies[..2],
+        &[(quiet, 0, 0x300_8000), (quiet, 1, 0x300_8001)]
+    );
+}
+
+/// Negotiates each `(owner, version)` (every call from process `pid`), then for each `(issuing file, caller)` makes a client, a device and a
 /// system memory object as the caller and maps it four times (flags 0, read-only, every caching-type bit, and a
 /// refused map) from the issuing file. Returns `(issuing file, sent flags, reply flags)` per map.
 fn map_memory_replies(
     driver_version: &[u8],
+    pid: u32,
     negotiate: &[(u64, &[u8])],
     maps: &[(u64, u64)],
 ) -> Vec<(u64, u32, u32)> {
@@ -1217,7 +1236,7 @@ fn map_memory_replies(
     let call = |owner: u64, escape| Call {
         caller: Caller {
             owner,
-            pid: 0,
+            pid,
             admin: false,
             gpu_access: 1,
             pinned: false,
