@@ -4592,6 +4592,26 @@ impl Ga10xGpu {
                 return None;
             }
         }
+        // The probe shares boot's GSP-RM transport, whose third unanswered request gives GSP-RM up
+        // (`rpc_timed_out`). It stops at its first transport error, so it can add at most one; it runs only while
+        // none has been counted, so an optional diagnostic can never be the request that fails the boot.
+        if self.gsp.is_null() {
+            return None;
+        }
+        // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
+        // whole boot; this is a plain read of one field.
+        let timeouts = unsafe { (*self.gsp).rpc_timeouts() };
+        if timeouts != 0 {
+            ga10x_gsp::error(
+                self.pci,
+                b"nvlink probe: skipped, GSP-RM already left requests unanswered this boot (count)\0",
+                u64::from(timeouts),
+                0,
+                0,
+                0,
+            );
+            return None;
+        }
         let layout = nvlink_gsp::Layout::for_firmware(self.gmc());
         let Ok(mut pb) = crate::ga10x_mem::params(layout.map_or(0, |l| l.max_param_bytes())) else {
             ga10x_gsp::error(self.pci, b"nvlink probe: no memory for its parameters; skipped\0", 0, 0, 0, 0);
@@ -5029,7 +5049,8 @@ impl Ga10xGpu {
         if ga100 {
             self.ce_pce_lce_update();
         }
-        // opt-in (`ga10x_nvlink=probe`), read-only, and never fails the boot
+        // opt-in (`ga10x_nvlink=probe`) and read-only; skipped once a request went unanswered, so it never spends the
+        // timeout budget the boot needs
         let _ = self.nvlink_probe();
         if self.mem.ce_class_db {
             self.ce_class_db();
@@ -8558,6 +8579,24 @@ mod tests {
         let r = report.unwrap();
         assert_eq!((r.sent, r.failed, r.device_answered), (1, 1, false));
         assert!(writes >= 1);
+    }
+
+    /// `ga10x_nvlink=probe` after GSP-RM already left a request unanswered this boot: skipped, no control sent, so the
+    /// optional probe never spends the unanswered-request budget the boot needs (`rpc_timed_out`).
+    #[test]
+    fn nvlink_probe_is_skipped_once_a_request_went_unanswered() {
+        let _param = NvlinkParam::set(c"probe");
+        for counted in [1u8, 2] {
+            let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                gsp.set_rpc_timeouts_for_test(counted);
+                let report = crate::ga10x::with_test_control_gpu(0x0007_0204, &mut *gsp, || {
+                    crate::ga10x::get(0x0007_0204).unwrap().nvlink_probe()
+                });
+                (report, gsp.test_cmdq_writes())
+            });
+            assert_eq!(report, None, "{counted}");
+            assert_eq!(writes, 0, "{counted}");
+        }
     }
 
 }

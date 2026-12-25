@@ -1517,8 +1517,8 @@ a new entry starts at SD-26.
   KernelNvlink as absent; any other refusal is logged and the next query is still sent.
 - **Why:** to see what GSP-RM reports on a GSP-route GPU when the CPU side has sent it nothing, before any of the
   StateLoad, training and peer setup steps are written. The probe needs only controls whose stock use is a query.
-- **Stock's likely reason:** stock asks for the state of links it has set up itself; it has no use for a view before
-  that.
+- **Stock's likely reason:** guess: stock asks for the state of links it has set up itself, and has no use for a view
+  before that.
 - **Suspect it when:** a GPU booted with `ga10x_nvlink=probe` logs an Xid, a GSP-RM error or a transport error right
   after the `nvlink probe:` lines (the GSP-RM handlers are closed; that they only read is inferred from their stock
   use and their headers, not read from the firmware), or a link's state differs between two boots with and without
