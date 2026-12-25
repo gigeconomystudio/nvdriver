@@ -1552,6 +1552,16 @@ pub fn build_version_v2_with_version(
 /// `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` (16 bytes).
 pub const CMD_VGPU_GET_VGPU_VERSION: u32 = 0x137;
 
+/// Client-object controls whose reply depends on the release the caller is served: the issuing file's negotiated
+/// version, else the driver's ([`VersionStore::copy_effective`]). The control node loads the negotiated version only
+/// for these, and the kernel adapter takes the version lock around them.
+pub const fn serves_negotiated_version(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        CMD_BUILD_VERSION | CMD_BUILD_VERSION_V2 | CMD_VGPU_GET_VGPU_VERSION
+    )
+}
+
 /// The host's supported vGPU range of each release whose source was read: `GRIDSW_VERSION_EXTERNAL(major, minor)`
 /// (major in bits 31:16, minor in 15:0) of `NV_VGPU_MIN/MAX_SUPPORTED_GRIDSW_VERSION_EXTERNAL_*`
 /// (580.178.04 `src/nvidia/inc/kernel/vgpu/vgpu_version.h:106-121`: 0x12.1 to 0x1a.1; 620.85.02 `vgpu_version.h:108-123`:
