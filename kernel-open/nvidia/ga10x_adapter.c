@@ -83,6 +83,20 @@ bool nv_rs_uvm_kchan_enabled(void)
     return uvm_kchan;
 }
 
+/* Off by default. probe: after GSP-RM is up, send only the read-only internal NVLink queries stock's CPU-RM sends
+ * (device and IOCTRL info, ARE_LINKS_TRAINED, link and clock info) and log the answers (nvlink_gsp.rs). */
+static char *ga10x_nvlink = "off";
+module_param(ga10x_nvlink, charp, 0444);
+MODULE_PARM_DESC(ga10x_nvlink, "GA10x path on GSP-RM: probe = after GSP-RM is up, send only the read-only internal "
+                 "NVLink queries (discovery, IOCTRL info, links trained, link state and clocks) and log what GSP-RM "
+                 "answers; nothing is trained or kept. off (default) sends none. See docs/MODULE_PARAMETERS.md");
+
+const char *nv_rs_ga10x_nvlink(void);
+const char *nv_rs_ga10x_nvlink(void)
+{
+    return ga10x_nvlink ? ga10x_nvlink : "off";
+}
+
 /* The UVM kernel channel's producer mutex (uvm_kchan.rs): held for each push's submit and wait, and while a channel's
  * push port is published or withdrawn. A leaf: nothing holding it takes another lock that may wait. */
 static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
