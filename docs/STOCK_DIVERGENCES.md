@@ -564,10 +564,12 @@ a new entry starts at SD-26.
   (`libnvidia-glcore.so.620.85.02` at `0xe07860`, the `VkPhysicalDeviceMemoryBudgetPropertiesEXT` filler: RUSD
   `freePmaMemory` at `0xe07b30`, else `0x20801301` index `0x16` at `0xe07a31`, KiB << 10, plus the usage at
   `0xe07a4f`). On an idle RTX 3090 stock reports a budget of 0x5e46e0000 [O].
-- **nvdriver:** the kernel side carves its own area off the top of GSP-RM's heap (`plan_internal_vram_split`) and the
-  client heap is the rest (`[client_base, client_last]`); `HEAP_FREE` and `freePmaMemory` are that heap less what
-  clients hold (`gsp_route::heap_info`). On the RTX 3090 (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1,
-  no decoded region table, so `HEAP_SIZE` is the client heap too) the area is 126 MiB (0x7e00000 [HW]: 40 GR context
+- **nvdriver:** `plan_internal_vram_split` places the kernel pool at the bottom of GSP-RM's heap when the BAR1 and
+  client-space checks allow it, otherwise at the top. `HEAP_FREE` and `freePmaMemory` are the client heap
+  (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`). On the measured RTX 3090
+  (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so `HEAP_SIZE` is the client
+  heap too), bottom placement would leave less than 128 MiB of BAR1 for clients. The pool at the top is
+  126 MiB (0x7e00000 [HW]: 40 GR context
   sets of 0x1ad000 = 66.9 MiB, `heap / 512` = 47.3 MiB for page tables, GR global buffers (0x8f5000 logged plus the
   two access maps), 12 KiB BAR1 tables, 128 KiB display and scrubber, 2 MiB rounding) plus 896 KiB above it that the
   2 MiB-aligned top leaves unused, 0x7ee0000 in all, against stock's 0x30000 + 0x5e40000 (94.4 MiB; the

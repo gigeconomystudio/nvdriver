@@ -523,9 +523,9 @@ impl InternalVramPlan {
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
 ///
-/// The pool is larger than the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`, whose contexts
-/// are 39 MiB rather than `slots` context sets) and the client heap is what is left, so `HEAP_FREE` and the Vulkan
-/// device-local budget read lower than stock's (stock divergence SD-177).
+/// On the measured RTX 3090 the pool exceeds the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`
+/// budgets 39 MiB for contexts). This accounts for part of the observed `HEAP_FREE` and Vulkan budget gap
+/// (stock divergence SD-177).
 pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
     const MIB: u64 = 1 << 20;
     const PAGE_2M: u64 = 2 * MIB;
