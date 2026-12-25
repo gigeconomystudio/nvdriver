@@ -1993,6 +1993,8 @@ a new entry starts at SD-26.
   Another client of the same program that has not used it goes on as before. The client's memory stays allocated, also
   after the program has ended, until the stop of the GPU is confirmed. Nothing confirms it later for a GPU that stays
   quarantined, so then it takes a reboot.
+  Pages whose unmap on such a GPU was not confirmed before it ended stay allocated in the same way, whoever owned them.
+  Each later free of any program tries their unmap again.
   Not covered: the display module's own client, whose frees go on as before, so a buffer that the display writes to can
   be handed out again; and the program's memory on a second GPU, if the last close of that GPU's node comes before the
   close of its control node.
@@ -2001,7 +2003,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** after a GPU was lost or `GSP-RM not confirmed stopped`, a program gets `NV_ERR_INVALID_STATE`
   (`0x40`) from every free in one of its clients, also for objects on its other GPUs, and that memory stays in use after
   it has ended.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`).
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`),
+  `src/nvidia/kernel/gsp_route.rs` (`ended_gpu_may_dma`).
 - **Status:** open. Tested on the host only.
 
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
@@ -2482,13 +2485,14 @@ a new entry starts at SD-26.
   the TPC number that counts through the PES units; the TPC and GPC registers take the register index.
 - **nvdriver:** `program_cwd_floorsweep` counts the TPCs of GPC 0, then those of GPC 1, and so on: `0x03020100` and
   `1` in the same registers. It uses the register index in all of them. `gr_init.rs` calculates stock's order, but
-  nothing writes it. `0x2080121b` reports the numbers that nvdriver wrote.
-- **Why:** not a decision. The control has to agree with the hardware until the hardware gets stock's order.
+  nothing writes it. `0x2080121b` and `0x2080120f` report the numbers that nvdriver wrote.
+- **Why:** not a decision. The controls have to agree with the hardware until the hardware gets stock's order.
 - **Stock's likely reason:** inferred: work that does not fill the GPU is spread over the GPCs.
 - **Suspect it when:** an SM number on a GV100 names another GPC or TPC than with stock, or a load that is smaller
   than the GPU is slower than with stock.
 - **Code:** `src/nvidia/src/gpu/gr_golden.rs` (`cwd_sm_order`, `program_cwd_floorsweep`),
-  `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`), comments `stock divergence SD-178`.
+  `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`,
+  `gr_sm_to_gpc_tpc`), comments `stock divergence SD-178`.
 - **Status:** open. The effect on speed was not measured.
 
 ### SD-151: the PMU table walk checks only the rows of the application it looks for
@@ -2795,6 +2799,20 @@ a new entry starts at SD-26.
   `nvidia-smi dmon -s v` shows 0 for power and thermal violations while a reason is active.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`), `src/nvidia/kernel/pmu_bringup.rs`
   (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
+- **Status:** open.
+
+### SD-179: a GPC or TPC fuse word that cannot be read gives no answer
+- **Stock:** `_nv018499rm` and `_nv018518rm` make the GPC and TPC masks from the fuse words `0x21c1c` and
+  `0x21c38 + 4 * GPC` without a check of the value. With `0xbadf1100` in `0x21c38` the GPC gets all its TPCs, and with
+  all ones it gets none (GV100, run offline).
+- **nvdriver:** `GrFloorsweeping::from_read` refuses a used word that is all ones or `0xbadxxxxx`. The graphics
+  information controls then answer `NOT_SUPPORTED` or an older good value, and the next open of the device node reads
+  the words again.
+- **Why:** such a word says nothing about the GPU, and a program cannot tell a wrong TPC count from a right one.
+- **Stock's likely reason:** guess: its register read reports the error, and a lost GPU stops other calls soon.
+- **Suspect it when:** `nvidia-smi -q` or CUDA has no GPC, TPC or core count on a Maxwell, Pascal or Volta GPU that
+  works in other respects.
+- **Code:** `GrFloorsweeping::from_read` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
 ### SD-147: Maxwell answers a temperature limit only without the sensor offset
