@@ -7513,12 +7513,17 @@ fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp)
     // SAFETY: a switch of the single-threaded test adapter; nothing reads a register once `pci` is closed below
     unsafe { fixture_gsp_regs_of(pci) };
     gsp.pci = pci;
-    let result = run(gsp);
+    // A failing `run` still gives back the queue memory and the handle: a DMA allocation left live makes every later
+    // `fixture_pci_close` of the test binary fail, and so every later test that closes one.
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| run(gsp)));
     gsp.pci = ptr::null_mut();
     gsp.shm.free(&mut gsp.dma);
-    assert!(gsp.dma.close_in_place().is_ok());
+    let dma_closed = gsp.dma.close_in_place().is_ok();
     drop(state);
-    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    let pci_closed = unsafe { fixture_pci_close(pci) };
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(dma_closed);
+    assert_eq!(pci_closed, 0);
     result
 }
 
