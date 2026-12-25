@@ -1405,6 +1405,57 @@ fn display_internal_controls_reach_the_object_layer_for_kernel_callers() {
     assert_eq!(objects.0, 3);
 }
 
+// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (0x20800a45, no parameters) is ROUTE_TO_PHYSICAL |
+// INTERNAL (0xc0) too: NOT_SUPPORTED to every caller outside RM, INVALID_ARGUMENT for parameters, as stock. An
+// in-kernel caller passes (stock divergence SD-176).
+#[test]
+fn pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let cmd = 0x2080_0a45;
+    assert_eq!(control_info(cmd).unwrap().flags, 0xc0);
+    assert_eq!(control_info(cmd).unwrap().param_size, 0);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    for who in [&CALLER, &admin] {
+        let (st, _) =
+            subdevice_control_bytes(&mut server, &mut objects, who, root, (cmd, 0, false), 0xa5);
+        assert_eq!(st, status::NOT_SUPPORTED);
+        for (size, pointer) in [(0, true), (4, true)] {
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size, pointer),
+                0xa5,
+            );
+            assert_eq!(st, status::INVALID_ARGUMENT, "{size}");
+            assert!(bytes.iter().all(|&b| b == 0xa5), "{size}: nothing written");
+        }
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let mut server = Server::<4, 64>::new();
+    let root = subdevice_tree(&mut server, &mut objects, &kernel);
+    let (st, _) = subdevice_control_bytes(
+        &mut server,
+        &mut objects,
+        &kernel,
+        root,
+        (cmd, 0, false),
+        0xa5,
+    );
+    assert_eq!(st, status::OK);
+    assert_eq!(objects.0, 1);
+}
+
 #[test]
 fn native_control_keeps_non_privileged_admin_and_kernel_controls() {
     let mut server = Server::<4, 64>::new();

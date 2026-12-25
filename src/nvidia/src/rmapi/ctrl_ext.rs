@@ -78,7 +78,16 @@ pub const CMD_CIPHER_SESSION_KEY_STATUS: u32 = 0x2080_0905;
 pub const CMD_INTERNAL_DISP_0A01: u32 = 0x2080_0a01;
 /// `_nv058065rm` (1 B): reads `nvlink+0x306d0` (`0` on GV100), returns `OK`.
 pub const CMD_INTERNAL_NVLINK_GET_306D0: u32 = 0x2080_0a29;
-/// `_nv058104rm` (0 B): `perf+0x1ff8 == 0` on GV100 -> `INVALID_STATE` (`0x40`).
+/// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK, `_nv058104rm` (0 B): `perf+0x1ff8 == 0` on GV100 ->
+/// `INVALID_STATE` (`0x40`).
+///
+/// The whole handler: `INVALID_STATE` without the Perf object (`gpu+0x2068`), the Pmgr object (`gpu+0x22e8`), Perf's
+/// Virtual P-state 1.0 container (`perf+0x1ff8`, `_nv051079rm`) or `pmgr+0x2d8`; `NOT_SUPPORTED` when the container
+/// is empty (byte 0 clear or u16 `+0x1a == 0xffff`, the test `_nv051079rm` makes before it reads slot 0x10); else
+/// `OK`. Its flags are ROUTE_TO_PHYSICAL | INTERNAL (0xc0): stock refuses it to every caller outside RM
+/// (`serverControl_ValidateCookie`, `_nv056312rm` +0x65: `NOT_SUPPORTED`; its one caller is RM's own platform
+/// request handler), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here, with the GV100 answer on every pre-GSP chip (stock divergence SD-176).
 pub const CMD_INTERNAL_PERF_CHECK_1FF8: u32 = 0x2080_0a45;
 /// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION, `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100
 /// -> `NOT_SUPPORTED`; with a display object `ipVersion` is the display HAL's (`disp` vtable +0x6e0) and `OK`
@@ -662,6 +671,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_INTERNAL_DISP_0AF0
         | CMD_INTERNAL_UNSUP_0AFA => status::NOT_SUPPORTED,
         CMD_INTERNAL_NVLINK_GET_306D0 => zero_and_return(params, 1, status::OK),
+        // 0x20800a45 answers as a GPU without a Virtual P-state 1.0 table (stock divergence SD-176).
         CMD_INTERNAL_PERF_CHECK_1FF8 | CMD_INTERNAL_GSP_GET_LOG_0ADA => status::INVALID_STATE,
         CMD_INTERNAL_LOOKUP_DEVID_0A55 => internal_lookup_devid_0a55(params),
         CMD_INTERNAL_ZERO_UNSUP_0A5C => zero_and_return(params, 2112, status::NOT_SUPPORTED),

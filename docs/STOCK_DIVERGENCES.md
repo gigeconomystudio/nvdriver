@@ -2766,6 +2766,32 @@ a new entry starts at SD-26.
   `gsp_route::validate`.
 - **Status:** open.
 
+### SD-176: a kernel caller gets an answer to the INTERNAL control `0x20800a45`, and the GV100 one on every pre-GSP chip
+- **Stock:** NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (no parameters) has flags 0xc0,
+  ROUTE_TO_PHYSICAL | INTERNAL (`g_subdevice_nvoc.c`, 580.178.04 and 620.85.02). Every caller outside RM, kernel
+  modules included, gets `INVALID_ARGUMENT` for parameters (`_rmapiRmControl`), else `NOT_SUPPORTED`
+  (`serverControl_ValidateCookie`; `_nv056312rm` +0x65 in the closed 580 `nv-kernel.o`). Its one caller is RM's own
+  platform request handler (`platform_request_handler.c`, when the ACPI GPS `_DSM` is there), which sends it to GSP-RM
+  on Turing and later. On Maxwell to Volta the physical handler `_nv058104rm` runs in the same module:
+  `INVALID_STATE` without the Perf object (`gpu+0x2068`), the Pmgr object (`gpu+0x22e8`), Perf's Virtual P-state 1.0
+  container (`perf+0x1ff8`, built by `_nv051079rm` from the VBIOS table) or `pmgr+0x2d8`; `NOT_SUPPORTED` when the
+  container is empty (byte 0 clear or u16 `+0x1a == 0xffff`); else `OK`.
+- **nvdriver:** user callers get stock's answer (`ControlMethod::caller_check`, `gsp_route::validate`). nvdriver's
+  in-kernel callers pass the INTERNAL check. Without GSP-RM they get `INVALID_STATE` on every chip, GV100's answer
+  (no Virtual P-state 1.0 container). With GSP-RM the control goes to GSP-RM.
+- **Why:** nvdriver's own kernel code stands where RM's own calls stand. The handler is not modelled for other
+  pre-GSP chips: it needs to know whether the VBIOS gave Perf a non-empty Virtual P-state 1.0 table (a GM107 such as
+  the GTX 750 Ti has one, `reports/vpstate10-rea/`) and what `pmgr+0x2d8` is and when stock sets it, which no REA
+  here has resolved. Nothing in nvdriver sends the control.
+- **Stock's likely reason:** INTERNAL controls are the protocol between CPU-RM and the physical RM, not an API.
+- **Suspect it when:** a kernel module gets `0x40` (Maxwell, Pascal) or a GSP-RM answer (Turing and later) where stock
+  gives `0x56`. No client of the stock driver sends this control (`nvidia-modeset` does not name it, and the command
+  number is not in the 580.178.04 userspace libraries and tools).
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_INTERNAL_PERF_CHECK_1FF8`, `dispatch`), comments
+  `stock divergence SD-176`; the kernel-caller pass is `ControlMethod::caller_check` (`control_access.rs`) and
+  `gsp_route::validate`.
+- **Status:** open.
+
 ### SD-127: R620 userspace on 580 GSP-RM is told the 620 ZBC depth table size, not the firmware's own
 - **Stock:** 620.85.02 CPU-RM forwards `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`0x9096_0106`, ROUTE_TO_PHYSICAL)
   to 620 GSP-RM, whose handler answers DEPTH from a per-chip size HAL (3 on every variant that is not the 0 stub, so `(1, 2)`) and an
