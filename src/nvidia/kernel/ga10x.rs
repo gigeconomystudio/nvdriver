@@ -8748,7 +8748,10 @@ mod tests {
             let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
                 gsp.set_rpc_timeouts_for_test(counted);
                 let report = crate::ga10x::with_test_control_gpu(0x0007_0204, &mut *gsp, || {
-                    crate::ga10x::get(0x0007_0204).unwrap().nvlink_probe()
+                    let g = crate::ga10x::get(0x0007_0204).unwrap();
+                    // a GA102, so that without the guard `status` would go on to discovery and send a control
+                    g.test_set_ga102();
+                    g.nvlink_probe()
                 });
                 (report, gsp.test_cmdq_writes())
             });
