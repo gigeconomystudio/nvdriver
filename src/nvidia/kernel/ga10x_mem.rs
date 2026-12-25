@@ -909,6 +909,12 @@ impl Ga10xMem {
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
     /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
     pub fn drain_bar1_wc(&self) {
+        let _ = self.try_drain_bar1_wc();
+    }
+
+    /// [`Self::drain_bar1_wc`], failing when the BAR1 read could not be made (`nv_rs_pci_bar1_wc_read64`'s error, e.g.
+    /// `-ENODEV` once the GPU is gone).
+    pub fn try_drain_bar1_wc(&self) -> Result<(), i32> {
         if self.zero_fb {
             // Match the ARM64 DMA adapter's full-system mb() before MMIO.
             #[cfg(target_arch = "aarch64")]
@@ -918,12 +924,16 @@ impl Ga10xMem {
             }
             #[cfg(not(target_arch = "aarch64"))]
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            return;
+            return Ok(());
         }
         if self.pt_wc {
             let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            let rc = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            if rc != 0 {
+                return Err(rc);
+            }
         }
+        Ok(())
     }
 
     /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
@@ -967,13 +977,15 @@ impl Ga10xMem {
     /// read of `NV_PRAMIN` for writes through the BAR0 window (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`). It writes no
     /// `NV_UFLUSH_FB_FLUSH`: stock does not for page tables, and each read over Thunderbolt costs about 3 us. Used on
     /// Turing, Ampere and Ada only ([`crate::ga10x::Ga10xGpu::flush_pt_writes`]).
+    ///
+    /// A read that fails (a removed GPU) fails the flush, and the `NV_PRAMIN` read stays owed to the next flush.
     pub fn flush_pt_writes(&self) -> Result<(), i32> {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        if self.pramin_used.replace(false) {
+        if self.pramin_used.get() {
             self.regs.try_rd(PRAMIN)?;
+            self.pramin_used.set(false);
         }
-        self.drain_bar1_wc();
-        Ok(())
+        self.try_drain_bar1_wc()
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -5284,6 +5296,39 @@ mod tests {
         // SAFETY: as above.
         assert!(!unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
         // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    #[test]
+    fn a_page_table_flush_whose_read_fails_fails_and_owes_the_read() {
+        unsafe extern "C" {
+            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+            fn fixture_bar1_read_fails(rc: i32);
+        }
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid (no area, no BAR1 window, null register handle the fixture serves).
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.try_window(0x1234_0000).unwrap();
+        // The `NV_PRAMIN` read fails (the GPU is gone): the flush fails, and the next flush still reads it.
+        // SAFETY: fixture switches with plain arguments.
+        unsafe { fixture_gsp_read_fails_once(u64::from(PRAMIN), -19) };
+        assert_eq!(mem.flush_pt_writes(), Err(-19));
+        // SAFETY: a fixture switch without arguments.
+        unsafe { fixture_gsp_regs(true) };
+        mem.flush_pt_writes().unwrap();
+        // SAFETY: a plain read of the fixture's register log.
+        assert!(unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
+        // Writes through the BAR1 window whose drain read fails: the flush fails with that error.
+        mem.pt_wc = true;
+        // SAFETY: as above.
+        unsafe { fixture_bar1_read_fails(-19) };
+        assert_eq!(mem.flush_pt_writes(), Err(-19));
+        // SAFETY: as above.
+        unsafe { fixture_bar1_read_fails(0) };
+        mem.flush_pt_writes().unwrap();
+        mem.pt_wc = false;
+        // SAFETY: a fixture switch without arguments.
         unsafe { fixture_gsp_regs(false) };
     }
 }
