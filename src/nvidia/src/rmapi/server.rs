@@ -3108,27 +3108,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// control or caller. The control node asks it for a block above the adapter's copy bound (`node::MAX_PARAMS`):
     /// stock copies such a block in (up to `RMAPI_PARAM_COPY_MAX_PARAMS_SIZE_PRIVILEGED`, 32 MiB, for a method that
     /// is not NON_PRIVILEGED; 620.85.02 `control.c:255-258`, `param_copy.c:83-99`) and then refuses it unread
-    /// (`serverControl_ValidateCookie`); here nothing is copied (stock divergence SD-191).
-    pub fn control_refusal(&self, caller: &Caller, request: &Control) -> Option<NvStatus> {
+    /// (`serverControl_ValidateCookie`); here nothing is copied (stock divergence SD-191). `unmirrored` resolves a
+    /// handle of the client that has no resource here: the control node's forwarded GSP-RM device or subdevice, which
+    /// `Server::control` reaches only once the node has mirrored it (`Node::ensure_server_host_target`).
+    pub fn control_refusal(
+        &self,
+        caller: &Caller,
+        request: &Control,
+        unmirrored: impl FnOnce() -> Result<ObjectRef, NvStatus>,
+    ) -> Option<NvStatus> {
         if caller.is_kernel()
             || !control_info(request.cmd)
                 .is_some_and(|method| method.caller_check(PrivLevel::UserRoot).is_err())
         {
             return None;
         }
-        self.control_admission(caller, request).err()
+        let target = match self.control_target(request.client, request.object) {
+            Err(st)
+                if st == status::OBJECT_NOT_FOUND && self.client_slot(request.client).is_some() =>
+            {
+                unmirrored()
+            }
+            target => target,
+        };
+        target
+            .and_then(|object| self.control_admission(caller, request, object))
+            .err()
     }
 
-    /// The object and exported method of a control, after every check the original makes before the handler runs
-    /// that reads no parameter: the handle lookup, the object's method, the SERIALIZED flag, the interface's size
-    /// rules, then the prologue's flag checks. `Err(status)` to answer with. [`Self::control_with_version`] runs it
-    /// after the parameter checks that come first; [`Self::control_refusal`] alone, before any copy.
+    /// The exported method of a control on `object` (the handle lookup's result, [`Self::control_target`]), after
+    /// every check the original makes before the handler runs that reads no parameter: the object's method, the
+    /// SERIALIZED flag, the interface's size rules, then the prologue's flag checks. `Err(status)` to answer with.
+    /// [`Self::control_with_version`] runs it after the parameter checks that come first; [`Self::control_refusal`]
+    /// alone, before any copy.
     fn control_admission(
         &self,
         caller: &Caller,
         request: &Control,
+        object: ObjectRef,
     ) -> Result<(ObjectRef, ControlMethod), NvStatus> {
-        let object = self.control_target(request.client, request.object)?;
         let mut converted = false;
         // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
         // e.g. the event classes', differ between 580 and 615)
@@ -3292,7 +3310,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        let (object, method) = match self.control_admission(caller, request) {
+        let (object, method) = match self
+            .control_target(request.client, request.object)
+            .and_then(|object| self.control_admission(caller, request, object))
+        {
             Ok(admitted) => admitted,
             Err(status) => return status,
         };

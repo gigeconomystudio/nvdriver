@@ -54,6 +54,11 @@ pub const EOPNOTSUPP: i32 = -95;
 /// it holds is answered unread (`Server::control_refusal`), any other with INVALID_ARGUMENT.
 pub const MAX_PARAMS: usize = 0x4_0000;
 
+/// The external and NVOC class of the `Server` resource a forwarded GSP-RM `0x0080` device and `0x2080` subdevice
+/// (recorded only in `GpuClasses`) are mirrored to (`Node::ensure_server_host_target`).
+const MIRRORED_DEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_DEVICE, 0xe0ac20);
+const MIRRORED_SUBDEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3);
+
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
 /// query (`class_db::REGISTERS`), the PCE-LCE words of the copy-engine class update
@@ -1157,9 +1162,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     // a block that is not copied: a control refused whatever it holds (`0x2080_4003`,
                     // INTERNAL, 694,280 bytes in 580 and 695,432 in 620) is answered unread, as the adapter
                     // copies nothing above the bound either (`rmapi_node.c`); stock divergence SD-191
+                    // a forwarded GSP-RM device or subdevice is refused as the resource it would be mirrored to
+                    let request = control_request(top);
                     let refusal = self
                         .server
-                        .control_refusal(&caller, &control_request(top))
+                        .control_refusal(&caller, &request, || {
+                            self.host_target_mirror(request.client, request.object)?
+                                .ok_or(status::OBJECT_NOT_FOUND)
+                        })
                         .unwrap_or(status::INVALID_ARGUMENT);
                     set_word(top, 28, refusal.0);
                     Step::Finish(0)
@@ -5967,10 +5977,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .is_some_and(|e| e.kind == Kind::Device)
         {
             let mut dev_h = device;
-            if let Err(st) = self
-                .server
-                .import_resource(caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
-            {
+            let (class, internal_class) = MIRRORED_DEVICE;
+            if let Err(st) = self.server.import_resource(
+                caller,
+                client,
+                client,
+                &mut dev_h,
+                class,
+                internal_class,
+                false,
+            ) {
                 return st;
             }
         }
@@ -5992,45 +6008,74 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.server.resource_meta(client, object).is_some() {
             return status::OK;
         }
-        let Some(entry) = self.classes.find(client, object) else {
-            return status::OBJECT_NOT_FOUND;
+        let mirror = match self.host_target_mirror(client, object) {
+            Ok(Some(mirror)) => mirror,
+            Ok(None) => return status::OK,
+            Err(st) => return st,
         };
-        match entry.kind {
-            Kind::Device => self.ensure_server_device(caller, client, object),
+        if mirror.class != MIRRORED_SUBDEVICE.0 {
+            return self.ensure_server_device(caller, client, object);
+        }
+        let parent_dev = mirror.parent;
+        let had_parent = self.server.resource_meta(client, parent_dev).is_some();
+        let st = self.ensure_server_device(caller, client, parent_dev);
+        if st != status::OK {
+            return st;
+        }
+        let mut sub_h = object;
+        if let Err(st) = self.server.import_resource(
+            caller,
+            client,
+            parent_dev,
+            &mut sub_h,
+            mirror.class,
+            mirror.internal_class,
+            false,
+        ) {
+            if !had_parent {
+                self.server.remove_resource(client, parent_dev);
+            }
+            return st;
+        }
+        status::OK
+    }
+
+    /// The `Server` resource [`Self::ensure_server_host_target`] creates for a forwarded GSP-RM device or subdevice
+    /// recorded only in `self.classes`, found without creating it: `Ok(None)` for an object of another kind (nothing is
+    /// mirrored), OBJECT_NOT_FOUND for a handle `self.classes` does not hold, INVALID_OBJECT_PARENT for a subdevice
+    /// whose device is in neither table. [`Self::prepare_with_file_owner`] refuses a block above the copy bound on it
+    /// (`Server::control_refusal`) without the mirror.
+    fn host_target_mirror(
+        &self,
+        client: u32,
+        object: u32,
+    ) -> Result<Option<server::ObjectRef>, NvStatus> {
+        let entry = self
+            .classes
+            .find(client, object)
+            .ok_or(status::OBJECT_NOT_FOUND)?;
+        let (parent, (class, internal_class)) = match entry.kind {
+            Kind::Device => (client, MIRRORED_DEVICE),
             Kind::Subdevice => {
-                let parent_dev = entry.parent;
-                let had_parent = self.server.resource_meta(client, parent_dev).is_some();
-                if !had_parent
+                if self.server.resource_meta(client, entry.parent).is_none()
                     && !self
                         .classes
-                        .find(client, parent_dev)
+                        .find(client, entry.parent)
                         .is_some_and(|p| p.kind == Kind::Device)
                 {
-                    return status::INVALID_OBJECT_PARENT;
+                    return Err(status::INVALID_OBJECT_PARENT);
                 }
-                let st = self.ensure_server_device(caller, client, parent_dev);
-                if st != status::OK {
-                    return st;
-                }
-                let mut sub_h = object;
-                if let Err(st) = self.server.import_resource(
-                    caller,
-                    client,
-                    parent_dev,
-                    &mut sub_h,
-                    crate::rmapi::gpu::CLASS_SUBDEVICE,
-                    0x4b01b3,
-                    false,
-                ) {
-                    if !had_parent {
-                        self.server.remove_resource(client, parent_dev);
-                    }
-                    return st;
-                }
-                status::OK
+                (entry.parent, MIRRORED_SUBDEVICE)
             }
-            _ => status::OK,
-        }
+            _ => return Ok(None),
+        };
+        Ok(Some(server::ObjectRef {
+            client,
+            handle: object,
+            parent,
+            class,
+            internal_class,
+        }))
     }
 
     /// Copyout happens outside the node lock. A concurrent free and reuse
