@@ -10811,13 +10811,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
 
 /// The allocation [`modeset_vram_alloc`] and [`hmm_vram_root_alloc`] share: `size` contiguous bytes of video memory
 /// aligned to `align` in `region` for the kernel-internal RM client `client`, out of `ControlNode.classes.memory`,
-/// the allocator every client shares (so `FB_GET_INFO_V2` counts it), scrubbed or zeroed as a client 0x40 alloc, and
-/// recorded as memory object `client:handle` with `pte_kind`. Returns the grant, the handle and the GPU's instance
+/// the allocator every client shares (so `FB_GET_INFO_V2` and RUSD's `pmaMemoryInfo` count it), scrubbed or zeroed
+/// as a client 0x40 alloc, and recorded as memory object `client:handle` with `pte_kind`. Returns the grant, the handle and the GPU's instance
 /// generation, or a negative errno: `-EINVAL` for a request the allocator refuses as invalid, `-ENODEV` for a GPU
 /// gone meanwhile, else `-ENOMEM`.
 ///
 /// # Safety
-/// Caller holds `nv_rs_rmapi_lock`.
+/// Caller holds `nv_rs_rmapi_lock` and no GA10x GPU.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -10921,6 +10921,9 @@ unsafe fn kernel_vram_alloc(
             node.classes.memory.free_scatter_id(granted.scatter_id);
             return Err(-12); // -ENOMEM
         }
+        // stock's PMA runs `_memmgrPmaStatsUpdateCb` at the end of every `pmaAllocatePages`, whoever allocates; the
+        // modeset and HMM callers are outside any escape, so RUSD's `pmaMemoryInfo` is written here
+        crate::gsp_route::rusd_mem_refresh(node);
         Ok((granted, handle, gpu_gen))
     }
 }
@@ -11212,10 +11215,11 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
 
 /// Frees the kernel-internal video memory object `client:handle` of [`kernel_vram_alloc`] on `gpu`: its BAR1
 /// mappings first (a kernel `ioremap` and a dynamic BAR1 cookie go before the frames are scrubbed or handed back,
-/// #1272), then the object, then the frames once no duplicate or export still references `backing`.
+/// #1272), then the object, then the frames once no duplicate or export still references `backing`; RUSD's
+/// `pmaMemoryInfo` follows.
 ///
 /// # Safety
-/// Caller holds `nv_rs_rmapi_lock`.
+/// Caller holds `nv_rs_rmapi_lock` and no GA10x GPU.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn kernel_vram_free(
@@ -11237,6 +11241,8 @@ unsafe fn kernel_vram_free(
                 backing,
             );
         }
+        // and of every `pmaFreePages`, as for [`kernel_vram_alloc`]
+        crate::gsp_route::rusd_mem_refresh(node);
     }
 }
 

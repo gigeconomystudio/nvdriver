@@ -2489,8 +2489,9 @@ a new entry starts at SD-26.
   stock's Turing value; GA102's own idle value has not been recorded. The kernel side writes both RUSD sections:
   `bar1MemoryInfo` at the link and after every dynamic-window map, unmap and retried unmap, as stock does, and
   `pmaMemoryInfo` (from `HEAP_SIZE` and `HEAP_FREE`) at the link with what is already free (stock writes
-  free = total first), then at the end of each escape, close or GPU release that changed video memory instead of
-  inside each allocation and free. A section already published with the same values is not written again.
+  free = total first), then at the end of each escape, close or GPU release that changed video memory, and of each
+  allocation and free the kernel side makes for itself outside an escape (a modeset scanout buffer, an HMM root),
+  instead of inside each allocation and free. A section already published with the same values is not written again.
   A GPU without a dynamic window (a ReBAR GPU on 1:1 static BAR1) gets no `bar1MemoryInfo`: stock's static-BAR1
   formula (VA free plus the static map's size less the PMA memory in use) is not modelled, the section keeps
   timestamp 0, and 620 userspace tries its read 100,000 times before it falls back to `FB_GET_INFO`.
