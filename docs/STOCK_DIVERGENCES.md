@@ -1091,9 +1091,9 @@ a new entry starts at SD-26.
   fails with `ETIMEDOUT`: the channel's port takes no push any more (`ready` cleared, klog "uvm kchan: push not
   completed"), the GPU's pageable-fault service is withdrawn (`uvm_r620::kchan_broken`), the R620 pass ends early,
   and later passes skip the GPU. Its buffer stays registered until the GPU's teardown (`uvm_r620::unlink`).
-- **Why:** the wait holds the producer mutex and the fault service mutex (before #2071 step 2b also the RM API node
-  lock); an endless wait would stop every later push and pass, and the UVM kernel channel has no RC notifier here
-  that would end it.
+- **Why:** the wait holds the GPU's producer mutex and the fault service mutex (before #2071 step 2b also the RM API
+  node lock); an endless wait would stop every later push on that GPU and every later pass, and the UVM kernel channel
+  has no RC notifier here that would end it.
 - **Stock's likely reason:** a hung channel is reported by RC, which then sets the channel error the wait checks.
 - **Suspect it when:** after "uvm kchan: push not completed" a GA10x/AD10x GPU's replayable faults are no longer
   serviced (a faulting program waits, `UVM_PAGEABLE_MEM_ACCESS` reports 0 again) where stock would still be waiting.
@@ -1126,8 +1126,9 @@ a new entry starts at SD-26.
   `UVM_LOCK_ORDER_ISR`, open-gpu-kernel-modules 615.71.09) and no RM API lock; its pushes take the channel pool's
   lock (`UVM_LOCK_ORDER_CHANNEL`) to submit and not while they wait.
 - **nvdriver:** every GPU's pass, the publication of its buffer and its instance table take one
-  `nv_rs_uvm_r620_fault_mutex` (`Lock::FaultService`), and a push holds the producer mutex across its wait
-  (#2071 steps 2a and 2b). The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
+  `nv_rs_uvm_r620_fault_mutex` (`Lock::FaultService`), and a push holds its GPU's producer mutex across its wait
+  (#2071 steps 2a and 2b; one producer mutex per GPU since the follow-up to #2708, so a push waited for on one GPU
+  holds up no push on another, only the other GPUs' passes through the fault service mutex). The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
   UVM kernel channel has USERD in video memory (the sysmem USERD fell back, klog "uvm kchan: userd (in sysmem, addr,
   reason)" with 0): its pushes write GP_PUT through the stateful BAR0 window, so its pass runs in the worker's part
   under that lock. Until #2071 step 2c a GPU in mode 3 (`uvm_r620_faults=3`) is passed only when the worker gets
@@ -3918,3 +3919,17 @@ a new entry starts at SD-26.
 - **Suspect it when**: A GP100 query hits `0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`. Or `nvidia-smi -q -d ECC` on a Tesla P100 shows `N/A` for the register file or L2, where stock shows a count.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ecc_enabled_mask`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`).
 - **Status**: Open.
+
+## Pascal `GR_GET_INFO`
+
+### SD-209: Pascal `GR_GET_INFO` answers 8 clip rectangles on every board
+
+- **Stock:** index 0 (`MAXCLIPS`) is 8 or 1 by a board property that `_nv030821rm` takes from fuses and the VBIOS
+  (`_nv033663rm` sets the value). Stock 580.178.04, emulated with the public trace and
+  VBIOS of a Tesla P40, answers 1.
+- **nvdriver:** answers 8 on every Pascal GPU.
+- **Why:** nvdriver does not read that board property.
+- **Stock's likely reason:** Guess: the value separates product classes of one chip.
+- **Suspect it when:** a program on a Pascal GPU gets another clip rectangle limit than with stock.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`pascal_gr_info`, comment `stock divergence SD-209`).
+- **Status:** open.
