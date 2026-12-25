@@ -1558,6 +1558,35 @@ a new entry starts at SD-26.
   `0x20803001`/`0x20803002` arms), comments `stock divergence SD-271`.
 - **Status:** open (opt-in, default off). Not run on hardware.
 
+### SD-272: `ga10x_nvlink=train` runs the NVLink core library's discovery without StateLoad, for one GPU at a time
+
+- **Stock:** the NVLink core library runs on the CPU and reaches GSP-RM through one `CORE_CALLBACK` (`0x20800a24`) per
+  link step (`kernel_nvlinkcorelibcallback.c` 580.178.04, the same in 620.85.02). The GPU is registered with it in
+  StateLoad, after SYNC (`0x20803039`), `PROCESS_INIT_DISABLED_LINKS` (`0x2080303b`), `PROGRAM_LINK_SPEED`
+  (`0x20800a8f`) and before `ENABLE_LINKS` (`0x2080303a`, `kernel_nvlinkstate.c` :374-553). Discovery
+  (`knvlinkCoreGetRemoteDeviceInfo_IMPL`, `kernel_nvlinkcorelibtrain.c` :72-285) initialises every registered link of
+  every GPU in the system (one library per node) and pairs them; each new GPU connection then gets
+  `UPDATE_LINK_CONNECTION` (`0x20800a82`), `UPDATE_PEER_LINK_MASK` (`0x20800a7d`) on both GPUs, SYNC and
+  `UPDATE_CURRENT_CONFIG` (`0x20800a78`) and the CE remap (:249-257, :1565-1837). The library's discovery token is the
+  `nvlink_link`'s kernel address (`nvlink_kern_registration_entry.c` :303). `POST_INITOPTIMIZE` is resent a second
+  apart until GSP-RM answers `bPollDone`; only a failed request or the 10 s thread timeout set before the loop ends it
+  (KCB :583-662). `knvlinkCoreSetRxSublinkModeCallback` alone sends its block without clearing it first (:989-1029).
+- **nvdriver:** `nvlink_core.rs` ports the core library's NVLink 3.x path (OFF to SWCFG, SID/token discovery, the
+  ALT training to ACTIVE, `knvlinkTrainP2pLinksToActive`) and is exercised offline against a simulated bridge. With
+  `ga10x_nvlink=train` the boot registers the GPU alone in a library of its own after discovery, sends none of the
+  StateLoad controls above, runs discovery for it once and drops the library (nothing kept, no second GPU, no
+  connection RPCs, no training). The token is a per-library counter; `POST_INITOPTIMIZE` is sent at most 11 times (10
+  s of polls); the `SET_RX_SUBLINK_MODE` block is zeroed like every other one.
+- **Why:** S4 of the NVLink plan is the state machine; StateLoad's controls are S3 and the per-node library, the
+  connection RPCs and the lazy training trigger are S5. The token only has to be unique among the registered links.
+- **Stock's likely reason:** StateLoad's controls tell GSP-RM which links the CPU side will drive, and `ENABLE_LINKS`
+  may be what makes MINION take `CORE_CALLBACK` link steps (not verified: GSP-RM's handlers are closed).
+- **Suspect it when:** with `train`, the `nvlink train:` lines show every request failing, INITPHASE1 or receiver
+  detect failing on a GPU with a bridge, a GSP-RM error or Xid after them, or a link stuck in INITOPTIMIZE.
+- **Code:** `src/nvidia/src/gpu/nvlink_core.rs` (comments `stock divergence SD-272`), `src/nvidia/kernel/ga10x.rs`
+  (`nvlink_core_discovery`).
+- **Status:** open (opt-in, default off). Not run on hardware.
+
 ## Channel preemption
 
 ### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
