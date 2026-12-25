@@ -76,13 +76,13 @@ The same GPU in five distro guests on bare `master` `db694c11`: the module build
 
 ## GeForce RTX 3090 (GA102, `10de:2204`, 24 GiB), Thunderbolt eGPU, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM, 620.85.02 userspace, `master` `230258ee`): full Vulkan CTS against stock — [full report](FIELD-REPORT-rtx-3090-ga102-full-vulkan-cts.md)
 
-Vulkan CTS 1.4.7.2 `vk-default`, every test run once in 100 slices, on nvdriver and on stock 620.85.02 on the same card. nvdriver passes 1,187,430 cases; stock passes 1,187,448. No case fails on stock alone, and 29 fail on both. Of the 19 that fail on nvdriver alone:
+Vulkan CTS 1.4.7.2 `vk-default` on nvdriver and stock 620.85.02 on the same card. Each test was assigned to one of 100 slices, with retries allowed. nvdriver passes 1,187,430 cases; stock passes 1,187,448. Counting failures, crashes and timeouts together, no case fails on stock alone and 29 fail on both. Of the 19 that fail on nvdriver alone:
 - 16 are the encode QP feedback gap (#2518);
 - 1 also flakes on stock;
 - 1 is a 60 s timing edge where stock skips at 59.5 s;
 - 1 is the timing-sensitive `device_fault.with_fault_base.async_query`. It passes 7/10 on nvdriver and 10/10 on stock, and stock also fails it when slowed by an ioctl recorder. A traced build showed nvdriver's RC path matches stock in order and content, with the same timeline in passing and failing runs.
 
-The kernel stayed untainted and every unload was clean. CUDA IPC (30/30) and the external memory, semaphore and fence groups match stock.
+The kernel taint value stayed unchanged and every unload was clean. CUDA IPC (30/30) and the external memory, semaphore and fence groups match stock.
 
 ## 2× GeForce RTX 3090 (GA102, NV4, 32 GiB BAR1 on `0b`), Linux 7.3.8-1-cachyos (`580.178.04` GSP-RM, bare `master` `2cef8910`) — [full report](FIELD-REPORT-rtx-3090-ga102-nv4-580.md)
 

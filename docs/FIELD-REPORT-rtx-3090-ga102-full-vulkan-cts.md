@@ -6,7 +6,7 @@
 - **OS:** Omarchy (Arch), kernel 7.3.10
 - **nvdriver:** `master` `230258ee`. `nvidia_rs` and `nvidia_rs_modeset` are loaded from the build tree with `ga10x_gsp=1 runtime_engines=1 driver_version=620.85.02 uvm_sysfs_compat=1`. GSP-RM is 580.178.04 and userspace is 620.85.02. `nvidia_drm` is not loaded, and the tests run offscreen.
 - **Stock baseline:** the 620.85.02 kernel modules with the same 620.85.02 userspace, on the same card, under the same kernel.
-- **CTS:** Vulkan CTS 1.4.7.2, `vk-default` mustpass, run with deqp-runner 0.24.0. Settings: `--fraction 100`, fraction starts 1 to 100 (so every test runs once), 4 jobs, a 60 s timeout per test. Each of the 100 slices runs on a fresh load of the driver, and stock and nvdriver run the same slices.
+- **CTS:** Vulkan CTS 1.4.7.2, `vk-default` mustpass, run with deqp-runner 0.24.0. Settings: `--fraction 100`, fraction starts 1 to 100, 4 jobs, a 60 s timeout per test. Each test belongs to one slice and can be retried. Each of the 100 slices runs on a fresh load of the driver, and stock and nvdriver run the same slices.
 
 Everything below was observed on physical hardware unless it says otherwise.
 
@@ -17,7 +17,8 @@ Everything below was observed on physical hardware unless it says otherwise.
 | nvdriver | 1,187,430 | 39 | 3 | 6 | 11 | 3 | 505,350 |
 | stock 620.85.02 | 1,187,448 | 21 | 6 | 2 | 10 | 4 | 505,351 |
 
-- nvdriver passes all but 18 of stock's passes.
+- Both rows cover 1,692,842 cases. Stock records 18 more passes in total.
+- The failure counts below combine Fail, Crash and Timeout: 48 on nvdriver and 29 on stock.
 - 29 cases fail on both drivers.
 - No case fails on stock alone.
 - The kernel taint stayed at its starting value through all 200 slice runs. There was no oops, and every unload was clean.
@@ -55,7 +56,7 @@ Results:
   3. The Vulkan driver reads the event data within about 0.1 ms.
 
   Passing and failing runs did not differ on the kernel side.
-- **What remains:** a timing race in userspace. Stock hits it too when the process is slowed down. nvdriver is slow enough somewhere outside the RC path to hit it in about 3 runs out of 10.
+- **Interpretation:** a userspace timing race could explain the results. The case failed in 3 of 10 plain nvdriver runs and 2 of 3 instrumented stock runs. The traces do not establish where the timing difference originates.
 
 ## The 29 cases that fail on both drivers
 
