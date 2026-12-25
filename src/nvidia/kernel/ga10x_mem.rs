@@ -55,12 +55,14 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
     fn nv_rs_pci_bar1_wc_read_block(pci: *mut c_void, rel_off: u64, vals: *mut u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_write64_batch(
         pci: *mut c_void,
         rel_off: u64,
         vals: *const u64,
         count: u32,
     ) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_zero64_batch(pci: *mut c_void, rel_off: u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write_words(
         pci: *mut c_void,
@@ -353,6 +355,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE writes starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn wr64_batch(&self, fb: u64, vals: &[u64]) -> bool {
         if vals.is_empty() {
             return true;
@@ -371,6 +374,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE clears starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn zero64_batch(&self, fb: u64, count: u32) -> bool {
         if count == 0 {
             return true;
@@ -386,6 +390,7 @@ impl PtWindow {
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
     /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    #[cfg(not(test))]
     pub fn rd64(&self, fb: u64) -> Option<u64> {
         let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;
@@ -930,6 +935,12 @@ impl Ga10xMem {
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
     /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
     pub fn drain_bar1_wc(&self) {
+        let _ = self.try_drain_bar1_wc();
+    }
+
+    /// [`Self::drain_bar1_wc`], failing when the BAR1 read could not be made (`nv_rs_pci_bar1_wc_read64`'s error, e.g.
+    /// `-ENODEV` once the GPU is gone).
+    pub fn try_drain_bar1_wc(&self) -> Result<(), i32> {
         if self.zero_fb {
             // Match the ARM64 DMA adapter's full-system mb() before MMIO.
             #[cfg(target_arch = "aarch64")]
@@ -939,12 +950,16 @@ impl Ga10xMem {
             }
             #[cfg(not(target_arch = "aarch64"))]
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            return;
+            return Ok(());
         }
         if self.pt_wc {
             let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            let rc = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            if rc != 0 {
+                return Err(rc);
+            }
         }
+        Ok(())
     }
 
     /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
@@ -988,13 +1003,15 @@ impl Ga10xMem {
     /// read of `NV_PRAMIN` for writes through the BAR0 window (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`). It writes no
     /// `NV_UFLUSH_FB_FLUSH`: stock does not for page tables, and each read over Thunderbolt costs about 3 us. Used on
     /// Turing, Ampere and Ada only ([`crate::ga10x::Ga10xGpu::flush_pt_writes`]).
+    ///
+    /// A read that fails (a removed GPU) fails the flush, and the `NV_PRAMIN` read stays owed to the next flush.
     pub fn flush_pt_writes(&self) -> Result<(), i32> {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        if self.pramin_used.replace(false) {
+        if self.pramin_used.get() {
             self.regs.try_rd(PRAMIN)?;
+            self.pramin_used.set(false);
         }
-        self.drain_bar1_wc();
-        Ok(())
+        self.try_drain_bar1_wc()
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -1615,6 +1632,7 @@ impl Ga10xMem {
 
     /// Every lent chunk's token, in use or not, emptying the slots: at teardown, when the lender takes back all
     /// of this GPU's chunks at once.
+    #[cfg(test)]
     pub fn spill_take_all(&mut self) -> [u64; SPILL_SLOTS] {
         let mut out = [0u64; SPILL_SLOTS];
         for (o, c) in out.iter_mut().zip(self.spill.iter_mut()) {
@@ -2564,20 +2582,22 @@ impl Ga10xMem {
     /// Settles the tables [`Self::unsparsify_range`], [`Self::unmap4k_range_opt`] or [`Self::sparsify_range`]
     /// detached from `root`, after its caller flushed FB and invalidated the TLB (`invalidated`: both succeeded). Then
     /// every detached table of `root` is freed: the invalidation also drops any reference an earlier failed one left.
+    /// `root` 0, as for the invalidation, stands for every VA space.
     /// Otherwise the GPU may still hold their addresses, so they stay detached until a later call here that follows a
-    /// successful invalidation (a sparse reservation or free, an unmap, or any DMA map or unmap through
-    /// `sync_dma_vas`; a context-buffer unmap invalidates without an FB flush and does not call this), or until the VA
-    /// space is freed (`vas_release`).
+    /// successful invalidation (a sparse reservation or free, an unmap, also of a context buffer, or any DMA map or
+    /// unmap through `sync_dma_vas`), or until the VA space is freed (`vas_release`).
     #[inline(never)]
     pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
         if !invalidated {
             return;
         }
-        let Some(idx) = self.vas_pages.iter().position(|e| root != 0 && e.root == root) else {
-            return;
-        };
-        while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
-            self.free(page, 0x1000);
+        for idx in 0..self.vas_pages.len() {
+            if root != 0 && self.vas_pages.as_slice()[idx].root != root {
+                continue;
+            }
+            while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+                self.free(page, 0x1000);
+            }
         }
     }
 
@@ -5424,5 +5444,38 @@ mod tests {
             assert_eq!(mem.rd64(big + (block - 1) * 8), SPARSE_PTE, "the other range stays sparse");
             assert_eq!(mem.probe4k(root, b).1, 0);
         });
+    }
+
+    #[test]
+    fn a_page_table_flush_whose_read_fails_fails_and_owes_the_read() {
+        unsafe extern "C" {
+            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+            fn fixture_bar1_read_fails(rc: i32);
+        }
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid (no area, no BAR1 window, null register handle the fixture serves).
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.try_window(0x1234_0000).unwrap();
+        // The `NV_PRAMIN` read fails (the GPU is gone): the flush fails, and the next flush still reads it.
+        // SAFETY: fixture switches with plain arguments.
+        unsafe { fixture_gsp_read_fails_once(u64::from(PRAMIN), -19) };
+        assert_eq!(mem.flush_pt_writes(), Err(-19));
+        // SAFETY: a fixture switch without arguments.
+        unsafe { fixture_gsp_regs(true) };
+        mem.flush_pt_writes().unwrap();
+        // SAFETY: a plain read of the fixture's register log.
+        assert!(unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
+        // Writes through the BAR1 window whose drain read fails: the flush fails with that error.
+        mem.pt_wc = true;
+        // SAFETY: as above.
+        unsafe { fixture_bar1_read_fails(-19) };
+        assert_eq!(mem.flush_pt_writes(), Err(-19));
+        // SAFETY: as above.
+        unsafe { fixture_bar1_read_fails(0) };
+        mem.flush_pt_writes().unwrap();
+        mem.pt_wc = false;
+        // SAFETY: a fixture switch without arguments.
+        unsafe { fixture_gsp_regs(false) };
     }
 }
