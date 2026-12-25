@@ -6023,7 +6023,7 @@ fn ctrl_ext_rea_handlers_match_580_oracle() {
 /// 0x20800a01 / 0x20800a4b / 0x20800af0 reach `ctrl_ext` only from nvdriver's in-kernel callers (user callers are
 /// refused before, as stock: `server_tests::display_internal_controls_are_refused_to_callers_outside_rm_as_stock`).
 /// The answer is the physical handlers' one for a GPU without a display object (`gpu+0x1f70 == 0`, headless GV100):
-/// `_nv057596rm` / `_nv057595rm` / `_nv057993rm` return 0x56 and write nothing (stock divergence SD-192).
+/// `_nv057596rm` / `_nv057595rm` / `_nv057993rm` return 0x56 and write nothing (stock divergence SD-245).
 #[test]
 fn ctrl_ext_display_internal_controls_are_headless_not_supported() {
     use super::ctrl_ext;
@@ -6048,7 +6048,7 @@ fn ctrl_ext_display_internal_controls_are_headless_not_supported() {
 /// 0x20800a45 reaches `ctrl_ext` only from nvdriver's in-kernel callers (user callers are refused before, as stock:
 /// `server_tests::pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock`). The answer is `_nv058104rm`'s
 /// on GV100, whose Perf object has no Virtual P-state 1.0 container (`perf+0x1ff8 == 0`): INVALID_STATE (stock
-/// divergence SD-176).
+/// divergence SD-246).
 #[test]
 fn ctrl_ext_pfm_dependency_check_is_the_gv100_invalid_state() {
     use super::ctrl_ext;

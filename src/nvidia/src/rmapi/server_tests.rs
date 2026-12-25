@@ -1381,7 +1381,7 @@ fn display_internal_controls_are_refused_to_callers_outside_rm_as_stock() {
 }
 
 // nvdriver's in-kernel callers pass the INTERNAL check (`ControlMethod::caller_check`); stock refuses them too
-// (`Nv04ControlKernel` uses RMAPI_EXTERNAL, `bInternal` false): stock divergence SD-192.
+// (`Nv04ControlKernel` uses RMAPI_EXTERNAL, `bInternal` false): stock divergence SD-245.
 #[test]
 fn display_internal_controls_reach_the_object_layer_for_kernel_callers() {
     let mut server = Server::<4, 64>::new();
@@ -1407,7 +1407,7 @@ fn display_internal_controls_reach_the_object_layer_for_kernel_callers() {
 
 // NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (0x20800a45, no parameters) is ROUTE_TO_PHYSICAL |
 // INTERNAL (0xc0) too: NOT_SUPPORTED to every caller outside RM, INVALID_ARGUMENT for parameters, as stock. An
-// in-kernel caller passes (stock divergence SD-176).
+// in-kernel caller passes (stock divergence SD-246).
 #[test]
 fn pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock() {
     let mut server = Server::<4, 64>::new();
