@@ -610,7 +610,7 @@ pub struct ProbeReport {
 }
 
 const FAILED: &[u8] =
-    b"nvlink probe: control failed, probe goes on (command, RM status, short reply, 0)\0";
+    b"nvlink probe: control failed, probe goes on (command, RM status, no copy-back, 0)\0";
 
 enum Sent {
     Answered,
@@ -618,8 +618,8 @@ enum Sent {
     Stop,
 }
 
-/// Sends one control and logs a failure. A transport error stops the probe; an RM error or a short reply is logged
-/// and the probe goes on where it can.
+/// Sends one control and logs a failure. A transport error stops the probe; an RM error, or an answer not copied
+/// back in full (an RM error also leaves the parameters uncopied), is logged and the probe goes on where it can.
 fn send<T: ProbeTransport, L: ProbeLog>(
     t: &mut T,
     log: &mut L,
