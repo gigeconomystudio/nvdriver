@@ -1060,20 +1060,25 @@ a new entry starts at SD-26.
 
 ## NVLink
 
-### SD-154: the error counters of a GV100 link that is not active, or that cannot be read, are an error
+### SD-154: reading or clearing the error counters of a GV100 link that is not active, or that cannot be read, is an error
 
 - **Stock:** `_nv047333rm` (580.178.04, `0x20803050`) reads the counters of each link that the discovery table of the
   GPU lists, also when the link is not active. The register reads give no status, so a register that does not answer
-  becomes a count.
+  becomes a count. `_nv038425rm` (`0x20803051`) clears them in the same way: it sets bits in the control registers of
+  the link and writes back what it read, also a fault word. In other registers it clears throughput counters (bits 1
+  and 3) and sets a bit for bit 21. Bits 0 and 2 give `INVALID_ARGUMENT`.
 - **nvdriver:** `counters_gv100` answers `NOT_SUPPORTED` for a link that nvdriver has not brought up. A PRI fault word
   (`0xbadXXXXX` or all ones) also gives `NOT_SUPPORTED` if the link state register of that link gives one too; if not,
   the word is taken as a count. A fault word for the lane order (`0x3000`), which is not a count, always gives
-  `NOT_SUPPORTED`. Nothing is written with an error.
-- **Why:** a count that was not read must not look like a count. NVML asks only for links that `0x20803002` gives as
-  active.
+  `NOT_SUPPORTED`. It writes no counts with an error. `clear_counters_gv100` gives `NOT_SUPPORTED`, and clears nothing,
+  for the same links and for bits 0 to 3 and 21. It also gives `NOT_SUPPORTED` when a control register reads as a fault
+  word. It does not write that register, but the registers and links before it are already cleared.
+- **Why:** a count that was not read must not look like a count, and a counter that was not cleared must not look
+  cleared. NVML asks only for links that `0x20803002` gives as active, and only for bits 8 to 17 and 20.
 - **Stock's likely reason:** guess: it starts all links itself, and its register access reports a fault in the log only.
 - **Suspect it when:** `nvidia-smi nvlink -e` shows an error for a link where stock shows a number.
-- **Code:** `src/nvidia/src/rmapi/providers/nvlink.rs` (`counters_gv100`, `link_counters`).
+- **Code:** `src/nvidia/src/rmapi/providers/nvlink.rs` (`counters_gv100`,
+  `link_counters`, `clear_counters_gv100`).
 - **Status:** open.
 
 ## Channel preemption
@@ -1203,6 +1208,8 @@ a new entry starts at SD-26.
   and the rest of the GPU is off (610.57.04 `RmGcxPowerManagement`). Otherwise the memory is copied to system memory.
 - **nvdriver**: neither exists. By default a sleep ends the programs (SD-48). With `s2idle_keep_gpu=1` the GPU stays in D0
   with GSP-RM running, only if the system is on AC power when the sleep starts and a program has a GPU VA space in UVM.
+  The kernel's `power_supply_is_system_supplied()` decides what AC power is: a desktop counts, but before Linux 6.4 not
+  one with a wireless mouse or keyboard whose battery the kernel lists.
   Unplugging it during the sleep changes nothing: the GPU then runs on the battery until the system wakes. Hibernation,
   S3 and a sleep started on battery tear it down as before. The entry gate (SD-39) is closed for this sleep too. At resume GSP-RM must still run, or the GPU is torn down.
   If the GPU does not answer at all then, its DMA cannot be confirmed stopped: it is quarantined, and a later resume does
@@ -2022,6 +2029,40 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuProps::on_battery`, comment `stock divergence SD-129`).
 - **Status:** open.
 
+### SD-186: the limits of the power inputs of a GV100 are kept by nvdriver's clock governor, without balancing
+- **Stock:** the PMU evaluates the Power Policy rows. For each input limit (class 4) it takes limit / measured, scales
+  the measured power of the core with it and uses the result as a limit of the core (`0x13926`); the lowest wins
+  (`0x16c70`). A Quadro has 66 W for input 0 and 175 W for inputs 1 and 2, a Tesla V100 PCIe 66 W and 240 W. A balance
+  row, which only the Quadro has, moves a PWM duty toward the input with more room (`0x143a1`). On two Quadros under
+  load, input 0 had 27.4 % of the total with stock and 21.6 % with nvdriver; that this row is the reason is inferred.
+- **nvdriver:** the 200 ms tick reads the inputs from the power copy-out and turns each limit into the total at which
+  the input would reach it: limit * total / measured. `PowerCapGovernor` holds the total to the lowest of these and
+  the power limit. There is no filter like stock's and no balancing, so a Quadro is held at up to about 223 W under
+  heavy load, where stock was seen at up to 241 W. A row counts only if it is in mW, its limits are in order, its
+  maximum is at most 1,000 W and its rated value at least 25 W. Rows of class 5 are not applied: stock programs them
+  into the power sensor as hardware thresholds, in mA on the ROMs read. NVML and hwmon still report the limit on the
+  total, and the clock reason is SW Power Cap for an input too.
+- **Start of a load:** the cap acts after the first reading over a limit. Until the clock is low enough, a load can be
+  above a limit for a short time. In two card runs one of two Quadros read up to 192 W on inputs 1 and 2 and needed up
+  to 1.7 s to get below 175 W. With a limit of 200 W on the total, the total of both cards stayed above 200 W for 1.5
+  to 1.9 s. A warm card started higher. The PMU is read about five times a second, so a shorter peak would not be seen.
+- **Without a reading:** an input that reads 0 or cannot be read does not count in that tick. After a failed read of
+  the total there are no input limits. One failed read stops the readings until the runtime starts again. With the
+  default limit on the total the clock then has no power cap.
+- **Boards with a sensor that the CPU reads:** at each start the driver looks for an INA3221 on the GPU's I2C ports. If
+  it finds one, the CPU reads the total there, and the input limits are not applied. Only with `v100_pmu_power=1` are
+  they applied, in a tick where that read fails. On two Quadro GV100 and a Tesla V100 PCIe the search finds none.
+  Which boards have one there is not known; the search starts with the ports of a V100-SXM2.
+- **Why:** nvdriver does not run the PMU's policies. A total within its limit had 196 W on inputs 1 and 2 of a Quadro.
+- **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
+- **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
+  power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`), `src/nvidia/src/gpu/gv100_pmu_tables.rs`
+  (`pwr_policy_input_limits`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`), comments `stock
+  divergence SD-186`.
+- **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
+  load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
+
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
   outside the board's range gets 0x1f.
@@ -2092,6 +2133,22 @@ a new entry starts at SD-26.
 - **Stock**: `_nv037435rm` chooses an unpack format by token size. `_nv000068rm` checks the packed size of that format against the image end.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
+
+### SD-157: the clock tables of Maxwell are answered in the form of newer boards
+- **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
+  and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
+  Clocks 1293 (graphics) and 1164 (video), and Max Customer Boost N/A. `0x2080a026` reads one VBIOS row for each of
+  the virtual P-states `0x200`, `0x400` and `0x800`.
+- **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
+  come from the VBIOS. Max Clocks and Max Customer Boost show the boost clock, and the maximum video clock is a
+  constant (1372 MHz). `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different
+  on 5 of 289 GM20x images.
+- **Why:** the controls depend on each other. They must change together.
+- **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
+- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks or a Max Customer Boost on a Maxwell board.
+- **Code:** `prom_vpstate_v10_khz` and `perf_pstates_info` in `src/nvidia/src/rmapi/nvml_ctrl.rs`,
+  `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
 
 ### SD-137: the boost query `0x2080a084` reports auto boost when no VBIOS data was read
 - **Stock:** `_nv058403rm` returns what the start of the GPU took from the VBIOS (`_nv000268rm`, `_nv000208rm`, and a
@@ -2388,16 +2445,24 @@ a new entry starts at SD-26.
   `+0x7044` or `+0x7320`) when byte `0x8` (add the offset) and byte `0x14` (the temperature has the offset) of the
   request ask for it. On Maxwell the first value comes from the VBIOS thermal table or from `_nv059296rm`. A GTX 750 Ti
   has 9 C: executed offline, event 6 gives 96 C without the offset and 105 C with it.
+  Stock keeps a copy of the enable word `0x20798` from the start of the GPU (`_nv059382rm`), but reads the register of
+  the event for each request (`_nv059340rm`, `_nv059330rm`). It answers event 9 with the low byte of `0x20724` minus
+  64 C when that event is enabled and a PMU flag (`+0x99f`) is 0 (`_nv059384rm`). For an enabled event 0, 1 or 2 it
+  answers `OK` with the temperature `0x7fffffff`. Both were executed offline with the bits set by hand; with the
+  registers of a GTX 750 Ti stock refuses these four events.
 - **nvdriver:** answers only a request with both bytes 0, and `NOT_SUPPORTED` for the others. An event register with 0 C
-  is also `NOT_SUPPORTED`; stock answers 0.
+  is also `NOT_SUPPORTED`; stock answers 0. Events 0, 1, 2 and 9 are always `NOT_SUPPORTED`. The enable word and the
+  registers of events 3 to 8 are read once, each time the GPU is activated, and not for each request.
 - **Why:** nvdriver does not read this offset. Without it, the answer would be a wrong limit. 0 C is an event register
-  that nothing has set.
-- **Stock's likely reason:** the limits of some sensors are for the hottest place of the chip, and a client can ask for
-  the limit at the sensor or at that place.
+  that nothing has set. NVML asks only for events 3 to 8. A request does not have to read the GPU.
+- **Stock's likely reason:** guess: the limits of some sensors are for the hottest place of the chip, and a client can
+  ask for the limit at the sensor or at that place.
 - **Suspect it when:** a client other than `nvidia-smi` finds no slowdown or shutdown limit on Maxwell, or a trace shows
-  `0x20808546` with byte `0x8` or byte `0x14` set.
-- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`), comment `stock divergence SD-147`.
-- **Status:** open, until the offset is read from the VBIOS.
+  `0x20808546` with byte `0x8` or byte `0x14` set, or with event 0, 1, 2 or 9. Also when a limit does not change after
+  something wrote `0x2070c` to `0x20720` on a running GPU.
+- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`, `MaxwellThermalLimits`), comment
+  `stock divergence SD-147`; read in `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs`.
+- **Status:** open, until the offset is read from the VBIOS. No client is known that needs the other differences.
 
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
@@ -2538,3 +2603,17 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `pmu_fan_group_set`, `teardown_gv100_pmu_fan`,
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.
+
+### SD-164: a link of a GV100 whose peer has stopped is reported as down without reading its register
+
+- **Stock:** when a GPU is unloaded, `_nv042086rm` marks the other end of each of its links as disconnected. The next
+  `0x20803002` on the other GPU then says that the link is not connected. The link state in the same answer still comes
+  from the hardware through `0x20800a93` (`_nv057433rm`).
+- **nvdriver:** the link state comes from the facts that were stored when the links were trained. The end of a runtime
+  removes the links of that GPU at both ends, so `0x20803002` says not connected, link state INIT and sublinks off.
+- **Why:** the answer has no register read of its own, and a link without a peer cannot carry traffic.
+- **Stock's likely reason:** guess: the control shows the link hardware as it is, for diagnosis.
+- **Suspect it when:** a tool shows a link as inactive here and in another state on stock after one GPU of a pair was
+  unbound.
+- **Code:** `src/nvidia/src/rmapi/system.rs` (`GpuTable::drop_nvlinks_of`, comment `stock divergence SD-164`).
+- **Status:** open.
