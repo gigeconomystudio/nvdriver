@@ -1630,6 +1630,10 @@ impl CoreLib {
         }
         let mut conns = [(End::default(), End::default()); MAX_CONNS];
         let mut n = 0;
+        // one status, as stock's `status`: each state check overwrites it, and with no connection left to train it
+        // is what the function returns (:281-299, :315-359): success when the last checked connection is already
+        // HS, `NV_ERR_INVALID_STATE` for an HS/SAFE pair, the SAFE check's error otherwise
+        let mut status = 0;
         for &e in links {
             let Some(c) = self.conn_of(e) else {
                 continue;
@@ -1638,11 +1642,12 @@ impl CoreLib {
             if v3 && !self.link(e).initnegotiate_config_good {
                 continue;
             }
-            match self.check_conn_state(t, c, dl::HS) {
-                Ok(()) | Err(NV_ERR_INVALID_STATE) => continue,
-                Err(_) => {}
+            status = self.check_conn_state(t, c, dl::HS).err().unwrap_or(0);
+            if status == 0 || status == NV_ERR_INVALID_STATE {
+                continue;
             }
-            if self.check_conn_state(t, c, dl::SAFE).is_err() {
+            status = self.check_conn_state(t, c, dl::SAFE).err().unwrap_or(0);
+            if status != 0 {
                 continue;
             }
             if !conns[..n].contains(&c) && n < MAX_CONNS {
@@ -1651,7 +1656,7 @@ impl CoreLib {
             }
         }
         if n == 0 {
-            return 0;
+            return status;
         }
         self.train_alt(t, &conns[..n], flags)
     }
