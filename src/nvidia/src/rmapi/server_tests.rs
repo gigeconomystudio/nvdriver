@@ -3353,6 +3353,51 @@ fn client_get_child_handle_finds_a_direct_child_by_nvoc_class() {
     }
 }
 
+/// A resource the server inserts itself (`alloc_internal_resource`: SEMAPHORE_SURFACE REF_MEMORY's dup of the
+/// semaphore memory, `semsurfCtrlCmdRefMemory_IMPL`, 620.85.02 `sem_surf.c:1005-1030`, a `DupObject` that keeps
+/// the source's NVOC class) carries the NVOC class of its external class, so GET_CHILD_HANDLE (0xd05) finds it by
+/// that id under either interface, and an external class it has no descriptor for is refused.
+#[test]
+fn internal_resource_is_found_by_its_nvoc_class() {
+    use crate::rmapi::abi;
+    for abi in [abi::Abi::R580, abi::Abi::Gmc] {
+        abi::set_thread_override(Some(abi));
+        let mut server: Server<4, 64> = Server::new();
+        let root = subdevice_tree(&mut server, &mut Reached(0), &CALLER);
+        for (index, class) in [0x3eu32, 0x3f, 0x40, 0x50a0, 0x71].into_iter().enumerate() {
+            let nvoc = resources::lookup(class).unwrap().internal_class;
+            let mut handle = 0x5000 + index as u32;
+            assert!(server
+                .alloc_internal_resource(root, 0x100, &mut handle, class)
+                .is_ok());
+            assert_eq!(
+                server.resource_meta(root, handle),
+                Some((class, nvoc, false)),
+                "{abi:?} {class:#x}"
+            );
+            let mut params = std::vec![0xa5u8; 12];
+            params[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+            params[4..8].copy_from_slice(&nvoc.to_le_bytes());
+            let st = client_control(&mut server, &CALLER, root, 0xd05, &mut params);
+            assert_eq!(st, status::OK, "{abi:?} {class:#x}");
+            assert_eq!(
+                u32::from_le_bytes(params[8..12].try_into().unwrap()),
+                handle,
+                "{abi:?} {class:#x}"
+            );
+        }
+        let mut handle = 0x5100;
+        assert_eq!(
+            server
+                .alloc_internal_resource(root, 0x100, &mut handle, 0xdead)
+                .err(),
+            Some(status::INVALID_CLASS)
+        );
+        assert_eq!(server.resource_meta(root, 0x5100), None);
+        abi::set_thread_override(None);
+    }
+}
+
 /// `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL` (620.85.02 `client_resource.c:5116-5146`): PRIV_USER (1) from
 /// administrator up, KERNEL_HANDLE (2) for the kernel, PRIV_HANDLE (4) for an administrator's client that is not
 /// `NV01_ROOT_NON_PRIV`.

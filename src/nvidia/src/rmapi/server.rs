@@ -1453,7 +1453,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
     /// `0x00da_0001`) under `(dst_client, dst_parent)` without requiring an active source
-    /// handle in another client.
+    /// handle in another client. Stock's is a `DupObject` (620.85.02 `sem_surf.c:1005-1030`), whose object keeps
+    /// the source's NVOC class: the resource records the one the descriptors give `class`, as every other
+    /// insertion does, and a class without a descriptor is INVALID_CLASS.
     pub fn alloc_internal_resource(
         &mut self,
         dst_client: u32,
@@ -1470,6 +1472,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return Err(status::INVALID_OBJECT_PARENT);
         }
+        let Some(descriptor) = resources::lookup(class) else {
+            return Err(status::INVALID_CLASS);
+        };
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -1487,7 +1492,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let res = Resource::new(dst_client, handle, dst_parent, class, class, false);
+        let res = Resource::new(
+            dst_client,
+            handle,
+            dst_parent,
+            class,
+            descriptor.internal_class,
+            false,
+        );
         self.insert_resource_at(slot, res);
         Ok(res.object())
     }
