@@ -2756,6 +2756,31 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`r620_reply_on_580`).
 - **Status:** open.
 
+### SD-191: under the 580 interface, a refused control whose size changed with R620 is held to the caller's release only when that is 580 or 620+
+- **Stock:** each release checks the parameter size against its own export table before anything else
+  (`_rmapiRmControl`, INVALID_ARGUMENT `0x1f`), and only then refuses a caller outside RM an INTERNAL control
+  (`serverControl_ValidateCookie`, NOT_SUPPORTED `0x56`) or a kernel-only one (`rmControlValidateClientPrivilegeAccess`,
+  INSUFFICIENT_PERMISSIONS `0x1b`). Measured on an RTX 3090 (GA10x GSP route, user process): stock 620.85.02 answers
+  `0x20800a01` (`NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO`, 36 bytes in 580.178.04, 32 in 620 without
+  `bFbRemapperEnabled`) with `0x56` for 32 bytes and `0x1f` for 36.
+- **nvdriver:** with no driver profile (580.178.04 tables) the 31 such controls of
+  `server::r620_refused_resized_control` take the size of the issuing file's release (`Node::negotiated_major`, the
+  driver's version for a file that negotiated none): 620 or later its 620.85.02 size, 580 or earlier the 580 size,
+  each then refused as stock. A file of a release between them (595, 610) has both sizes accepted, since neither is
+  known to be its own. `0x20800ac6` is left out (4,104 bytes in 580.178.04 and 620.73.04, 4,112 in 620.85.02), so a
+  620.85.02 file sending 4,112 bytes gets `0x1f` where stock gives `0x56`. A kernel caller keeps the 580 size. Under a
+  driver profile the profile's own table decides, as stock.
+- **Why:** the 580 tables cannot know the caller's release, and these controls are refused whatever the size, so
+  holding the size to the release costs nothing and nothing is forwarded or translated.
+- **Stock's likely reason:** not applicable (one release, one table).
+- **Suspect it when:** a 595 or 610 program gets `0x56` or `0x1b` where its own driver gives `0x1f` (or the reverse)
+  from one of these controls on the 580 interface, or a 620.85.02 program gets `0x1f` from `0x20800ac6`.
+- **Code:** `src/nvidia/src/rmapi/server.rs` (`r620_refused_resized_control`, `refused_control_size`,
+  `control_size_accepted`), `src/nvidia/src/rmapi/node.rs` (`control_plan_for_file`),
+  `src/nvidia/kernel/gsp_route.rs` (`validate`); comments `stock divergence SD-191`. Completeness:
+  `tools/oracle_rm_controls_620.py --check`, `server_tests::r620_refused_resized_controls_match_the_profiles`.
+- **Status:** open.
+
 ### SD-146: `vaRangeLo` of `0x801806` after a device's default space was set is GSP-RM's
 - **Stock:** CPU-RM answers `NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS` itself (no ROUTE_TO_PHYSICAL;
   `deviceCtrlCmdDmaAdvSchedGetVaCaps_IMPL`, `dma.c:603`). With `hVASpace` 0 it describes the GPU group's global

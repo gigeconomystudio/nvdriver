@@ -500,6 +500,106 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// Controls that no caller outside RM may run, whose parameter size changed with R620: their size in 620.73.04,
+/// 620.85.02 and 621.73.03 (one size in all three).
+///
+/// Each is INTERNAL (0x80), or kernel-only (none of PRIVILEGED, NON_PRIVILEGED, INTERNAL), in both the 580.178.04
+/// and the 620.85.02 export tables (`g_*_nvoc.c`). Stock answers a user caller of one with INVALID_ARGUMENT when the
+/// size is not its own release's (`_rmapiRmControl`), and else with NOT_SUPPORTED (INTERNAL,
+/// `serverControl_ValidateCookie`) or INSUFFICIENT_PERMISSIONS (kernel-only,
+/// `rmControlValidateClientPrivilegeAccess`); no handler runs and nothing is forwarded, so no translation is needed.
+/// [`refused_control_size`] picks the size by the caller's release. `0x2080_270d` (GC6_ENTRY) is 20 bytes in the
+/// closed 580.178.04 binary and 12 in 620 (and in the open 580 tree). Not listed: `0x2080_0ac6`, 4,104 bytes in
+/// 580.178.04 and 620.73.04 but 4,112 in 620.85.02, so a 620 major does not name its size.
+/// `tools/oracle_rm_controls_620.py --check` and `server_tests::r620_refused_resized_controls_match_the_profiles`
+/// keep the list complete. A release between 580 and 620 and the left-out control are stock divergence SD-191.
+pub const fn r620_refused_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x0073_1158 => Some(16),
+        0x2080_0a01 => Some(32),
+        0x2080_0a0f => Some(1),
+        0x2080_0a22 => Some(81_952),
+        0x2080_0a26 => Some(11_392),
+        0x2080_0a2a => Some(4_032),
+        0x2080_0a30 => Some(2_048),
+        0x2080_0a41 => Some(20_492),
+        0x2080_0a4e => Some(40),
+        0x2080_0a5c => Some(2_128),
+        0x2080_0a62 => Some(32),
+        0x2080_0a83 => Some(32),
+        0x2080_0a85 => Some(536),
+        0x2080_0a86 => Some(40),
+        0x2080_0a87 => Some(2_136),
+        0x2080_0a8d => Some(32),
+        0x2080_0a90 => Some(160),
+        0x2080_0a93 => Some(7_728),
+        0x2080_0a95 => Some(520),
+        0x2080_0ab0 => Some(0),
+        0x2080_0ab8 => Some(5),
+        0x2080_1112 => Some(3_468),
+        0x2080_270d => Some(12),
+        0x2080_2a0f => Some(32),
+        0x2080_3028 => Some(224),
+        0x2080_3029 => Some(32),
+        0x2080_3039 => Some(224),
+        0x2080_4001 => Some(6_600),
+        0x2080_4003 => Some(695_432),
+        0x2080_4004 => Some(16_520),
+        0xc637_0106 => Some(104),
+        _ => None,
+    }
+}
+
+/// Whether `size` is the R620 size of a control of [`r620_refused_resized_control`] sent by a caller outside the
+/// kernel under the 580.178.04 interface. Such a caller is refused whatever it sends, so its size is accepted next to
+/// the table's; [`refused_control_size`] then holds it to its own release's. A kernel caller keeps the 580 size: its
+/// block reaches a 580 handler.
+fn r620_refused_size_matches(cmd: u32, size: u32, kernel_caller: bool) -> bool {
+    !kernel_caller
+        && abi::current() == abi::Abi::R580
+        && matches!(r620_refused_resized_control(cmd), Some(s) if s == size)
+}
+
+/// The size stock gives `cmd` for a caller outside the kernel whose userspace is release `userspace_major`, when
+/// `cmd` is one of [`r620_refused_resized_control`] under the 580.178.04 interface: the R620 size from R620 on,
+/// the 580 table's up to R580. `None` for every other control, for a release between them (595, 610: neither size
+/// is known to be theirs, so both stay accepted), for a kernel caller (the 580 size alone) and under a GMCAPI
+/// interface, whose table is exact (stock divergence SD-191).
+pub fn refused_control_size(
+    cmd: u32,
+    kernel_caller: bool,
+    userspace_major: Option<u32>,
+) -> Option<u32> {
+    if kernel_caller || abi::current() != abi::Abi::R580 {
+        return None;
+    }
+    let r620 = r620_refused_resized_control(cmd)?;
+    match userspace_major? {
+        major if major >= 620 => Some(r620),
+        major if major <= 580 => control_info(cmd).map(|m| m.param_size),
+        _ => None,
+    }
+}
+
+/// Whether `size` is a size of `cmd` for this caller: the one of the caller's release for a control of
+/// [`r620_refused_resized_control`] whose release is known ([`refused_control_size`]), else the table's or another
+/// release's ([`extra_control_size_matches`], [`r620_refused_size_matches`]).
+pub fn control_size_accepted(
+    cmd: u32,
+    size: u32,
+    kernel_caller: bool,
+    userspace_major: Option<u32>,
+) -> bool {
+    match refused_control_size(cmd, kernel_caller, userspace_major) {
+        Some(own) => own == size,
+        None => {
+            control_info(cmd).is_some_and(|m| m.param_size == size)
+                || extra_control_size_matches(cmd, size)
+                || r620_refused_size_matches(cmd, size, kernel_caller)
+        }
+    }
+}
+
 /// Whether `size` is the R620, R610 or R595 size of `cmd` (accepted next to the 580 table size).
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
@@ -2965,10 +3065,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // (`RmDeprecatedGetControlHandler` -> `RmGssLegacyRpcCmd`): an exported row of it sizes nothing
         let table_sized = !abi::gss_legacy(abi::current(), request.cmd);
         if (table_sized
-            && control_info(request.cmd).is_some_and(|method| {
-                method.param_size != request.params_size
-                    && !extra_control_size_matches(request.cmd, request.params_size)
-            }))
+            && control_info(request.cmd).is_some()
+            // the caller's release is not known here: the control node holds a refused control to it
+            // (`Node::control_plan_for_file`)
+            && !control_size_accepted(request.cmd, request.params_size, caller.is_kernel(), None))
             || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);

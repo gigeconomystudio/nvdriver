@@ -1034,6 +1034,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// [`Server::control_plan`] for an `NV_ESC_RM_CONTROL` block of the file `file_owner`. The server accepts both the
+    /// 580 and the R620 size of a control that no caller outside the kernel may run
+    /// (`server::r620_refused_resized_control`); here the size is held to the one of the file's own release, as
+    /// stock's `_rmapiRmControl` does (INVALID_ARGUMENT before the INTERNAL or privilege refusal); stock divergence
+    /// SD-191 for a release between 580 and 620.
+    fn control_plan_for_file(&self, caller: &Caller, file_owner: u64, top: &[u8]) -> ControlPlan {
+        let request = control_request(top);
+        let plan = self.server.control_plan(caller, &request);
+        // the file's release is looked up only for those controls
+        if let ControlPlan::Copy(len) = plan
+            && server::r620_refused_resized_control(request.cmd).is_some()
+            && !server::control_size_accepted(
+                request.cmd,
+                len as u32,
+                caller.is_kernel(),
+                self.negotiated_major(file_owner),
+            )
+        {
+            return ControlPlan::Done(status::INVALID_ARGUMENT);
+        }
+        plan
+    }
+
     pub fn prepare(&self, call: &Call, top: &mut [u8]) -> Step {
         self.prepare_with_file_owner(call, call.caller.owner, None, top)
     }
@@ -1123,7 +1146,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     len: word(top, 24) as usize,
                 }
             }
-            escape::RM_CONTROL => match self.server.control_plan(&caller, &control_request(top)) {
+            escape::RM_CONTROL => match self.control_plan_for_file(&caller, file_owner, top) {
                 ControlPlan::Done(status) => {
                     set_word(top, 28, status.0);
                     Step::Finish(0)
@@ -7374,6 +7397,124 @@ mod version_negotiation_tests {
         let rc = node.execute(&call, &mut buf, &mut [], &mut writes);
         let decoded = RmApiVersion::decode(&buf).unwrap();
         (rc, decoded)
+    }
+
+    /// The module parameters of the RTX 3090 run (`driver_version=620.85.02`, `ga10x_gsp=1`, and `ga10x_gsp_rm` left at
+    /// its default `580`, `ga10x_adapter.c`) select no driver profile: `driver_version` only sets the reported
+    /// version, and `nv_rs_profile_select` reads `ga10x_gsp_rm` alone. The 580.178.04 firmware runs, so the 580 tables
+    /// size every control on the live entry (`nv_rs_rmapi_prepare` -> `prepare_with_file_owner`), for a file that
+    /// negotiated nothing as for one that negotiated 620.85.02. A refused control then takes the 620 size
+    /// (`server::r620_refused_resized_control`); a user-runnable one whose layout changed keeps the 580 size
+    /// (`0x20801228` GR_GET_INFO_V2, 488 bytes in 580, 528 in 620): its block goes to 580 GSP-RM, so a 620 size
+    /// needs a translation (`r620_translate`), not the 620 table.
+    #[test]
+    fn driver_version_620_without_a_profile_sizes_controls_by_the_580_tables() {
+        use crate::profile::{self, Request};
+        assert!(matches!(profile::request(b"580"), Request::R580));
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, false, b"620.85.02");
+        let (plain, r620) = (0x6201u64, 0x6202u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, r620, true, 0, b"620.85.02").0,
+            0
+        );
+        let clients = [(plain, 0xc100_0021u32), (r620, 0xc100_0022)];
+        for (owner, client) in clients {
+            alloc_root(&mut node, owner, client);
+        }
+        profile::set_thread_override(Some(None));
+        assert_eq!(crate::rmapi::abi::current(), crate::rmapi::abi::Abi::R580);
+        let step = |node: &ControlNode<0, 0>, owner: u64, client: u32, cmd: u32, size: u32| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, cmd);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            set_word(&mut top, 24, size);
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            match node.prepare_with_file_owner(&call, owner, None, &mut top) {
+                Step::Copy { len, .. } => Ok(len),
+                Step::Finish(_) => Err(word(&top, 28)),
+            }
+        };
+        let got = clients.map(|(owner, client)| {
+            (
+                [32, 36].map(|size| step(&node, owner, client, 0x2080_0a01, size)),
+                [488, 528].map(|size| step(&node, owner, client, 0x2080_1228, size)),
+            )
+        });
+        profile::set_thread_override(None);
+        let invalid = Err(status::INVALID_ARGUMENT.0);
+        for (i, (a01, gr)) in got.into_iter().enumerate() {
+            assert_eq!(a01, [Ok(32), invalid], "file {i}");
+            assert_eq!(gr, [Ok(488), invalid], "file {i}");
+        }
+    }
+
+    /// Under the 580.178.04 interface, the size of a control that no caller outside the kernel may run and whose
+    /// size changed with R620 is the one of the issuing file's release, as stock's `_rmapiRmControl` checks it before
+    /// the INTERNAL refusal: `NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO` (0x2080_0a01) is 32 bytes from R620
+    /// (`bFbRemapperEnabled` removed) and 36 in R580. A copied block then meets the INTERNAL refusal (0x56); a block of
+    /// the other release's size ends with INVALID_ARGUMENT (0x1f) before any copy. A kernel caller keeps the 580 size.
+    #[test]
+    fn refused_resized_control_size_follows_the_file_release() {
+        use crate::rmapi::abi::{self, Abi};
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        let (r620, r580, plain, kernel) = (
+            0x6101u64,
+            0x6102u64,
+            0x6103u64,
+            server::KERNEL_MODESET_OWNER,
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r620, true, 0, b"620.85.02").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r580, true, 0, b"580.178.04").0,
+            0
+        );
+        let clients = [
+            (r620, 0xc100_0011u32),
+            (r580, 0xc100_0012),
+            (plain, 0xc100_0013),
+            (kernel, 0xc100_0014),
+        ];
+        for (owner, client) in clients {
+            alloc_root(&mut node, owner, client);
+        }
+        let plan = |node: &ControlNode<0, 0>, owner: u64, client: u32, cmd: u32, size: u32| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, cmd);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            set_word(&mut top, 24, size);
+            node.control_plan_for_file(&caller_for(owner), owner, &top)
+        };
+        abi::set_thread_override(Some(Abi::R580));
+        let got = clients.map(|(owner, client)| {
+            [32, 36].map(|size| plan(&node, owner, client, 0x2080_0a01, size))
+        });
+        // a control outside the list keeps the server's plan: 0x2080_0a02 is 16 bytes in both releases
+        let unlisted = [16, 20].map(|size| plan(&node, r620, 0xc100_0011, 0x2080_0a02, size));
+        abi::set_thread_override(None);
+        let invalid = ControlPlan::Done(status::INVALID_ARGUMENT);
+        assert_eq!(got[0], [ControlPlan::Copy(32), invalid], "R620 file");
+        assert_eq!(got[1], [invalid, ControlPlan::Copy(36)], "R580 file");
+        // a file that negotiated nothing is served the driver's version (580.178.04 here)
+        assert_eq!(
+            got[2],
+            [invalid, ControlPlan::Copy(36)],
+            "unnegotiated file"
+        );
+        assert_eq!(got[3], [invalid, ControlPlan::Copy(36)], "kernel caller");
+        assert_eq!(unlisted, [ControlPlan::Copy(16), invalid]);
     }
 
     /// The `NV_ESC_RM_ALLOC` copy length of a channel class follows the caller's negotiated userspace
