@@ -17092,7 +17092,7 @@ fn shared_dir_node(gpus: u32, gsp: bool) -> Box<Node> {
 
 /// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` on the client object: the host range of the release the node serves,
 /// twice (`cliresCtrlCmdVgpuGetVgpuVersion_IMPL`, 620.85.02 `client_resource.c:5509-5528`), over the 0xa5 input of the
-/// control sweep; a release whose range was not read stays NOT_SUPPORTED (SD-198).
+/// control sweep; a release whose range was not read stays NOT_SUPPORTED (SD-244).
 #[test]
 fn vgpu_version_reports_the_host_range_of_the_served_release() {
     for (release, reply) in [

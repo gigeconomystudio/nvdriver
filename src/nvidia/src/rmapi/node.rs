@@ -8217,7 +8217,7 @@ mod version_negotiation_tests {
 
     /// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` answers with the range of the release the issuing file
     /// negotiated, the one 0x13e reports, not that of the fallback; a negotiated release whose range was not read is
-    /// NOT_SUPPORTED with the buffer kept even when the fallback's range is known (SD-198).
+    /// NOT_SUPPORTED with the buffer kept even when the fallback's range is known (SD-244).
     #[test]
     fn vgpu_version_0x137_follows_the_issuing_file_negotiated_version() {
         let r580 = [0x0012_0001u32, 0x001a_0001];

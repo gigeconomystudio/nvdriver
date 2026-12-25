@@ -1869,7 +1869,7 @@ a new entry starts at SD-26.
 
 ## RM API objects
 
-### SD-198: VGPU_GET_VGPU_VERSION knows two releases, and its user range is always the host's
+### SD-244: VGPU_GET_VGPU_VERSION knows two releases, and its user range is always the host's
 - **Stock:** `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04
   `client_resource.c:4918-4937`, `0x137`) writes the host range of the build (`NV_VGPU_MIN/MAX_SUPPORTED_GRIDSW_VERSION_
   EXTERNAL_*`, `vgpu_version.h`: 0x12.1 to 0x1a.1 in 580.178.04, 0x1a.1 to 0x1f.1 in 620.85.02) and the user range of
@@ -1887,7 +1887,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** `0x137` gives `0x56` under a profile other than 620.85.02, or a vGPU tool sets a version range
   with `0x138` and gets `0x56`.
 - **Code:** `src/nvidia/src/rmapi/client.rs` (`vgpu_version`, `VGPU_VERSION_RANGES`,
-  comment `stock divergence SD-198`).
+  comment `stock divergence SD-244`).
 - **Status:** open.
 
 ### SD-197: the SM issue throttle list is asked of GSP-RM at each query, and not answered with MIG on

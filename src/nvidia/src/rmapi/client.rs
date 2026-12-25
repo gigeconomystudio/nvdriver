@@ -1581,7 +1581,7 @@ const VGPU_VERSION_RANGES: [(&[u8], u32, u32); 2] = [
 /// (`vgpuInitRegistryOverWrite`, `objvgpu.c:226-253`, called from `gpu.c:530-533`) change it; nvdriver has neither, so
 /// both ranges are the host's. The range is that of the release the caller is served (the version `0x101` reports:
 /// the negotiated one, else the driver's); a release whose range was not read is refused as before
-/// (stock divergence SD-198).
+/// (stock divergence SD-244).
 pub fn vgpu_version(
     params: &mut [u8],
     store: &VersionStore,
@@ -3132,7 +3132,7 @@ pub(crate) mod tests {
     /// `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04
     /// `client_resource.c:4918-4937`): the host range of the release and the user range, which is the host range until
     /// SET_VGPU_VERSION. The caller's 0xa5 input is overwritten. The release is the one the caller is served: the
-    /// negotiated version, else the driver's; one whose range was not read stays NOT_SUPPORTED (SD-198).
+    /// negotiated version, else the driver's; one whose range was not read stays NOT_SUPPORTED (SD-244).
     #[test]
     fn vgpu_version_is_the_served_release_host_range() {
         let words = |p: &[u8; 16]| [get(p, 0), get(p, 4), get(p, 8), get(p, 12)];
