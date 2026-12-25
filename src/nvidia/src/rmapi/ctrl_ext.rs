@@ -68,13 +68,21 @@ pub const CMD_CIPHER_SESSION_KEY: u32 = 0x2080_0902;
 pub const CMD_CIPHER_SESSION_KEY_STATUS: u32 = 0x2080_0905;
 
 // INTERNAL (`0x20800axx`)
-/// `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO, `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object it tail-calls the display's static-info HAL (`disp+0x16a8`).
+///
+/// This and the other display INTERNAL controls here (0x20800a4b, 0x20800af0) carry ROUTE_TO_PHYSICAL | INTERNAL
+/// (0xc0): stock refuses them to every caller outside RM (`serverControl_ValidateCookie`, `_nv056312rm` +0x65:
+/// NOT_SUPPORTED), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here, with the headless answer on every pre-GSP chip (stock divergence SD-169).
 pub const CMD_INTERNAL_DISP_0A01: u32 = 0x2080_0a01;
 /// `_nv058065rm` (1 B): reads `nvlink+0x306d0` (`0` on GV100), returns `OK`.
 pub const CMD_INTERNAL_NVLINK_GET_306D0: u32 = 0x2080_0a29;
 /// `_nv058104rm` (0 B): `perf+0x1ff8 == 0` on GV100 -> `INVALID_STATE` (`0x40`).
 pub const CMD_INTERNAL_PERF_CHECK_1FF8: u32 = 0x2080_0a45;
-/// `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION, `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object `ipVersion` is the display HAL's (`disp` vtable +0x6e0) and `OK`
+/// (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0A4B: u32 = 0x2080_0a4b;
 /// `_nv058146rm` (6 B): exact u16 ID lookup table -> writes `0x0301` or `0x0201` at `[4..6]`, returns `OK`.
 pub const CMD_INTERNAL_LOOKUP_DEVID_0A55: u32 = 0x2080_0a55;
@@ -100,7 +108,9 @@ pub const CMD_INTERNAL_GSP_GET_LOG_0ADA: u32 = 0x2080_0ada;
 pub const CMD_INTERNAL_NOOP_0AE4: u32 = 0x2080_0ae4;
 /// `_nv058024rm` (8 B): unconditionally returns `OK`.
 pub const CMD_INTERNAL_NOOP_0AE9: u32 = 0x2080_0ae9;
-/// `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED, `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on
+/// headless GV100 -> `NOT_SUPPORTED`; with a display object it runs the display's ACPI pass (`_nv024892rm`), drops its
+/// status and returns `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0AF0: u32 = 0x2080_0af0;
 /// `_nv058056rm` (96 B): unconditionally returns `NOT_SUPPORTED`.
 pub const CMD_INTERNAL_UNSUP_0AFA: u32 = 0x2080_0afa;
@@ -645,6 +655,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),
 
         // ---- Subdevice: INTERNAL (`0x20800axx`) ----
+        // The display ones answer as a GPU without a display object (stock divergence SD-169).
         CMD_INTERNAL_DISP_0A01
         | CMD_INTERNAL_DISP_0A4B
         | CMD_INTERNAL_2360_0A57

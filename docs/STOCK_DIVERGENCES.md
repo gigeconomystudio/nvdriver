@@ -2738,6 +2738,34 @@ a new entry starts at SD-26.
   (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
 - **Status:** open.
 
+### SD-169: a kernel caller gets an answer to the display INTERNAL controls `0x20800a01`, `0x20800a4b`, `0x20800af0`
+- **Stock:** the three controls (DISPLAY_GET_STATIC_INFO, 36 bytes in 580.178.04 and 32 in 620.85.02;
+  DISPLAY_GET_IP_VERSION, 4 bytes; DISPLAY_ACPI_SUBSYSTEM_ACTIVATED, none) have flags 0xc0, ROUTE_TO_PHYSICAL |
+  INTERNAL (`g_subdevice_nvoc.c` in both releases). `serverControl_ValidateCookie` (`control.c`; `_nv056312rm` +0x65
+  in the closed 580 `nv-kernel.o`) returns `NOT_SUPPORTED` for an INTERNAL control unless the request comes from RM
+  itself (`bInternal`). That holds for user callers and for kernel modules: `nvidia-modeset` goes through
+  `Nv04ControlKernel`, which uses `RMAPI_EXTERNAL`. Only RM's own calls get an answer: CPU-RM's `kern_disp.c` and
+  `disp_common_ctrl_acpi.c` (behind `0x00730117`) send them to GSP-RM on Turing and later. On Maxwell to Volta the
+  physical handlers run in the same module (`_nv057596rm`, `_nv057595rm`, `_nv057993rm`): `NOT_SUPPORTED` without a
+  display object (`gpu+0x1f70`), else the static information from the display HAL (`disp+0x16a8`), the IP version
+  from the display HAL (vtable +0x6e0), or `OK` after the display's ACPI pass (`_nv024892rm`).
+- **nvdriver:** user callers get stock's answer (`ControlMethod::caller_check`, `gsp_route::validate`). nvdriver's
+  in-kernel callers (stock `nvidia-modeset.ko` through the bridge, the integrated UVM) pass the INTERNAL check. Without
+  GSP-RM they get the headless answer (`NOT_SUPPORTED`, nothing written) on every chip, also on a board with display
+  outputs. With GSP-RM the control goes to GSP-RM, which runs its own physical handler (that answer is not known
+  offline; on a GA102 with display outputs it should be the display's).
+- **Why:** nvdriver's own kernel code stands where RM's own calls stand and needs INTERNAL controls on the GSP-RM route.
+  The physical handlers of a pre-GSP display are not modelled: they need the display unit's capability registers and
+  the display object of the closed driver, and nothing in nvdriver calls them.
+- **Stock's likely reason:** INTERNAL controls are the protocol between CPU-RM and the physical RM, not an API.
+- **Suspect it when:** a kernel module gets `OK` (Turing and later) where stock gives `0x56`. No client of the stock
+  driver sends these controls: `nvidia-modeset` does not name them, and the command numbers are not in the code of the
+  580.178.04 userspace libraries and tools (one unaligned match in the read-only data of `libnvidia-present`).
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_INTERNAL_DISP_0A01`, `dispatch`), comments
+  `stock divergence SD-169`; the kernel-caller pass is `ControlMethod::caller_check` (`control_access.rs`) and
+  `gsp_route::validate`.
+- **Status:** open.
+
 ### SD-127: R620 userspace on 580 GSP-RM is told the 620 ZBC depth table size, not the firmware's own
 - **Stock:** 620.85.02 CPU-RM forwards `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`0x9096_0106`, ROUTE_TO_PHYSICAL)
   to 620 GSP-RM, whose handler answers DEPTH from a per-chip size HAL (3 on every variant that is not the 0 stub, so `(1, 2)`) and an
