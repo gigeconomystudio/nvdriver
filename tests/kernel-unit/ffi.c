@@ -366,7 +366,7 @@ void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
-void nv_rs_os_sleep_us(u32) {}
+void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 static int nv_rs_test_tgid_sentinel;
 void *nv_rs_rmapi_current_tgid(bool retain)
@@ -378,6 +378,7 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
 static _Thread_local struct {
     int rc;
     u32 status;
@@ -976,7 +977,8 @@ static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
 /* Every BAR0 read ('r') and write ('w') of the register fixture and every word written through the BAR1 window ('W',
- * at its window offset), in order, since the fixture was last switched on. Past the end only the count goes on. */
+ * at its window offset), in order, since the fixture was last switched on, and the token of each
+ * nv_rs_rmapi_os_free_pages ('f'). Past the end only the count goes on. */
 #define NV_RS_TEST_ACCESS_LOG 64u
 struct fixture_access {
     u32 kind;
@@ -1209,8 +1211,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
         return -ENODEV;
     if (gsp_regs_on) {
         log_access('w', offset, value);
-        /* The fixture's FB flush and TLB invalidate finish at once. */
-        if (offset == 0x00070000u)
+        /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
+        if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)
             value &= ~(1u << 31);
@@ -1232,7 +1234,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 static unsigned long freed_page_calls;
 void nv_rs_rmapi_os_free_pages(u64 pages)
 {
-    (void)pages;
+    log_access('f', pages, 0);
     freed_page_calls++;
 }
 unsigned long fixture_freed_pages(void);

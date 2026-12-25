@@ -65,18 +65,27 @@ static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped
 static bool asleep; static int save_result, d3_error, power_error, restore_error, displays;
 static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; --displays; }
 static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
-static bool gets_idle, mappings_away, channels_off, diagnostic_held; static int quiesces;
+static bool saved_for_hibernation, nv_rs_pm_image_made; static int reserved;
+static void nv_rs_ga10x_sleep_reserve(u32 id, bool reserve) { (void)id; reserved = reserve; }
+static bool gets_idle, mappings_away, channels_off, diagnostic_held, late_save, kept, gone; static int quiesces;
 /* the save stops the channels; only a restore or a teardown lets them run again */
-static int nv_rs_ga10x_sleep_save(u32 id)
-{ (void)id; asleep = channels_off = mappings_away = save_result == 0; return save_result; }
+static int nv_rs_ga10x_sleep_save(u32 id, bool hibernate)
+{
+    (void)id; assert(!asleep); saved_for_hibernation = hibernate;
+    asleep = kept = save_result == 0;
+    channels_off = mappings_away = asleep || late_save;
+    return save_result;
+}
+static void nv_rs_rmapi_fail_user_mappings(u32 id) { (void)id; assert(mappings_away); gone = true; }
+static void nv_rs_ga10x_sleep_discard(u32 id) { (void)id; assert(asleep); kept = false; }
 static bool unsupported; static bool nv_rs_ga10x_sleep_supported(u32 id) { (void)id; return !unsupported; }
 static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
 static int nv_rs_ga10x_sleep_restore(u32 id, bool powered)
 {
-    int error = powered ? restore_error : -EIO;
+    int error = !powered ? -EIO : kept ? restore_error : -EBUSY;
 
-    (void)id; asleep = false;
+    (void)id; asleep = kept = false; /* what was saved is used up, also when the restore fails */
     if (!error) channels_off = mappings_away = false;
     return error;
 }
@@ -88,14 +97,27 @@ static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsi
 { (void)o; assert(ms); return !diagnostic_held; }
 static int nv_rs_pm_enter_d3hot(struct pci_dev *p, bool runtime)
 { assert(!runtime); p->state_saved = true; return d3_error; }
+static int power_failures; /* how many tries fail before one works */
 static int nv_rs_pm_power_on_and_verify(struct device *d, struct pci_dev *p, struct nv_rs_gpu_owner *o, void *g, u32 id,
                                         u32 q, bool *r)
-{ (void)d; (void)o; (void)g; (void)id; assert(q == 0 && !r && p->state_saved); return power_error; }
+{ (void)d; (void)o; (void)g; (void)id; assert(q == 0 && !r && p->state_saved);
+  if (nv_rs_pm_image_made) assert(gate_closed);
+  return power_failures > 0 ? --power_failures, -EIO : power_error; }
+static int config_saves, returned_to_d3;
+static int nv_rs_pci_save_state_master_disabled(struct pci_dev *p) { p->state_saved = true; ++config_saves; return 0; }
+static void nv_rs_pm_return_to_d3hot(struct pci_dev *p, bool disable) { (void)p; assert(disable); ++returned_to_d3; }
+/* the programs' clock boosts: taken back while the GPU sleeps, and only on a GPU that still has them */
+static bool boosts_paused;
+static int boost_calls;
+static void nv_rs_ga10x_sleep_perf_boosts(u32 id, bool asleep) {
+    assert(id == 0x100 && gate_closed && !lost && !stopped && !suspended); ++boost_calls; boosts_paused = asleep;
+}
 /* as the PCI core: the flag is set before the part that can fail */
 static int pci_save_state(struct pci_dev *p) { ++saves; p->state_saved = true; return save_error; }
+#define NV_RS_PM_ACTION_HIBERNATE 0u
 static int teardown_error;
 static int nv_rs_pm_do_suspend(struct device *d, u32 action) {
-    (void)d; assert(action == NV_RS_PM_ACTION_STANDBY && gate_closed); ++teardowns; suspended = !teardown_error;
+    (void)d; assert(action <= NV_RS_PM_ACTION_STANDBY && gate_closed); ++teardowns; suspended = !teardown_error;
     if (suspended && channels_off) channels_off = mappings_away = false; /* the teardown ends the pause */
     return teardown_error;
 }
@@ -105,17 +127,21 @@ MAIN = r"""
 static void reset(void) {
     s2idle_keep_gpu = 1; active = in_use = bound = true; supplied = 1; suspended = lost = stopped = false;
     sleep_save_vram = asleep = false; save_result = d3_error = power_error = restore_error = displays = 0;
+    late_save = kept = channels_off = mappings_away = gone = false;
     pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = 0;
-    gate_error = 0; gate_closed = false; gate_timeouts = nv_rs_pm_gate_timeouts;
+    gate_error = 0; gate_closed = false; gate_timeouts = nv_rs_pm_gate_timeouts; boosts_paused = false; boost_calls = 0;
 }
 #define TORN_DOWN(change) do { reset(); change; assert(nv_rs_pmops_suspend(&pdev.dev) == 0); \
-    assert(teardowns == 1 && gate_closed); assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !gate_closed); } while (0)
+    assert(teardowns == 1 && gate_closed); assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !gate_closed); \
+    assert(boost_calls == 0); } while (0)
 /* the GPU stays on; its PCI state is saved only in the noirq phase, so an aborted sleep writes nothing back */
 #define STAYS_ON(change) do { reset(); change; assert(nv_rs_pmops_prepare(&pdev.dev) == 1); \
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 0 && !pdev.state_saved && gate_closed); \
+    assert(boosts_paused && boost_calls == 1); \
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == 0 && pdev.state_saved); \
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && !pdev.state_saved); \
-    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0 && resumes == 0 && !gate_closed); } while (0)
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0 && resumes == 0 && !gate_closed); \
+    assert(!boosts_paused && boost_calls == 2); } while (0)
 #define NOT_REFUSED(change) do { reset(); s2idle_keep_gpu = 2; pm_suspend_target_state = PM_SUSPEND_MEM; change; \
     assert(nv_rs_pmops_prepare(&pdev.dev) == 1); } while (0)
 int main(void) {
@@ -150,13 +176,14 @@ int main(void) {
     reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
     save_error = -EIO;
-    assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == -EIO && !pdev.state_saved);
+    assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == -EIO && !pdev.state_saved && boosts_paused);
     assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0 && !gate_closed);
+    assert(!boosts_paused && boost_calls == 2);
     /* a call is still inside, or another GPU gave up: the sleep is refused before the GPU is touched */
     reset(); gate_error = -EBUSY;
-    assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && teardowns == 0 && !gate_closed);
+    assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && teardowns == 0 && !gate_closed && boost_calls == 0);
     reset(); ++gate_timeouts;
-    assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && teardowns == 0 && !gate_closed);
+    assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && teardowns == 0 && !gate_closed && boost_calls == 0);
     TORN_DOWN(s2idle_keep_gpu = 0);
     TORN_DOWN(s2idle_keep_gpu = 2; lost = true);
     TORN_DOWN(pm_suspend_target_state = PM_SUSPEND_MEM);
@@ -170,7 +197,7 @@ int main(void) {
     reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 0);
     lost = true;
-    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 1 && resumes == 1 && !gate_closed);
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 1 && resumes == 1 && !gate_closed && boost_calls == 1);
     /* it cannot be torn down: no success for a GPU whose GSP-RM is gone */
     reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
@@ -206,25 +233,95 @@ int main(void) {
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
     restore_error = -EIO;
     assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !asleep && teardowns == 1 && resumes == 1);
-    /* the GPU does not power on: its state stays for a second try, and only then it starts anew */
+    /* the GPU does not power on: its state stays for a second try, before the user tasks run */
     for (int i = 0; i < 2; ++i) {
-        reset(); sleep_save_vram = true; supplied = 0;
+        reset(); sleep_save_vram = true; supplied = 0; queued = 0;
         assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
         power_error = -EIO;
-        assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && asleep && teardowns == 0 && gate_closed);
+        assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && asleep && kept && teardowns == 0 && gate_closed);
         if (i) power_error = 0;
-        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && !asleep && !mappings_away && teardowns == !i && resumes == !i);
-        assert(!gate_closed);
+        nv_rs_pmops_complete(&pdev.dev);
+        assert(asleep == !i && !kept && mappings_away == !i && teardowns == 0 && queued == !i && gone == !i && !gate_closed);
     }
+    /* never torn down while it is off, also in the next sleep, and restarted without its programs when it powers on */
+    {
+        bool blocked = false;
+
+        reset(); sleep_save_vram = true; supplied = 0; queued = 0;
+        assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
+        power_error = -EIO;
+        assert(nv_rs_pmops_resume(&pdev.dev) == -EIO);
+        nv_rs_pmops_complete(&pdev.dev);
+        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && asleep && queued == 2);
+        assert(nv_rs_pm_restart_one(&pdev.dev, &blocked) == 0 && blocked && asleep && !gate_closed);
+        config_saves = 0;
+        assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep && gate_closed && config_saves == 1 && saves == 0);
+        assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && asleep && teardowns == 0);
+        nv_rs_pmops_complete(&pdev.dev);
+        assert(asleep && mappings_away && !gate_closed);
+        /* a call into the driver does not end: off again until the next try */
+        power_error = 0; blocked = false; gate_error = -EBUSY;
+        assert(nv_rs_pm_restart_one(&pdev.dev, &blocked) == 0 && blocked && asleep && returned_to_d3 == 1);
+        blocked = false; gate_error = 0;
+        assert(nv_rs_pm_restart_one(&pdev.dev, &blocked) == 0 && !blocked && !asleep && !mappings_away);
+        assert(teardowns == 1 && resumes == 1 && !gate_closed);
+    }
+    /* a save that fails after the pause: the teardown ends the pause */
+    reset(); sleep_save_vram = true; supplied = 0; save_result = -EIO; late_save = true; teardown_error = -EIO;
+    assert(nv_rs_pmops_suspend(&pdev.dev) == -EIO && !asleep && channels_off && mappings_away && !gate_closed);
+    teardown_error = 0;
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 2 && !channels_off && !mappings_away);
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && resumes == 1 && !gate_closed);
     /* before the freeze: only for a GPU that will be saved; after the suspend the programs have it back */
     reset(); quiesces = 0; gets_idle = true;
     assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 0);
     sleep_save_vram = true;
-    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 1 && mappings_away);
-    assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && quiesces == 1 && !mappings_away);
+    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 1 && mappings_away && reserved);
+    assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && quiesces == 1 && !mappings_away && !reserved);
     /* a GPU that does not get idle keeps its programs running and does not stop the suspend */
     gets_idle = false;
-    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away);
+    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away && !reserved);
+    /* hibernation: the image has the saved state, and the GPU stays off while it is written, also after .complete */
+    reset(); sleep_save_vram = true;
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && asleep && saved_for_hibernation && teardowns == 0);
+    assert(nv_rs_pmops_thaw(&pdev.dev) == 0);
+    nv_rs_pmops_complete(&pdev.dev);
+    assert(asleep && kept && gate_closed && nv_rs_pm_image_made);
+    /* the kernel that loads the image of a test_resume quiesces the GPU, which is still off */
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && asleep && kept && teardowns == 0);
+    nv_rs_pm_image_made = false; /* as in the image */
+    assert(nv_rs_pmops_restore(&pdev.dev) == 0 && !asleep && teardowns == 0 && resumes == 0 && displays == 0 && !gate_closed);
+    /* the GPU does not power on from the image: the second try is in .complete */
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0);
+    power_error = -EIO;
+    assert(nv_rs_pmops_restore(&pdev.dev) == -EIO && asleep && kept && gate_closed);
+    power_error = 0;
+    nv_rs_pmops_complete(&pdev.dev);
+    assert(!asleep && !mappings_away && teardowns == 0 && !gate_closed);
+    /* it fails after the snapshot: no restore, so the notifier wakes the GPU, or gives the programs up */
+    for (int i = 0; i < 2; ++i) {
+        reset(); sleep_save_vram = true; queued = 0; reserved = 1;
+        assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && nv_rs_pmops_thaw(&pdev.dev) == 0);
+        nv_rs_pmops_complete(&pdev.dev);
+        assert(asleep && gate_closed);
+        power_error = i ? -EIO : 0;
+        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && asleep == i && mappings_away == i && gone == i && queued == i);
+        assert(!kept && !reserved && teardowns == 0 && !gate_closed);
+        nv_rs_pm_image_made = false; /* as the notifier does after all devices */
+    }
+    /* there it gets a second try too */
+    reset(); sleep_save_vram = true; queued = 0;
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && nv_rs_pmops_thaw(&pdev.dev) == 0);
+    power_failures = 1;
+    assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && !asleep && !gone && !mappings_away && teardowns == 0 && queued == 0);
+    assert(!gate_closed && power_failures == 0);
+    nv_rs_pm_image_made = false;
+    /* without the option a hibernation tears the GPU down as before */
+    reset();
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && !asleep && teardowns == 1);
+    assert(nv_rs_pmops_restore(&pdev.dev) == 0 && resumes == 1 && !gate_closed);
+    reset();
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && nv_rs_pmops_thaw(&pdev.dev) == 0 && !gate_closed);
     /* channels left off by a failed restore: torn down once the diagnostic open is gone, not while it is there */
     for (int i = 0; i < 2; ++i) {
         reset(); channels_off = mappings_away = true; diagnostic_held = i; queued = 0;
@@ -243,7 +340,8 @@ int main(void) {
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
     restore_error = teardown_error = -EIO;
     assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && gate_closed);
-    assert(teardowns == 1 && resumes == 0 && channels_off && mappings_away);
+    nv_rs_pmops_complete(&pdev.dev);
+    assert(teardowns == 1 && resumes == 0 && channels_off && mappings_away && !gate_closed);
     teardown_error = 0;
     assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == 2 && resumes == 1);
     assert(!channels_off && !mappings_away && !gate_closed);
@@ -263,12 +361,15 @@ class S2idleKeepGpu(unittest.TestCase):
             for name in (
                 "nv_rs_pm_running", "nv_rs_pm_session_alive", "nv_rs_pm_save_state", "nv_rs_pm_target",
                 "nv_rs_pmops_prepare", "nv_rs_pm_stays_on", "nv_rs_pm_can_save", "nv_rs_pm_saved",
-                "nv_rs_pm_wake_saved", "nv_rs_pm_resume_saved", "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_one",
-                "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume", "nv_rs_pmops_suspend",
+                "nv_rs_pm_power_on_saved", "nv_rs_pm_restore_saved", "nv_rs_pm_resume_saved",
+                "nv_rs_pm_restart_later", "nv_rs_pm_resume_last", "nv_rs_pmops_complete", "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_asleep",
+                "nv_rs_pm_restart_one", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",
+                "nv_rs_pmops_freeze", "nv_rs_pmops_thaw", "nv_rs_pmops_restore", "nv_rs_pmops_suspend",
                 "nv_rs_pmops_suspend_noirq", "nv_rs_pmops_resume_noirq", "nv_rs_pmops_resume")
         ]
         table = re.search(r"dev_pm_ops nv_rs_pm_ops = \{.*?^\};", source, re.S | re.M).group(0)
-        for phase in ("prepare", "suspend", "suspend_noirq", "resume_noirq", "resume"):
+        for phase in ("prepare", "complete", "suspend", "suspend_noirq", "resume_noirq", "resume", "freeze", "thaw",
+                      "restore"):
             self.assertRegex(table, rf"\.{phase}\s*= nv_rs_pmops_{phase},")
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")
