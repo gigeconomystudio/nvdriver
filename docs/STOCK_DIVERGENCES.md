@@ -1886,7 +1886,7 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/providers/kernel_graphics.rs`.
 - **Status:** open.
 
-### SD-199: GPU_GET_VIDEO_LINKS is refused with two or more attached GPUs
+### SD-204: GPU_GET_VIDEO_LINKS is refused with two or more attached GPUs
 - **Stock:** `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`, `0x219`) is
   `gpumgrGetSliLinks` (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code). It sets all 1152
   bytes to `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a
@@ -1900,7 +1900,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** a tool on a host with two or more GPUs gets `0x56` from `0x219`, or SLI or NVLink bridge
   information is missing in a display or monitoring tool there.
-- **Code:** `src/nvidia/src/rmapi/client.rs` (`video_links`, comment `stock divergence SD-199`).
+- **Code:** `src/nvidia/src/rmapi/client.rs` (`video_links`, comment `stock divergence SD-204`).
 - **Status:** open.
 
 ### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on

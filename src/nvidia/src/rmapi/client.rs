@@ -1193,7 +1193,7 @@ pub const CMD_GPU_GET_VIDEO_LINKS: u32 = 0x219;
 /// `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a row per
 /// attached GPU, and its peers are those of the SLI link routes that `RmInitScalability` found between NVLink P2P peers
 /// at attach (`kern_gpu_gp100.c:213-306`, `sli.c:183-264`); nvdriver keeps no such routes, so it refuses that case
-/// as before (stock divergence SD-199).
+/// as before (stock divergence SD-204).
 pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     const WORDS: usize = MAX_GPUS * (1 + 8);
     if params.len() < 4 * WORDS {
@@ -1958,7 +1958,7 @@ pub(crate) mod tests {
     };
     /// `gpumgrGetSliLinks` (620.85.02 `gpu_mgr_sli.c:497-586`): every word INVALID_ID and OK with no or one attached
     /// GPU, whatever the caller's buffer held (0xa5 in the control sweep); two attached GPUs need SLI link routes
-    /// nvdriver does not keep, so it stays NOT_SUPPORTED (SD-199) and the buffer is left.
+    /// nvdriver does not keep, so it stays NOT_SUPPORTED (SD-204) and the buffer is left.
     #[test]
     fn video_links_are_all_invalid_with_fewer_than_two_attached_gpus() {
         const fn gpu(gpu_id: u32, gpu_instance: u32) -> AttachedGpu {

@@ -34221,7 +34221,7 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
 
 /// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` on the client object (`gpumgrGetSliLinks`, 620.85.02
 /// `gpu_mgr_sli.c:497-586`): with one attached GPU every word of the 1152 bytes is INVALID_ID and the status OK; with
-/// two it stays NOT_SUPPORTED and the buffer is left (SD-199).
+/// two it stays NOT_SUPPORTED and the buffer is left (SD-204).
 #[test]
 fn video_links_of_one_attached_gpu_are_all_invalid() {
     for gpus in [1u32, 2] {
