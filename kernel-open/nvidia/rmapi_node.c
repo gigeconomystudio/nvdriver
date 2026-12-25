@@ -224,6 +224,7 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length);
+extern bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
@@ -12879,7 +12880,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         reply_copied = false;
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }
-    if (length && copy_to_user(u64_to_user_ptr(address), params, length)) {
+    /* A failed control leaves the caller's parameters alone unless it copies out on error. */
+    if (length && nv_rs_rmapi_params_copy_out(request.command, top, request.size) &&
+        copy_to_user(u64_to_user_ptr(address), params, length)) {
         reply_copied = false;
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }
