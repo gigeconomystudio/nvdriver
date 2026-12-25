@@ -4610,6 +4610,30 @@ impl Ga10xGpu {
     /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
     ///   (stock divergence SD-271).
     #[inline(never)]
+    /// Whether the opt-in NVLink boot step (`ga10x_nvlink=probe` or `status`) must be skipped. It shares boot's GSP-RM
+    /// transport, whose third unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first
+    /// transport error, so it can add at most one; it runs only while none has been counted, so an optional NVLink
+    /// step can never be the request that fails the boot. Logged when it skips.
+    fn nvlink_boot_budget_spent(&self) -> bool {
+        if self.gsp.is_null() {
+            return true;
+        }
+        // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
+        // whole boot; this is a plain read of one field.
+        let timeouts = unsafe { (*self.gsp).rpc_timeouts() };
+        if timeouts != 0 {
+            ga10x_gsp::error(
+                self.pci,
+                b"ga10x_nvlink: skipped, GSP-RM already left requests unanswered this boot (count)\0",
+                u64::from(timeouts),
+                0,
+                0,
+                0,
+            );
+        }
+        timeouts != 0
+    }
+
     pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
         self.nvlink = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
         // SAFETY: no arguments; reads a module parameter that is a NUL-terminated string for the module's life.
@@ -4618,7 +4642,9 @@ impl Ga10xGpu {
             Some(nvlink_gsp::Mode::Off) => return None,
             Some(nvlink_gsp::Mode::Probe) => {}
             Some(nvlink_gsp::Mode::Status) => {
-                self.nvlink_discover();
+                if !self.nvlink_boot_budget_spent() {
+                    self.nvlink_discover();
+                }
                 return None;
             }
             None => {
@@ -4626,24 +4652,7 @@ impl Ga10xGpu {
                 return None;
             }
         }
-        // The probe shares boot's GSP-RM transport, whose third unanswered request gives GSP-RM up
-        // (`rpc_timed_out`). It stops at its first transport error, so it can add at most one; it runs only while
-        // none has been counted, so an optional diagnostic can never be the request that fails the boot.
-        if self.gsp.is_null() {
-            return None;
-        }
-        // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
-        // whole boot; this is a plain read of one field.
-        let timeouts = unsafe { (*self.gsp).rpc_timeouts() };
-        if timeouts != 0 {
-            ga10x_gsp::error(
-                self.pci,
-                b"nvlink probe: skipped, GSP-RM already left requests unanswered this boot (count)\0",
-                u64::from(timeouts),
-                0,
-                0,
-                0,
-            );
+        if self.nvlink_boot_budget_spent() {
             return None;
         }
         let layout = nvlink_gsp::Layout::for_firmware(self.gmc());
@@ -8730,12 +8739,12 @@ mod tests {
         assert!(writes >= 1);
     }
 
-    /// `ga10x_nvlink=probe` after GSP-RM already left a request unanswered this boot: skipped, no control sent, so the
-    /// optional probe never spends the unanswered-request budget the boot needs (`rpc_timed_out`).
+    /// `ga10x_nvlink=probe` or `status` after GSP-RM already left a request unanswered this boot: skipped, no control
+    /// sent, so the optional NVLink step never spends the unanswered-request budget the boot needs (`rpc_timed_out`).
     #[test]
     fn nvlink_probe_is_skipped_once_a_request_went_unanswered() {
-        let _param = NvlinkParam::set(c"probe");
-        for counted in [1u8, 2] {
+        for (value, counted) in [(c"probe", 1u8), (c"probe", 2), (c"status", 1), (c"status", 2)] {
+            let _param = NvlinkParam::set(value);
             let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
                 gsp.set_rpc_timeouts_for_test(counted);
                 let report = crate::ga10x::with_test_control_gpu(0x0007_0204, &mut *gsp, || {
@@ -8743,8 +8752,8 @@ mod tests {
                 });
                 (report, gsp.test_cmdq_writes())
             });
-            assert_eq!(report, None, "{counted}");
-            assert_eq!(writes, 0, "{counted}");
+            assert_eq!(report, None, "{value:?} {counted}");
+            assert_eq!(writes, 0, "{value:?} {counted}");
         }
     }
 
