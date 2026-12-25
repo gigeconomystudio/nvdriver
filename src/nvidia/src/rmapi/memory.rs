@@ -4356,11 +4356,11 @@ impl<A: RmAlloc> Table<A> {
         );
     }
 
-    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
-        self.video_epoch = self.video_epoch.wrapping_add(1);
-        if !self.video_cache_valid || self.video_cache_gpu != gpu {
-            return;
-        }
+    /// `backing`'s `(offset, bytes, scatter_id)` when it occupies video memory, which an object, export pin or CPU
+    /// map pin taking or giving it back changes: counted in [`Self::video_epoch`] whether or not `video_cache` holds
+    /// the GPU. `None` for system, register, user and virtual memory and an empty video range, which leave the
+    /// heap (and RUSD's `pmaMemoryInfo`) as it was.
+    fn video_change(&mut self, backing: Backing) -> Option<(u64, u64, u32)> {
         let Backing::Video {
             offset,
             bytes,
@@ -4368,9 +4368,20 @@ impl<A: RmAlloc> Table<A> {
             ..
         } = backing
         else {
-            return;
+            return None;
         };
         if bytes == 0 {
+            return None;
+        }
+        self.video_epoch = self.video_epoch.wrapping_add(1);
+        Some((offset, bytes, scatter_id))
+    }
+
+    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
+        let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
+            return;
+        };
+        if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
         }
         if scatter_id == 0 {
@@ -4400,20 +4411,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn video_cache_on_remove(&mut self, gpu: u32, backing: Backing) {
-        self.video_epoch = self.video_epoch.wrapping_add(1);
-        if !self.video_cache_valid || self.video_cache_gpu != gpu {
-            return;
-        }
-        let Backing::Video {
-            offset,
-            bytes,
-            scatter_id,
-            ..
-        } = backing
-        else {
+        let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
             return;
         };
-        if bytes == 0 {
+        if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
         }
         if scatter_id == 0 {
@@ -8758,8 +8759,8 @@ mod tests {
     use crate::rmapi::channel::NoEngine;
     extern crate std;
 
-    /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads
-    /// and system memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).
+    /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads,
+    /// system and virtual memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).
     #[test]
     fn the_video_epoch_follows_video_memory_changes() {
         let mut t: Table = Table::new();
@@ -8797,7 +8798,44 @@ mod tests {
         let e3 = t.video_epoch();
         assert_ne!(e3, e2);
         t.set_retired_pfns(7, &[0x1234]).unwrap();
-        assert_ne!(t.video_epoch(), e3);
+        let e4 = t.video_epoch();
+        assert_ne!(e4, e3);
+        // system and virtual memory, objects and pins alike, on the cached GPU or not, leave it alone
+        let other = |handle, backing| Object {
+            client: 1,
+            handle,
+            gpu: 7,
+            size: 0x1_0000,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let system = Backing::System {
+            pages: 0x77,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        let virt = Backing::Virtual {
+            space: 0,
+            range: None,
+            pte_kind: 0,
+            page_size: 0x1000,
+            sparse: false,
+        };
+        assert_eq!(t.video_heap_stats(7, region).map(|s| s.0), Ok(0));
+        t.insert(other(3, system)).unwrap();
+        t.insert(other(4, virt)).unwrap();
+        assert!(t.pin_export(9, system));
+        t.unpin_export(9, system);
+        t.remove(1, 3).unwrap();
+        t.remove(1, 4).unwrap();
+        assert_eq!(t.video_epoch(), e4);
     }
 
     /// Extents of `n` 64 KiB ranges in the orders the VA-space indexes yield them, and some others.
