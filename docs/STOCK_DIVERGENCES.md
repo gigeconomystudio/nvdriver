@@ -2773,8 +2773,9 @@ a new entry starts at SD-26.
   `0x20804003` (694,280 bytes in 580, 695,432 in 620) is above the copy bound of the adapter (`node::MAX_PARAMS`,
   256 KiB): stock copies its block in (`serverControlApiCopyIn` before `serverControl_ValidateCookie`, with
   `bUnlockedParamCopy`; limit 32 MiB for a method that is not NON_PRIVILEGED, 620.85.02 `control.c:255-258`,
-  `param_copy.c:83-99`, `rs_server.c:1514-1519`), nvdriver refuses it unread (`Server::control_refusal`), so a block
-  that stock would fail to copy (a bad pointer) gets the refusal here instead of stock's copy fault.
+  `param_copy.c:83-99`, `rs_server.c:1514-1519`), nvdriver refuses it unread (`Server::control_refusal`; a forwarded
+  GSP-RM device or subdevice as the resource it is mirrored to, `Node::host_target_mirror`), so a block that stock
+  would fail to copy (a bad pointer) gets the refusal here instead of stock's copy fault.
 - **Why:** the 580 tables cannot know the caller's release, and these controls are refused whatever the size, so
   holding the size to the release costs nothing and nothing is forwarded or translated.
 - **Stock's likely reason:** not applicable (one release, one table).
@@ -2783,7 +2784,7 @@ a new entry starts at SD-26.
   program that sends `0x20804003` with an unreadable pointer gets `0x56` where stock gives a copy fault.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`r620_refused_resized_control`, `refused_control_size`,
   `control_size_accepted`, `control_refusal`), `src/nvidia/src/rmapi/node.rs` (`control_plan_for_file`,
-  `prepare_with_file_owner`),
+  `prepare_with_file_owner`, `host_target_mirror`),
   `src/nvidia/kernel/gsp_route.rs` (`validate`); comments `stock divergence SD-191`. Completeness:
   `tools/oracle_rm_controls_620.py --check`, `server_tests::r620_refused_resized_controls_match_the_profiles`.
 - **Status:** open.
