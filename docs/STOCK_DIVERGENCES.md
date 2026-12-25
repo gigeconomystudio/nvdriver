@@ -362,20 +362,31 @@ a new entry starts at SD-26.
   (`tlb_invalidate`), `src/nvidia/kernel/uvm_node.rs` (`flush_tlb_after_map`).
 - **Status:** open.
 
-### SD-25: GPU-cacheable sysmem frees do not evict the L2 on Hopper and GB10x
+### SD-25: some families do not evict the L2 when GPU-cached sysmem is freed or unmapped
 - **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
   before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
   `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
-  Hopper and later use `kmemsysCacheOp_GH100`.
+  Hopper and later use `kmemsysCacheOp_GH100`. From Ampere on, an unmap of system memory mapped through the L2 does the
+  same (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`): RM after the TLB invalidate (`dmaFreeMapping_GM107`), UVM with a
+  host method before it clears the PTEs (`uvm_ext_gpu_map_destroy`, 580.178.04 `uvm_map_external.c:1279-1295`).
+  Turing evicts when it maps instead (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`).
 - **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
   its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
   Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
-- **Why:** the GH100 sequence was not derived for this change.
+  Unmaps evict on Ampere and Ada only, on both paths with the registers and after the TLB invalidate completed. The
+  map on Turing does not evict yet. Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each
+  2 MiB, and a memory mapper's unmap, the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has
+  had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table and a freed VA space evict even without
+  one.
+- **Why:** the GH100 sequence was not derived for this change. After the TLB invalidate no engine can bring a line back.
 - **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
-- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or old data read
+  through a new mapping of system memory on Turing, Hopper and later.
 - **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
-  (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
-- **Status:** open (Hopper and GB10x).
+  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
+  `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Turing maps, Hopper and later).
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
 - **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
@@ -779,6 +790,26 @@ a new entry starts at SD-26.
   leaves DMA mappings of pages after the failed window.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external_sysmem_runs_with`, `map_external_sysmem_runs_source`,
   comment `stock divergence SD-84`; `Pde0Batch2m`).
+- **Status**: Open.
+
+### SD-176: an empty UVM page table stays attached until a 2 MiB mapping needs its place
+
+- **Stock**: 580.178.04 `uvm_page_tree_put_ptes_async` (`uvm_mmu.c:1231-1360`; 620.73.04 `:1246-1375`) [A]. When the
+  last entry of a page table is released, it clears the PDE, invalidates the TLB and frees the table.
+- **nvdriver**: an unmap clears the entries and leaves the empty 4 KiB or 64 KiB table attached. An external mapping
+  that can use a 2 MiB PTE for a window first detaches the tables left there (`detach_tables_under_2m`), with one TLB
+  invalidate for the whole mapping, and the tree uses them again for its next page tables. Their memory goes when the
+  GPU VA space does. Not detached: tables under managed memory, under system memory that is not one DMA segment, and
+  under peer memory mapped through BAR1. Those windows keep 4 KiB or 64 KiB PTEs. The first external mapping over a
+  table that pageable memory (HMM) used does not detach it either: the HMM callback clears entries without the tree's
+  lock, so the tree still counts them as set (`PtPage::small_nonzero`) until that external mapping has been unmapped.
+- **Why**: a replacement counts on the table of a window it unmaps (`prepare_replace_small_tables`), so that it cannot
+  run out of memory after the old mapping is gone. An address that is mapped again with the same page size needs no
+  new table and no PDE write.
+- **Stock's likely reason**: guess: it frees the table's memory at once, and the next mapping may use any page size.
+- **Suspect it when**: a mapping at an address that was used before is slow to make or to access, or the page tables
+  of a long-running process take more memory than on stock.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`detach_tables_under_2m`, comment `stock divergence SD-176`).
 - **Status**: Open.
 
 ### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
@@ -1994,7 +2025,7 @@ a new entry starts at SD-26.
   after the program has ended, until the stop of the GPU is confirmed. Nothing confirms it later for a GPU that stays
   quarantined, so then it takes a reboot.
   Pages whose unmap on such a GPU was not confirmed before it ended stay allocated in the same way, whoever owned them.
-  Each later free of any program tries their unmap again.
+  Each later free that is not refused tries their unmap again, whichever program it comes from.
   Not covered: the display module's own client, whose frees go on as before, so a buffer that the display writes to can
   be handed out again; and the program's memory on a second GPU, if the last close of that GPU's node comes before the
   close of its control node.
@@ -2424,7 +2455,7 @@ a new entry starts at SD-26.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
-### SD-157: the clock tables of Maxwell are answered in the form of newer boards
+### SD-157: the clock tables of Maxwell and Pascal are answered in the form of newer boards
 - **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
   and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
   Clocks 1293 (graphics) and 1164 (video), and Max Customer Boost N/A. `0x2080a026` reads one VBIOS row for each of
@@ -2434,14 +2465,17 @@ a new entry starts at SD-26.
 - **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
   come from the VBIOS. Max Customer Boost shows N/A on GM107 when the VBIOS names no virtual P-state for it, and else
   the boost clock: stock's entry number does not fit our entries. On GM107 the maximum clocks come from the VBIOS as in
-  stock, but the SYS limits are not raised: that changes nothing in the 177 images that have a P0 state. On other
-  chips, and when the tables have another form, Max Clocks shows the boost clock and a constant for video (1372 MHz).
+  stock, but the SYS limits are not raised: that changes nothing in the 177 images that have a P0 state. On GP102 to
+  GP108 (tables of another form) they also come from the VBIOS as in stock, but are not cut at the end of the voltage
+  curve, which the PMU calculates. On GM108 and GM20x, and when the tables have another form, Max Clocks shows the
+  boost clock and a constant for video (1372 MHz).
   `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different on 5 of 289 GM20x
   images.
 - **Why:** the controls depend on each other. They must change together.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
-- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks or a Max Customer Boost on a Maxwell board.
-- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_no_customer_boost` and `perf_pstates_info` in
+- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks on a Maxwell or Pascal board, or a Max Customer Boost
+  on a Maxwell board.
+- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_max_clocks_gp10x`, `prom_no_customer_boost` and `perf_pstates_info` in
   `src/nvidia/src/rmapi/nvml_ctrl.rs`,
   `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.

@@ -1858,6 +1858,46 @@ fn gp10x_class_lists_match_stock_attach() {
     assert_eq!(lines, 4 * 21);
 }
 
+/// `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): an unknown GPU is
+/// OBJECT_NOT_FOUND whatever the flags; only a GPU that exists refuses a non-SHA1 type with INVALID_FLAGS.
+#[test]
+fn uuid_from_gpu_id_looks_the_gpu_up_before_the_flags() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu_id = node.gpus.gpu_id_of_minor(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (id, flags, expected) in [
+        (0xa5a5_a5a5u32, 0xa5a5_a5a5u32, status::OBJECT_NOT_FOUND),
+        (0xa5a5_a5a5, 0, status::OBJECT_NOT_FOUND),
+        (gpu_id, 4, status::INVALID_FLAGS),
+        (gpu_id, 0, status::OK),
+    ] {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&0x275u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&268u32.to_le_bytes());
+        let mut params = std::vec![0xa5u8; 268];
+        params[0..4].copy_from_slice(&id.to_le_bytes());
+        params[4..8].copy_from_slice(&flags.to_le_bytes());
+        let before = params.clone();
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(word(&top, 28), expected.0, "gpu {id:#x} flags {flags:#x}");
+        if expected != status::OK {
+            assert_eq!(params, before, "gpu {id:#x} flags {flags:#x}");
+        }
+    }
+}
+
 #[test]
 fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
@@ -4196,6 +4236,42 @@ fn fb_1357_reply(boot0: u32, device_id: u16) -> (u32, Vec<u8>) {
     let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
     assert_eq!(rc, 0);
     (word(&top, 28), params)
+}
+
+/// NV0080_CTRL_CMD_DMA_GET_PTE_INFO (`0x0080_1801`) is exported with RMCTRL_FLAGS_RM_TEST_ONLY_CODE (0x100008):
+/// `serverControl_Prologue` (620.85.02 `control.c:858-865`) refuses it before the handler while test-only code is
+/// off, for an administrator as for a user.
+#[test]
+fn test_only_device_control_is_refused_before_the_handler() {
+    for admin in [false, true] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, admin, 1);
+        let client = root(&mut node, &who);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(st, 0);
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[8..12].copy_from_slice(&0x0080_1801u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&184u32.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 184];
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(
+            word(&top, 28),
+            status::TEST_ONLY_CODE_NOT_ENABLED.0,
+            "admin {admin}"
+        );
+        assert!(params.iter().all(|byte| *byte == 0xa5));
+    }
 }
 
 /// `0x20801357` on the captured GA104/TU104GL boards answers OK + four zero bytes
@@ -15535,6 +15611,42 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);
     assert_eq!(word(&status, 0x00), 0x3f);
+}
+
+/// `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (620.85.02 `kernel_nvlinkapi.c:475-523`): the GPU's PCI
+/// domain, bus and device, function 0, its PCI device id with the PCI id flag, device type GPU and no fabric
+/// recovery status; padding and the UUID keep the caller's bytes.
+#[test]
+fn nvlink_local_device_info_reports_the_pci_location() {
+    // GV100 and GA102 (a GSP-RM GPU whose GSP-RM refuses the control) at 0000:b3:00.0.
+    for (boot0, device_id) in [(0x1400_00a1u32, 0x1db5u16), (0x1720_00a1, 0x2204)] {
+        let (st, reply) = subdevice_control_on(boot0, device_id, 0x2080_3088, std::vec![0xa5; 56]);
+        assert_eq!(st, 0, "{boot0:#x}");
+        let pci_device_id = (u32::from(device_id) << 16) | 0x10de;
+        assert_eq!(word(&reply, 0), 1, "deviceIdFlags PCI");
+        assert_eq!(word(&reply, 4), 0, "domain");
+        assert_eq!(word(&reply, 8), 0xb3, "bus, device");
+        assert_eq!(&reply[12..14], &[0, 0], "function");
+        assert_eq!(&reply[14..16], &[0xa5; 2], "padding");
+        assert_eq!(word(&reply, 16), pci_device_id);
+        assert_eq!(&reply[20..24], &[0xa5; 4], "padding");
+        assert_eq!(
+            (word(&reply, 24), word(&reply, 28)),
+            (2, 0),
+            "deviceType GPU"
+        );
+        assert_eq!(&reply[32..48], &[0xa5; 16], "deviceUUID");
+        assert_eq!(word(&reply, 48), 0, "fabricRecoveryStatusMask");
+        assert_eq!(&reply[52..56], &[0xa5; 4], "padding");
+    }
+    // Without a device id the flags keep the caller's value.
+    let mut reply = std::vec![0xa5u8; 56];
+    assert_eq!(
+        super::ctrl_ext6::nvlink_local_device_info(&mut reply, (1, 2, 3), 0),
+        status::OK
+    );
+    assert_eq!(word(&reply, 0), 0xa5a5_a5a5);
+    assert_eq!((word(&reply, 4), word(&reply, 8)), (1, 0x0003_0002));
 }
 
 /// Per-link and bandwidth-mode NVLink queries on pre-GSP chips without NVLink. The 580.178.04
