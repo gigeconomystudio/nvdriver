@@ -12512,7 +12512,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u64 nested_in = 0, nested_out = 0;
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index, build_major = 0;
-    bool reply_copied = true;
+    bool reply_copied = true, params_out;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
     bool owner_resolved = false;
     struct nv_rs_rmapi_access access = { 0 };
@@ -12866,6 +12866,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             }
         }
     }
+    /* As serverControlApiCopyOut: the control's own status decides the main copy-out, before an
+     * output copy fault below can replace that status. */
+    params_out = length && nv_rs_rmapi_params_copy_out(request.command, top, request.size);
     for (index = 0; index < write_count; index++) {
         const void *src = writes[index].use_inline ? writes[index].inline_data : writes[index].data;
         if (copy_to_user(u64_to_user_ptr(writes[index].address), src,
@@ -12881,8 +12884,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }
     /* A failed control leaves the caller's parameters alone unless it copies out on error. */
-    if (length && nv_rs_rmapi_params_copy_out(request.command, top, request.size) &&
-        copy_to_user(u64_to_user_ptr(address), params, length)) {
+    if (params_out && copy_to_user(u64_to_user_ptr(address), params, length)) {
         reply_copied = false;
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }

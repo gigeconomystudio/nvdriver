@@ -34318,6 +34318,12 @@ fn failed_control_params_stay_untouched_like_stock() {
         &top(0, 32, status::NOT_SUPPORTED.0)
     ));
     assert!(Node::params_copy_out(rm_control, &top(0x2080_1357, 16, 0)));
+    // An output copy fault turns OK into INVALID_ADDRESS, which no longer copies out, so the adapter
+    // decides before its write and nested copies (tests/offline/test_rmapi_params_copy_out_order.py).
+    let mut faulted = top(0x2080_1357, 32, 0);
+    assert_eq!(Node::copy_fault(rm_control, &mut faulted, true), 0);
+    assert_eq!(word(&faulted, 28), status::INVALID_ADDRESS.0);
+    assert!(!Node::params_copy_out(rm_control, &faulted));
 
     // End to end: a native handler that fails still decides nothing about the caller's buffer.
     let mut node = Box::new(Node::new());
