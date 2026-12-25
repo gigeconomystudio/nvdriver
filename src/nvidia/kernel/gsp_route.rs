@@ -23882,10 +23882,10 @@ mod tests {
     /// test-only code is off, for a kernel caller too. `0x2080_01a9` is ROUTE_TO_PHYSICAL and test-only (0x100048).
     #[test]
     fn validate_refuses_test_only_commands() {
-        assert_eq!(validate(0x2080_01a9, 0, false, false), Err(0x7e));
-        assert_eq!(validate(0x2080_01a9, 0, true, false), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, false, false, None), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, true, false, None), Err(0x7e));
         // the earlier checks keep their order: a wrong size is still INVALID_ARGUMENT
-        assert_eq!(validate(0x2080_01a9, 4, true, false), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(0x2080_01a9, 4, true, false, None), Err(ST_INVALID_ARGUMENT));
     }
 
     #[test]
