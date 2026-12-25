@@ -5678,7 +5678,8 @@ struct HeapInfo {
 }
 
 /// [`HeapInfo`] from the kernel-side client heap `[client_base, client_last]` and `Node`'s live video-memory
-/// accounting; `with_free` adds what is free.
+/// accounting; `with_free` adds what is free. The kernel-side area outside that heap is larger than stock's reserved heap, so `free` is
+/// below stock's PMA free memory by the difference (stock divergence SD-177).
 fn heap_info(
     g: &Ga10xGpu,
     node: &mut Node,
