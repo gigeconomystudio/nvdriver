@@ -2770,13 +2770,20 @@ a new entry starts at SD-26.
   known to be its own. `0x20800ac6` is left out (4,104 bytes in 580.178.04 and 620.73.04, 4,112 in 620.85.02), so a
   620.85.02 file sending 4,112 bytes gets `0x1f` where stock gives `0x56`. A kernel caller keeps the 580 size. Under a
   driver profile the profile's own table decides, as stock.
+  `0x20804003` (694,280 bytes in 580, 695,432 in 620) is above the copy bound of the adapter (`node::MAX_PARAMS`,
+  256 KiB): stock copies its block in (`serverControlApiCopyIn` before `serverControl_ValidateCookie`, with
+  `bUnlockedParamCopy`; limit 32 MiB for a method that is not NON_PRIVILEGED, 620.85.02 `control.c:255-258`,
+  `param_copy.c:83-99`, `rs_server.c:1514-1519`), nvdriver refuses it unread (`Server::control_refusal`), so a block
+  that stock would fail to copy (a bad pointer) gets the refusal here instead of stock's copy fault.
 - **Why:** the 580 tables cannot know the caller's release, and these controls are refused whatever the size, so
   holding the size to the release costs nothing and nothing is forwarded or translated.
 - **Stock's likely reason:** not applicable (one release, one table).
 - **Suspect it when:** a 595 or 610 program gets `0x56` or `0x1b` where its own driver gives `0x1f` (or the reverse)
-  from one of these controls on the 580 interface, or a 620.85.02 program gets `0x1f` from `0x20800ac6`.
+  from one of these controls on the 580 interface, or a 620.85.02 program gets `0x1f` from `0x20800ac6`, or a
+  program that sends `0x20804003` with an unreadable pointer gets `0x56` where stock gives a copy fault.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`r620_refused_resized_control`, `refused_control_size`,
-  `control_size_accepted`), `src/nvidia/src/rmapi/node.rs` (`control_plan_for_file`),
+  `control_size_accepted`, `control_refusal`), `src/nvidia/src/rmapi/node.rs` (`control_plan_for_file`,
+  `prepare_with_file_owner`),
   `src/nvidia/kernel/gsp_route.rs` (`validate`); comments `stock divergence SD-191`. Completeness:
   `tools/oracle_rm_controls_620.py --check`, `server_tests::r620_refused_resized_controls_match_the_profiles`.
 - **Status:** open.
