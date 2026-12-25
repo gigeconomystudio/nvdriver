@@ -870,12 +870,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// with R620 (the controls `server::r620_resized_control` lists, `NV_CHANNEL_ALLOC_PARAMS`) are
     /// selected by it, since the parameter sizes in [`resources`] and the control table are R580's.
     pub fn negotiated_major(&self, owner: u64) -> Option<u32> {
+        self.negotiated_major_for(owner, owner)
+    }
+
+    /// [`Self::negotiated_major`] for a request issued on `file_owner` (the physical fd) on behalf of
+    /// `caller_owner` (a `NV_ESC_REGISTER_FD` target, or the same file): the version
+    /// [`Self::copy_negotiated_version_for`] finds, else the driver's active version.
+    pub fn negotiated_major_for(&self, file_owner: u64, caller_owner: u64) -> Option<u32> {
         let mut buf = [0u8; 64];
-        let mut len = self.copy_negotiated_version(owner, &mut buf);
+        let mut len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
         if len == 0 {
             len = self.version_store().copy_version(&mut buf);
         }
         parse_version_major(&buf[..len])
+    }
+
+    /// The version a request's userspace negotiated in `NV_ESC_CHECK_VERSION_STR` (`0xd2`): the issuing file
+    /// `file_owner`'s own record, else, when that file never negotiated (a file registered via `NV_ESC_REGISTER_FD`
+    /// to a control fd, such as a device node fd `/dev/nvidia0`, which cannot run `0xd2` itself), `caller_owner`'s.
+    /// Its length, `0` when neither file negotiated.
+    fn copy_negotiated_version_for(
+        &self,
+        file_owner: u64,
+        caller_owner: u64,
+        out: &mut [u8; 64],
+    ) -> usize {
+        let len = self.copy_negotiated_version(file_owner, out);
+        if len == 0 && file_owner != caller_owner {
+            return self.copy_negotiated_version(caller_owner, out);
+        }
+        len
     }
 
     /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
@@ -885,8 +909,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// negotiated R580 does not inherit a different version from `caller_owner`. When `file_owner`
     /// never negotiated (e.g. a device node fd `/dev/nvidia0` registered via `NV_ESC_REGISTER_FD`
     /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
-    /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
-    /// caller keeps the 368-byte R580 layout even on a host advertising R620.
+    /// negotiation ([`Self::copy_negotiated_version_for`]). Never falls back to the driver's
+    /// advertised version, so an unnegotiated legacy caller keeps the 368-byte R580 layout even on
+    /// a host advertising R620.
     pub fn userspace_from_r620_for_caller(
         &self,
         file_owner: u64,
@@ -895,10 +920,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         build_major: Option<u32>,
     ) -> bool {
         let mut buf = [0u8; 64];
-        let mut len = self.copy_negotiated_version(file_owner, &mut buf);
-        if len == 0 && file_owner != caller_owner {
-            len = self.copy_negotiated_version(caller_owner, &mut buf);
-        }
+        let len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
         if len > 0 {
             return parse_version_major(&buf[..len]).is_some_and(|major| major >= 620);
         }
@@ -1043,7 +1065,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// [`Server::control_plan`] for an `NV_ESC_RM_CONTROL` block of the file `file_owner`. The server accepts both the
     /// 580 and the R620 size of a control that no caller outside the kernel may run
-    /// (`server::r620_refused_resized_control`); here the size is held to the one of the file's own release, as
+    /// (`server::r620_refused_resized_control`); here the size is held to the one of the file's own release (that of
+    /// the control file it is registered to when it negotiated none, [`Self::negotiated_major_for`]), as
     /// stock's `_rmapiRmControl` does (INVALID_ARGUMENT before the INTERNAL or privilege refusal); stock divergence
     /// SD-191 for a release between 580 and 620.
     fn control_plan_for_file(&self, caller: &Caller, file_owner: u64, top: &[u8]) -> ControlPlan {
@@ -1056,7 +1079,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 request.cmd,
                 len as u32,
                 caller.is_kernel(),
-                self.negotiated_major(file_owner),
+                self.negotiated_major_for(file_owner, caller.owner),
             )
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
@@ -7569,6 +7592,93 @@ mod version_negotiation_tests {
         );
         assert_eq!(got[3], [invalid, ControlPlan::Copy(36)], "kernel caller");
         assert_eq!(unlisted, [ControlPlan::Copy(16), invalid]);
+    }
+
+    /// A file registered (`NV_ESC_REGISTER_FD`) to a control file issues its controls for that file's owner
+    /// (`rmapi_node.c` resolves `context->control`). When it never ran `NV_ESC_CHECK_VERSION_STR` itself, the size of
+    /// a refused control whose size changed with R620 follows the control file's release, as
+    /// `userspace_from_r620_for_caller` selects it, before the driver's advertised version: with an R580 control
+    /// file a 36-byte `0x2080_0a01` meets the INTERNAL refusal (NOT_SUPPORTED) and a 32-byte one ends with
+    /// INVALID_ARGUMENT, as for the R580 file itself, whatever `driver_version` says; an R620 control file the reverse.
+    #[test]
+    fn refused_resized_control_size_follows_the_registered_control_file_release() {
+        use crate::rmapi::abi::{self, Abi};
+        let (unsupported, invalid) = (status::NOT_SUPPORTED.0, status::INVALID_ARGUMENT.0);
+        for advertised in [&b"620.85.02"[..], b"580.178.04"] {
+            let mut node: ControlNode<0, 0> = ControlNode::new();
+            node.configure_version_for_test(false, true, advertised);
+            let (ctl580, reg580, ctl620, reg620) = (0x6301u64, 0x6302u64, 0x6303u64, 0x6304u64);
+            assert_eq!(
+                run_version_ioctl(&mut node, ctl580, true, 0, b"580.178.04").0,
+                0
+            );
+            assert_eq!(
+                run_version_ioctl(&mut node, ctl620, true, 0, b"620.85.02").0,
+                0
+            );
+            let served = parse_version_major(advertised);
+            // the registered files negotiated nothing: alone, they are served the advertised version
+            assert_eq!(node.negotiated_major(reg580), served);
+            assert_eq!(node.negotiated_major(reg620), served);
+            assert_eq!(node.negotiated_major_for(reg580, ctl580), Some(580));
+            assert_eq!(node.negotiated_major_for(reg620, ctl620), Some(620));
+            // a file's own negotiation comes first
+            assert_eq!(node.negotiated_major_for(ctl580, ctl620), Some(580));
+            let files = [
+                (ctl580, reg580, 0xc100_0031u32),
+                (ctl620, reg620, 0xc100_0032),
+            ];
+            for (ctl, _, client) in files {
+                alloc_root(&mut node, ctl, client);
+            }
+            // the status a control on the registered file ends with, copied and run when the plan asks for it
+            let run = |node: &mut ControlNode<0, 0>, ctl: u64, reg: u64, client: u32, size: u32| {
+                let mut top = [0u8; 32];
+                set_word(&mut top, 0, client);
+                set_word(&mut top, 4, client);
+                set_word(&mut top, 8, 0x2080_0a01);
+                top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+                set_word(&mut top, 24, size);
+                let call = Call {
+                    caller: caller_for(ctl),
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                match node.prepare_with_file_owner(&call, reg, None, &mut top) {
+                    Step::Finish(rc) => assert_eq!(rc, 0),
+                    Step::Copy { len, .. } => {
+                        assert_eq!(len, size as usize);
+                        let mut params = [0u8; 36];
+                        let mut writes = UserWrites::default();
+                        let rc = node.execute_with_file_owner(
+                            &call,
+                            reg,
+                            &mut top,
+                            &mut params[..len],
+                            &mut writes,
+                        );
+                        assert_eq!(rc, 0);
+                    }
+                }
+                word(&top, 28)
+            };
+            abi::set_thread_override(Some(Abi::R580));
+            let got = files.map(|(ctl, reg, client)| {
+                [36, 32].map(|size| run(&mut node, ctl, reg, client, size))
+            });
+            abi::set_thread_override(None);
+            let who = core::str::from_utf8(advertised).unwrap();
+            assert_eq!(
+                got[0],
+                [unsupported, invalid],
+                "R580 control file, driver {who}"
+            );
+            assert_eq!(
+                got[1],
+                [invalid, unsupported],
+                "R620 control file, driver {who}"
+            );
+        }
     }
 
     /// The `NV_ESC_RM_ALLOC` copy length of a channel class follows the caller's negotiated userspace

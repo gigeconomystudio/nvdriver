@@ -3145,7 +3145,7 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
 ///
-/// `userspace_major` is the release of the caller's userspace (`Node::negotiated_major`); it picks the size of a
+/// `userspace_major` is the release of the caller's userspace (`Node::negotiated_major_for`); it picks the size of a
 /// control whose size changed with R620 and that no caller outside the kernel may run
 /// (`server::control_size_accepted`, stock divergence SD-191).
 #[inline(never)]
@@ -3510,7 +3510,7 @@ pub(crate) fn pre_for_file(
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
     // the caller's release matters only for the controls whose size changed with R620 and that it is refused
     let userspace_major = if nv_rs_core::rmapi::server::r620_refused_resized_control(cmd).is_some() {
-        node.negotiated_major(file_owner)
+        node.negotiated_major_for(file_owner, owner)
     } else {
         None
     };

@@ -2764,8 +2764,9 @@ a new entry starts at SD-26.
   `0x20800a01` (`NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO`, 36 bytes in 580.178.04, 32 in 620 without
   `bFbRemapperEnabled`) with `0x56` for 32 bytes and `0x1f` for 36.
 - **nvdriver:** with no driver profile (580.178.04 tables) the 31 such controls of
-  `server::r620_refused_resized_control` take the size of the issuing file's release (`Node::negotiated_major`, the
-  driver's version for a file that negotiated none): 620 or later its 620.85.02 size, 580 or earlier the 580 size,
+  `server::r620_refused_resized_control` take the size of the issuing file's release (`Node::negotiated_major_for`:
+  the file's own negotiation, else that of the control file it is registered to with `NV_ESC_REGISTER_FD`, else the
+  driver's version): 620 or later its 620.85.02 size, 580 or earlier the 580 size,
   each then refused as stock. A file of a release between them (595, 610) has both sizes accepted, since neither is
   known to be its own. `0x20800ac6` is left out (4,104 bytes in 580.178.04 and 620.73.04, 4,112 in 620.85.02), so a
   620.85.02 file sending 4,112 bytes gets `0x1f` where stock gives `0x56`. A kernel caller keeps the 580 size. Under a
