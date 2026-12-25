@@ -2726,7 +2726,8 @@ a new entry starts at SD-26.
   query without one gives OK with the list unchanged.
 - **nvdriver:** gives NOT_SUPPORTED, with the parameters unchanged, to every list that stock's copy and handler
   accept. It refuses a NULL list, a zero count and a list the copy refuses with INVALID_ARGUMENT, as stock does, but
-  only after the handle lookup. It applies the copy's 1 MiB limit to kernel callers and serialized requests too.
+  only after the handle lookup. It also applies the copy's 1 MiB limit to kernel callers. A serialized request with
+  valid handles and the expected parameter size gets LIB_RM_VERSION_MISMATCH before the list check.
 - **Why:** nvdriver has no model of the power-gating controller. Its supported-engine mask starts as `0x1ffff7` in
   `_nv021616rm` and loses bits through Lpwr and PMU state that is not settled
   (`reports/gpu-graphics-zbc-validation.json`). A guessed answer would be worse than a refusal, and a set would change
