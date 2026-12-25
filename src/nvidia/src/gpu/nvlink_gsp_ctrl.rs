@@ -180,12 +180,8 @@ pub fn discover<T: ProbeTransport>(
         Ok((st, _)) => return Err(absent(CMD_GET_NVLINK_DEVICE_INFO, u64::from(st))),
         Err(e) => return Err(absent(CMD_GET_NVLINK_DEVICE_INFO, e as i64 as u64)),
     }
-    let dev =
-        gsp::decode_device_info(layout, block).ok_or(absent(CMD_GET_NVLINK_DEVICE_INFO, 0))?;
-    let mut ip_ver_dlpl = [0; super::nvlink_core::MAX_LINKS];
-    for (i, v) in ip_ver_dlpl.iter_mut().enumerate() {
-        *v = gsp::decode_device_link(layout, block, i).map_or(0, |l| l.ip_ver_dlpl);
-    }
+    let (dev, state) = copy_device_info(layout, block, pci_device_id)
+        .ok_or(absent(CMD_GET_NVLINK_DEVICE_INFO, 0))?;
     for idx in 0..MAX_IOCTRLS {
         if dev.ioctrl_mask & (1 << idx) == 0 {
             continue;
@@ -198,9 +194,24 @@ pub fn discover<T: ProbeTransport>(
             Err(e) => return Err(absent(CMD_GET_IOCTRL_DEVICE_INFO, e as i64 as u64)),
         }
     }
-    let mut state = KernelNvlinkLite::after_discovery(layout, &dev, pci_device_id);
-    state.ip_ver_dlpl = ip_ver_dlpl;
     Ok(state)
+}
+
+/// What `knvlinkCopyNvlinkDeviceInfo_IMPL` keeps of a `GET_NVLINK_DEVICE_INFO` answer (`kernel_nvlink.c` A
+/// :1836-1857): the answer's scalars, and the state [`KernelNvlinkLite::after_discovery`] builds from them with each
+/// link's `ipVerDlPl`. Stock copies it at `knvlinkIsPresent` and again at StatePreInit (`kernel_nvlinkstate.c` A :270,
+/// :319).
+pub fn copy_device_info(
+    layout: Layout,
+    block: &[u8],
+    pci_device_id: u32,
+) -> Option<(gsp::DeviceInfo, KernelNvlinkLite)> {
+    let dev = gsp::decode_device_info(layout, block)?;
+    let mut state = KernelNvlinkLite::after_discovery(layout, &dev, pci_device_id);
+    for (i, v) in state.ip_ver_dlpl.iter_mut().enumerate() {
+        *v = gsp::decode_device_link(layout, block, i).map_or(0, |l| l.ip_ver_dlpl);
+    }
+    Some((dev, state))
 }
 
 /// The caller's layout of `GET_NVLINK_CAPS`, by its size.

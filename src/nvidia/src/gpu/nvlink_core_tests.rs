@@ -1,6 +1,6 @@
 extern crate std;
 use super::super::nvlink_gsp as gsp;
-use super::sim::Sim;
+use super::sim::{OneSim, Sim};
 use super::*;
 use std::{boxed::Box, string::String, vec::Vec};
 
@@ -695,22 +695,6 @@ fn registration_refuses_what_is_not_ported() {
 }
 
 /// GSP-RM of one simulated GPU behind the probe transport, with a transport error from the n-th control on.
-struct OneSim {
-    sim: Sim,
-    error_from: usize,
-    calls: usize,
-}
-
-impl gsp::ProbeTransport for OneSim {
-    fn control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(u32, bool), i32> {
-        self.calls += 1;
-        if self.calls > self.error_from {
-            return Err(-110);
-        }
-        Ok((self.sim.control(0, cmd, params), true))
-    }
-}
-
 fn kept_state() -> super::super::nvlink_gsp_ctrl::KernelNvlinkLite {
     let mut s = super::super::nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
     s.present = true;

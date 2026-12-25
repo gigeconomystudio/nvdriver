@@ -17,7 +17,8 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use super::super::nvlink_gsp::{self as gsp, Layout};
+use super::super::nvlink_gsp::{self as gsp, Layout, LinkMask};
+use super::super::nvlink_stateload as sl;
 use super::*;
 
 /// One link of a simulated GPU.
@@ -67,6 +68,16 @@ pub struct Sim {
     pub dead_from: Option<usize>,
     pub controls: usize,
     pub slept_ms: u64,
+    /// What GSP-RM answers to StateLoad's controls (`nvlink_stateload`), the same for every GPU.
+    pub sync_answer: sl::SyncOut,
+    pub init_disabled_answer: u32,
+    pub link_speed: u32,
+    pub fabric_addr: u64,
+    /// Every GPU that got `ENABLE_LINKS`.
+    pub links_enabled: Vec<bool>,
+    /// Refuse a `CORE_CALLBACK` to a GPU before its `ENABLE_LINKS` (stock's order: `kernel_nvlinkstate.c` A :546, and
+    /// the core library only runs after StateLoad).
+    pub enable_required: bool,
 }
 
 const NV_OK: u32 = 0;
@@ -104,6 +115,12 @@ impl Sim {
             dead_from: None,
             controls: 0,
             slept_ms: 0,
+            sync_answer: sl::SyncOut::default(),
+            init_disabled_answer: 0,
+            link_speed: 0,
+            fabric_addr: sl::INVALID_FABRIC_ADDR,
+            links_enabled: (0..gpus).map(|_| false).collect(),
+            enable_required: false,
         }
     }
 
@@ -130,6 +147,9 @@ impl Sim {
         };
         let l = link as usize;
         self.log.push(format!("{g}:{l} {}", describe(&cb)));
+        if self.enable_required && !self.links_enabled[g] {
+            return self.refuse(g, l, "callback before ENABLE_LINKS");
+        }
         if l >= MAX_LINKS || !self.gpus[g][l].present {
             return self.refuse(g, l, "no such link");
         }
@@ -434,6 +454,160 @@ fn rx_name(m: u64) -> String {
     }
 }
 
+fn mask(m: LinkMask) -> String {
+    if m.0[1] == 0 {
+        format!("{:#x}", m.0[0])
+    } else {
+        format!("{:#x}_{:016x}", m.0[1], m.0[0])
+    }
+}
+
+impl Sim {
+    /// The discovered links of GPU `g`: its present links.
+    pub fn discovered(&self, g: usize) -> LinkMask {
+        let mut m = LinkMask::default();
+        for (i, l) in self.gpus[g].iter().enumerate() {
+            if l.present {
+                m.set(i);
+            }
+        }
+        m
+    }
+
+    /// One of StateLoad's controls on GPU `g` (`nvlink_stateload`); `None` for another control. Every request must
+    /// have the layout's size and stock's content.
+    fn stateload_control(&mut self, g: usize, cmd: u32, b: &mut [u8]) -> Option<u32> {
+        if !sl::is_stateload_command(cmd) || cmd == gsp::CMD_ARE_LINKS_TRAINED {
+            return None;
+        }
+        if b.len() != sl::param_bytes(self.layout, cmd) {
+            self.violations
+                .push(format!("{g}: {cmd:#x} has {} B", b.len()));
+            return Some(NV_ERR_GENERIC);
+        }
+        let zero = |b: &[u8]| b.iter().all(|&x| x == 0);
+        match cmd {
+            gsp::CMD_GET_NVLINK_DEVICE_INFO => {
+                if !zero(b) {
+                    self.violations.push(format!("{g}: device info input"));
+                }
+                self.log.push(format!("{g} DEVICE_INFO"));
+                // the header offsets, as `nvlink_gsp_tests.rs` `device_reply` writes them
+                let d = self.discovered(g);
+                idx::put_u32(b, 0, 1); // ioctrlMask
+                b[4] = 1; // ioctrlNumEntries
+                let (ip, max, link0) = match self.layout {
+                    Layout::R580 => {
+                        idx::put_u64(b, 16, d.0[0]);
+                        (24, 28, 32)
+                    }
+                    Layout::R620 => {
+                        b[16] = 2;
+                        idx::put_u64(b, 24, d.0[0]);
+                        idx::put_u64(b, 32, d.0[1]);
+                        (40, 44, 88)
+                    }
+                };
+                idx::put_u32(b, ip, version::V3_1);
+                idx::put_u32(b, max, MAX_LINKS as u32);
+                for (i, l) in self.gpus[g].iter().enumerate() {
+                    if l.present {
+                        let o = link0 + 16 * i;
+                        b[o] = 1;
+                        b[o + 1] = i as u8;
+                        idx::put_u32(b, o + 12, l.ip_ver_dlpl);
+                    }
+                }
+            }
+            sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO => {
+                let m = sl::sync_request(self.layout, b)?;
+                self.log.push(format!(
+                    "{g} SYNC discovered={} connected={} sensable={} bridged={:#x}",
+                    mask(m.discovered),
+                    mask(m.connected),
+                    mask(m.bridge_sensable),
+                    m.bridged
+                ));
+                sl::encode_sync_reply(self.layout, &self.sync_answer, b)?;
+            }
+            sl::CMD_PROCESS_INIT_DISABLED_LINKS => {
+                if !zero(b) {
+                    self.violations.push(format!("{g}: init-disabled input"));
+                }
+                self.log.push(format!("{g} PROCESS_INIT_DISABLED_LINKS"));
+                let words = if self.layout == Layout::R580 { 1 } else { 2 };
+                gsp::put_link_mask(
+                    b,
+                    8,
+                    words,
+                    LinkMask([u64::from(self.init_disabled_answer), 0]),
+                );
+            }
+            sl::CMD_PROGRAM_LINK_SPEED => {
+                if !zero(b) {
+                    self.violations.push(format!("{g}: link speed input"));
+                }
+                self.log.push(format!("{g} PROGRAM_LINK_SPEED"));
+                idx::put_u32(b, 8, self.link_speed);
+            }
+            sl::CMD_ENABLE_LINKS => {
+                self.log.push(format!("{g} ENABLE_LINKS"));
+                self.links_enabled[g] = true;
+            }
+            sl::CMD_GET_SET_NVSWITCH_FABRIC_ADDR => {
+                self.log.push(format!(
+                    "{g} FABRIC_ADDR bGet={} addr={:#x}",
+                    b[0],
+                    idx::u64(b, 8)
+                ));
+                idx::put_u64(b, 8, self.fabric_addr);
+            }
+            sl::CMD_SYNC_EXTERNAL_FABRIC_MGMT => {
+                self.log
+                    .push(format!("{g} SYNC_EXTERNAL_FABRIC_MGMT {}", b[0]));
+            }
+            sl::CMD_PROGRAM_BUFFERREADY => {
+                self.log.push(format!(
+                    "{g} BUFFERREADY flags={} bSysmem={} peerLinkMask={:#x}",
+                    idx::u32(b, 0),
+                    b[4],
+                    idx::u64(b, 8)
+                ));
+            }
+            _ => return None,
+        }
+        Some(NV_OK)
+    }
+}
+
+/// [`Sim`]'s GPU 0 as one GPU's GSP-RM transport ([`gsp::ProbeTransport`]): every control from the `error_from`-th
+/// on (counted from 1 after the first `error_from`) is a transport error (`-110`).
+pub struct OneSim {
+    pub sim: Sim,
+    pub error_from: usize,
+    pub calls: usize,
+}
+
+impl OneSim {
+    pub fn new(sim: Sim) -> OneSim {
+        OneSim {
+            sim,
+            error_from: usize::MAX,
+            calls: 0,
+        }
+    }
+}
+
+impl gsp::ProbeTransport for OneSim {
+    fn control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(u32, bool), i32> {
+        self.calls += 1;
+        if self.calls > self.error_from {
+            return Err(-110);
+        }
+        Ok((self.sim.control(0, cmd, params), true))
+    }
+}
+
 impl CoreTransport for Sim {
     fn control(&mut self, dev: usize, cmd: u32, params: &mut [u8]) -> u32 {
         let n = self.controls;
@@ -447,13 +621,16 @@ impl CoreTransport for Sim {
                 self.core_callback(dev, params)
             }
             gsp::CMD_ARE_LINKS_TRAINED => self.are_links_trained(dev, params),
-            _ => {
-                self.violations.push(format!(
-                    "{dev}: unexpected control {cmd:#x} ({} B)",
-                    params.len()
-                ));
-                NV_ERR_GENERIC
-            }
+            _ => match self.stateload_control(dev, cmd, params) {
+                Some(st) => st,
+                None => {
+                    self.violations.push(format!(
+                        "{dev}: unexpected control {cmd:#x} ({} B)",
+                        params.len()
+                    ));
+                    NV_ERR_GENERIC
+                }
+            },
         };
         match self.fail_at {
             Some((at, status)) if at == n => status,

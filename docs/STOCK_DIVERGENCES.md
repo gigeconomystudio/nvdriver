@@ -1547,7 +1547,8 @@ a new entry starts at SD-26.
   go to GSP-RM as before, which answers every mask zero.
 - **Why:** NVML and `nvidia-smi nvlink` read CAPS bit SUPPORTED and STATUS; GSP-RM's zero answers make them report "Device
   does not have or support Nvlink" where stock reports four inactive links. The SYNC control writes GSP-RM state and
-  belongs to the StateLoad and training work that is not written yet.
+  belongs to StateLoad, which `stateload` and `train` send after this discovery (SD-273); with them CAPS and STATUS
+  are answered from StateLoad's masks instead.
 - **Stock's likely reason:** the SYNC carries the VBIOS and hypervisor link disables to the CPU side; the core-library
   discovery is what finds a bridge's far end.
 - **Suspect it when:** a GA102 board without NVLink fingers (RTX 3080, 3080 Ti) or a VM with links disabled by the
@@ -1558,7 +1559,7 @@ a new entry starts at SD-26.
   `0x20803001`/`0x20803002` arms), comments `stock divergence SD-271`.
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-272: `ga10x_nvlink=train` runs the NVLink core library's discovery without StateLoad, for one GPU at a time
+### SD-272: `ga10x_nvlink=train` runs the NVLink core library's discovery for one GPU at a time
 
 - **Stock:** the NVLink core library runs on the CPU and reaches GSP-RM through one `CORE_CALLBACK` (`0x20800a24`) per
   link step (`kernel_nvlinkcorelibcallback.c` 580.178.04, the same in 620.85.02). The GPU is registered with it in
@@ -1573,18 +1574,54 @@ a new entry starts at SD-26.
   (KCB :583-662). `knvlinkCoreSetRxSublinkModeCallback` alone sends its block without clearing it first (:989-1029).
 - **nvdriver:** `nvlink_core.rs` ports the core library's NVLink 3.x path (OFF to SWCFG, SID/token discovery, the
   ALT training to ACTIVE, `knvlinkTrainP2pLinksToActive`) and is exercised offline against a simulated bridge. With
-  `ga10x_nvlink=train` the boot registers the GPU alone in a library of its own after discovery, sends none of the
-  StateLoad controls above, runs discovery for it once and drops the library (nothing kept, no second GPU, no
-  connection RPCs, no training). The token is a per-library counter; `POST_INITOPTIMIZE` is sent at most 11 times (10
+  `ga10x_nvlink=train` the boot runs StateLoad first (SD-273), which registers the GPU alone in a library of its own
+  at stock's points; when StateLoad completes, discovery runs once for that GPU and the library is dropped (nothing
+  kept, no second GPU, no connection RPCs, no training). The token is a per-library counter; `POST_INITOPTIMIZE` is sent at most 11 times (10
   s of polls); the `SET_RX_SUBLINK_MODE` block is zeroed like every other one.
-- **Why:** S4 of the NVLink plan is the state machine; StateLoad's controls are S3 and the per-node library, the
-  connection RPCs and the lazy training trigger are S5. The token only has to be unique among the registered links.
-- **Stock's likely reason:** StateLoad's controls tell GSP-RM which links the CPU side will drive, and `ENABLE_LINKS`
-  may be what makes MINION take `CORE_CALLBACK` link steps (not verified: GSP-RM's handlers are closed).
+- **Why:** S4 of the NVLink plan is the state machine and S3 StateLoad; the per-node library, the connection RPCs and
+  the lazy training trigger are S5. The token only has to be unique among the registered links.
+- **Stock's likely reason:** one library per node is what lets two GPUs' links pair.
 - **Suspect it when:** with `train`, the `nvlink train:` lines show every request failing, INITPHASE1 or receiver
   detect failing on a GPU with a bridge, a GSP-RM error or Xid after them, or a link stuck in INITOPTIMIZE.
 - **Code:** `src/nvidia/src/gpu/nvlink_core.rs` (comments `stock divergence SD-272`), `src/nvidia/kernel/ga10x.rs`
   (`nvlink_core_discovery`).
+- **Status:** open (opt-in, default off). Not run on hardware.
+
+### SD-273: `ga10x_nvlink=stateload` sends KernelNvlink's StateLoad after the boot, and a failure leaves NVLink absent
+
+- **Stock:** KernelNvlink is an engine of CPU-RM's GPU state machine. Its StatePreInit copies the device info again
+  (`GET_NVLINK_DEVICE_INFO` `0x20800a87`, `kernel_nvlinkstate.c` 580.178.04 :289-333) and its StateLoad (:347-706;
+  620.85.02 :422-790) sends GSP-RM's internal subdevice, on a GA10x GeForce with no NVSwitch, fabric manager,
+  hypervisor or registry key: SYNC (`0x20803039`), `PROCESS_INIT_DISABLED_LINKS` (`0x2080303b`, all zero), SYNC,
+  `PROGRAM_LINK_SPEED` (`0x20800a8f`), the bridge filter's SYNC, `ENABLE_LINKS` (`0x2080303a`), `ARE_LINKS_TRAINED`
+  (`0x20800a90`, and `GET_SET_NVSWITCH_FABRIC_ADDR` `0x20800aae` when every enabled link is active),
+  `NV0000_CTRL_CMD_SYSTEM_SYNC_EXTERNAL_FABRIC_MGMT` (`0x13c`, on the internal client) and `PROGRAM_BUFFERREADY`
+  (`0x20800a64`); `nvlink_stateload.rs` cites each step and parameter. A failing step purges KernelNvlink and the GPU's
+  load fails unless the status is `NV_ERR_NOT_SUPPORTED` (`gpu.c` 580.178.04 :2562, :2580-2583).
+  `PROGRAM_LINK_SPEED` carries `platformLineRate`, a local that `osGetPlatformNvlinkLinerate` never writes on Linux
+  (`kernel_nvlink_gv100.c` :432-441, `osnvlink.c` :775-783). `_knvlinkFilterIoctrls` and `knvlinkSetPowerFeatures` set
+  CPU-only state (no L2 on NVLink 3.x Linux). A proxy found by `0x20800aae` sets the system-wide
+  `PDB_PROP_SYS_FABRIC_IS_EXTERNALLY_MANAGED`, which every later GPU's `0x13c` carries. StatePostLoad (:717-831) sends
+  no control here: it registers the UUID and trains at load only when SYNC asked for it (`bEnableTrainingAtLoad`,
+  `bEnableSafeModeAtLoad`). StateUnload and StatePostUnload (:834-995) send none either: `kbusDestroyFla_d44104` is a
+  stub and lane shutdown needs the `RMNvlinkForceLaneshutdown` key or a drain-state client
+  (`kernel_nvlinkoverrides.c` :243-252).
+- **nvdriver:** only with `ga10x_nvlink=stateload` or `train`, on GA102-GA107, once GSP-RM is up and discovery
+  (SD-271) found NVLink: the same controls in the same order with the same parameters, `platformLineRate` 0, every
+  answer logged (`nvlink stateload:` lines). A failed step, or the first transport error, leaves NVLink absent (CAPS
+  and STATUS go to GSP-RM again) and the boot goes on. Not ported: the IOCTRL objects and power features, the per-link
+  timers and fault lists, the UUID, StatePostLoad's training at load (the SYNC flags are only logged), and the
+  system-wide external-fabric flag (`0x13c` carries this GPU's proxy result). The unload sends no NVLink control, as
+  stock; GSP-RM itself is unloaded and its falcons reset with the driver, which leaves the link hardware as stock does.
+- **Why:** StateLoad is the opt-in S3 step of the NVLink plan; failing a GPU's boot over it would lose a GPU that works
+  without NVLink. The parts not ported keep CPU-side state that nothing nvdriver answers reads yet, or belong to S5's
+  per-node library. 0 is the value GSP-RM is told to ignore (`bPlatformLinerateDefined` 0).
+- **Stock's likely reason:** NVLink is part of the GPU's state, so a GPU whose links cannot be set up is not loaded.
+- **Suspect it when:** with `stateload` or `train`, GSP-RM refuses one of the controls (`nvlink stateload: control
+  failed`), an Xid or GSP-RM error follows `ENABLE_LINKS` or `PROGRAM_BUFFERREADY`, the link speed GSP-RM answers is
+  0, SYNC asks for training or safe mode at load, or the next stock load on the same GPU behaves differently.
+- **Code:** `src/nvidia/src/gpu/nvlink_stateload.rs` (comments `stock divergence SD-273`), `src/nvidia/kernel/ga10x.rs`
+  (`nvlink_state_load`, `NvlinkGsp`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
 ## Channel preemption

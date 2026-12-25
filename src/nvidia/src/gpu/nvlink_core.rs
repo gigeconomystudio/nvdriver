@@ -29,8 +29,10 @@
 //!    `ARE_LINKS_TRAINED` (`0x20800a90`), the core library's ALT sequence (`nvlink_core_train_intranode_conns_from_
 //!    swcfg_to_active_ALT`, `nvlink_training.c` :1004-1181), `ARE_LINKS_TRAINED` again.
 //!
-//! Not here (stock divergence SD-272): StateLoad's own controls (SYNC `0x20803039`, `0x2080303b`, `0x20800a8f`,
-//! ENABLE_LINKS `0x2080303a`; S3); the RPCs of step 3 (`UPDATE_LINK_CONNECTION` `0x20800a82`, `UPDATE_PEER_LINK_MASK`
+//! StateLoad's own controls (SYNC `0x20803039`, `0x2080303b`, `0x20800a8f`, ENABLE_LINKS `0x2080303a`, ...) are in
+//! `nvlink_stateload` (S3), which registers the GPU at stock's two points (`add_device`, [`add_enabled_links`]).
+//!
+//! Not here (stock divergence SD-272): the RPCs of step 3 (`UPDATE_LINK_CONNECTION` `0x20800a82`, `UPDATE_PEER_LINK_MASK`
 //! `0x20800a7d`, SYNC + `UPDATE_CURRENT_CONFIG` `0x20800a78` and the CE remap; S5); shutdown and L2 (S9); NVSwitch,
 //! sysmem links, ALI and NVLink 4.0+ (`add_device` refuses any IP version but 3.0 and 3.1).
 
@@ -459,7 +461,7 @@ pub struct Device {
     pub uuid: [u8; 16],
     pub enabled_links: u64,
     pub disconnected_links: u64,
-    /// `initializedLinks` from GSP-RM's SYNC (S3); 0 until then.
+    /// `initializedLinks` from GSP-RM's last SYNC in StateLoad (`nvlink_stateload`); 0 without it.
     pub initialized_links: u64,
     /// The links in registration order (`FOR_EACH_LINK_REGISTERED`).
     pub order: [u8; MAX_LINKS],
@@ -1907,12 +1909,22 @@ pub fn register_gpu(
     id: &DeviceId,
 ) -> Result<usize, RegisterError> {
     let d = lib.add_device(id)?;
+    add_enabled_links(lib, d, state)?;
+    Ok(d)
+}
+
+/// `knvlinkCoreAddLink` for each of `state`'s enabled links, in link order (`kernel_nvlinkstate.c` A :525-535).
+pub fn add_enabled_links(
+    lib: &mut CoreLib,
+    d: usize,
+    state: &super::nvlink_gsp_ctrl::KernelNvlinkLite,
+) -> Result<(), RegisterError> {
     for link in 0..MAX_LINKS {
         if state.enabled.bit(link) {
             lib.add_link(d, link as u8, state.ip_ver_dlpl[link])?;
         }
     }
-    Ok(d)
+    Ok(())
 }
 
 #[cfg(test)]
