@@ -67,10 +67,11 @@ const MIRRORED_SUBDEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), the 11 pre-GSP FB/L2/bus-width geometry registers
-/// (`FbGeometry::REGISTERS`), and the four optional branding registers (`brand_caps::from_attach`).
+/// (`FbGeometry::REGISTERS`), the four optional branding registers (`brand_caps::from_attach`) and the two
+/// NVENC capability words of GV100.
 /// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
 /// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
-pub const ATTACH_REGISTERS: [u32; 45] = [
+pub const ATTACH_REGISTERS: [u32; 47] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -116,14 +117,19 @@ pub const ATTACH_REGISTERS: [u32; 45] = [
     0x2_14f8, // fuse id 0xff00001e (NVS)
     0x2_2400, // bit 16: Quadro (`_nv031116rm`)
     0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
+    0x2_1610, // fuse id 0xff000026 of GV100 (`_nv046437rm`, NVENC capabilities)
+    0x2_2408, // NVENC strap bits of GV100 (`_nv031121rm`)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
+/// The first of the `FbGeometry::REGISTERS`, which end before [`ATTACH_VGX_FUSE`].
+pub const ATTACH_FB: usize = 30;
 /// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
-/// only GV100 the last one.
+/// only GV100 the last one and the two words from [`ATTACH_NVENC`] on.
 pub const ATTACH_VGX_FUSE: usize = 41;
+pub const ATTACH_NVENC: usize = 45;
 
 /// Whether a failed read of attach register `index` leaves the snapshot publishable with the
 /// word passed on as all ones. This applies to temperature and the branding registers; other
@@ -356,9 +362,10 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 /// The handle an `NVOS32_PARAMETERS` block (`NV_ESC_RM_VID_HEAP_CONTROL`) frees: FREE (3) with
 /// FREE_HANDLE_PROVIDED names `hMemory` (+0x2c), HW_FREE (20) names `hResourceHandle` (+0x28).
 /// Stock (`rmapi_deprecated_vidheapctrl.c` `_nvos32FunctionFree`, `_nvos32FunctionHwFree`)
-/// frees it with RmFree, like NV_ESC_RM_FREE; the GA10x route runs its free hooks on it.
+/// frees it with RmFree, like NV_ESC_RM_FREE; the GA10x route runs its free hooks on it. None for the
+/// heap of a guest, which [`Node::vid_heap_control`] refuses.
 pub fn vid_heap_free_handle(top: &[u8]) -> Option<u32> {
-    if top.len() < 0xb8 {
+    if top.len() < 0xb8 || names_guest_heap(top) {
         return None;
     }
     match word(top, 0x08) {
@@ -367,6 +374,12 @@ pub fn vid_heap_free_handle(top: &[u8]) -> Option<u32> {
         _ => None,
     }
 }
+
+/// Whether `ivcHeapNumber` of an `NVOS32_PARAMETERS` block names the heap of a guest (embedded platforms only).
+fn names_guest_heap(top: &[u8]) -> bool {
+    crate::le::idx::u16(top, 0x10) as i16 > 0
+}
+
 fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
@@ -870,12 +883,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// with R620 (the controls `server::r620_resized_control` lists, `NV_CHANNEL_ALLOC_PARAMS`) are
     /// selected by it, since the parameter sizes in [`resources`] and the control table are R580's.
     pub fn negotiated_major(&self, owner: u64) -> Option<u32> {
+        self.negotiated_major_for(owner, owner)
+    }
+
+    /// [`Self::negotiated_major`] for a request issued on `file_owner` (the physical fd) on behalf of
+    /// `caller_owner` (a `NV_ESC_REGISTER_FD` target, or the same file): the version
+    /// [`Self::copy_negotiated_version_for`] finds, else the driver's active version.
+    pub fn negotiated_major_for(&self, file_owner: u64, caller_owner: u64) -> Option<u32> {
         let mut buf = [0u8; 64];
-        let mut len = self.copy_negotiated_version(owner, &mut buf);
+        let mut len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
         if len == 0 {
             len = self.version_store().copy_version(&mut buf);
         }
         parse_version_major(&buf[..len])
+    }
+
+    /// The version a request's userspace negotiated in `NV_ESC_CHECK_VERSION_STR` (`0xd2`): the issuing file
+    /// `file_owner`'s own record, else, when that file never negotiated (a file registered via `NV_ESC_REGISTER_FD`
+    /// to a control fd, such as a device node fd `/dev/nvidia0`, which cannot run `0xd2` itself), `caller_owner`'s.
+    /// Its length, `0` when neither file negotiated.
+    fn copy_negotiated_version_for(
+        &self,
+        file_owner: u64,
+        caller_owner: u64,
+        out: &mut [u8; 64],
+    ) -> usize {
+        let len = self.copy_negotiated_version(file_owner, out);
+        if len == 0 && file_owner != caller_owner {
+            return self.copy_negotiated_version(caller_owner, out);
+        }
+        len
     }
 
     /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
@@ -885,8 +922,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// negotiated R580 does not inherit a different version from `caller_owner`. When `file_owner`
     /// never negotiated (e.g. a device node fd `/dev/nvidia0` registered via `NV_ESC_REGISTER_FD`
     /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
-    /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
-    /// caller keeps the 368-byte R580 layout even on a host advertising R620.
+    /// negotiation ([`Self::copy_negotiated_version_for`]). Never falls back to the driver's
+    /// advertised version, so an unnegotiated legacy caller keeps the 368-byte R580 layout even on
+    /// a host advertising R620.
     pub fn userspace_from_r620_for_caller(
         &self,
         file_owner: u64,
@@ -895,10 +933,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         build_major: Option<u32>,
     ) -> bool {
         let mut buf = [0u8; 64];
-        let mut len = self.copy_negotiated_version(file_owner, &mut buf);
-        if len == 0 && file_owner != caller_owner {
-            len = self.copy_negotiated_version(caller_owner, &mut buf);
-        }
+        let len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
         if len > 0 {
             return parse_version_major(&buf[..len]).is_some_and(|major| major >= 620);
         }
@@ -1043,7 +1078,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// [`Server::control_plan`] for an `NV_ESC_RM_CONTROL` block of the file `file_owner`. The server accepts both the
     /// 580 and the R620 size of a control that no caller outside the kernel may run
-    /// (`server::r620_refused_resized_control`); here the size is held to the one of the file's own release, as
+    /// (`server::r620_refused_resized_control`); here the size is held to the one of the file's own release (that of
+    /// the control file it is registered to when it negotiated none, [`Self::negotiated_major_for`]), as
     /// stock's `_rmapiRmControl` does (INVALID_ARGUMENT before the INTERNAL or privilege refusal); stock divergence
     /// SD-191 for a release between 580 and 620.
     fn control_plan_for_file(&self, caller: &Caller, file_owner: u64, top: &[u8]) -> ControlPlan {
@@ -1056,7 +1092,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 request.cmd,
                 len as u32,
                 caller.is_kernel(),
-                self.negotiated_major(file_owner),
+                self.negotiated_major_for(file_owner, caller.owner),
             )
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
@@ -1199,6 +1235,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// as `serverControlApiCopyOut` skips the embedded copy-out of a failed control.
     pub fn nested_copy_out(top: &[u8]) -> bool {
         status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
+    }
+
+    /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
+    /// A control that failed keeps the caller's bytes unless its method is exported with
+    /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR`: `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) marks the
+    /// copy `SKIP_COPYOUT` for any other non-OK status, and a command with no method has no flags. Other
+    /// escapes keep their copy.
+    pub fn params_copy_out(escape: u32, top: &[u8]) -> bool {
+        if escape != escape::RM_CONTROL {
+            return true;
+        }
+        let Some(offset) = status_offset(escape, top.len()) else {
+            return true;
+        };
+        word(top, offset) == 0
+            || server::control_info(word(top, 8))
+                .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
     }
 
     /// The nested buffers of a control request, when the command has some: 0x80170d
@@ -3839,11 +3892,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let h_parent = word(top, 0x04);
         let func = word(top, 0x08);
         let h_vaspace = word(top, 0x0c);
-        let ivc_heap = i16::from_le_bytes([top[0x10], top[0x11]]);
         if self.server.client_owner(h_root) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
-        if ivc_heap > 0 {
+        if names_guest_heap(top) {
             return status::NOT_SUPPORTED;
         }
         const FLAG_HANDLE_PROVIDED: u32 = 0x0000_4000;
@@ -5399,6 +5451,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if request.object == request.client
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
             && request.cmd != 0x275
+            // NVD_GET_TIMESTAMP reads the engine's CPU clocks
+            && request.cmd != client::CMD_NVD_GET_TIMESTAMP
         {
             if matches!(
                 request.cmd,
@@ -7091,19 +7145,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(())
     }
 
-    /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word.
+    /// Whether something of the GPU's attach-time reads is still missing: a pre-GSP GPU (Maxwell, Pascal, Volta)
+    /// with a register that the next open reads (`lacks_attach_register`), or with VBIOS NVENC flags that a
+    /// failed PROM read left out.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && facts
-                        .display_fuse
-                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+                    && (facts.vbios_nvenc_flags_failed
+                        || (0..ATTACH_REGISTERS.len())
+                            .any(|index| facts.lacks_attach_register(index)))
             })
+    }
+
+    /// Reads the NVENC flags of the VBIOS again for a GV100 whose earlier PROM read failed.
+    /// `rd32` reads one BAR0 word of the GPU behind `minor`.
+    pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
+        if let Some(facts) = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
+            .filter(|facts| facts.vbios_nvenc_flags_failed)
+        {
+            facts.read_vbios_nvenc_flags(rd32);
+        }
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -7117,16 +7184,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .ok_or(system::ENOENT)?;
-        facts.display_fuse = Some(DisplayFuse {
-            jtag: values[0],
-            fuse: values[1],
-        });
+        // A failed read gives no value: what an earlier read gave stays, and the next open reads again.
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        // What the adapter was told to read, before the facts change.
+        let asked = (0..ATTACH_REGISTERS.len())
+            .filter(|&index| facts.has_attach_register(index) && facts.lacks_attach_register(index))
+            .fold(0u64, |mask, index| mask | 1 << index);
+        // Whether each word of `from..to` that the chip takes a value from is there.
+        let complete = |facts: &super::gpu::GpuFacts, from: usize, to: usize| {
+            (from..to).all(|i| !facts.attach_word_decides(i) || !failed(values[i]))
+        };
+        if !failed(values[1]) || !facts.display_fuse_read() {
+            let jtag = facts
+                .display_fuse
+                .filter(|_| failed(values[0]))
+                .map(|old| old.jtag);
+            facts.display_fuse = Some(DisplayFuse {
+                jtag: jtag.unwrap_or(values[0]),
+                fuse: values[1],
+            });
+        }
         let vgx_fuse = values[ATTACH_VGX_FUSE];
-        facts.is_vgx = facts.maxwell_pascal_chip().is_some()
-            && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
-            && !crate::gpu::bar0_poll::is_pri_fault_word(vgx_fuse)
-            && vgx_fuse & 1 != 0;
-        facts.brand_caps = if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
+        if !failed(vgx_fuse) {
+            facts.vgx_fuse_read = true;
+            facts.is_vgx = (facts.maxwell_pascal_chip().is_some() || facts.is_gv100())
+                && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
+                && vgx_fuse & 1 != 0;
+        }
+        let nvenc = [values[ATTACH_NVENC], values[ATTACH_NVENC + 1]];
+        if facts.is_gv100() && !failed(nvenc[0]) && !failed(nvenc[1]) {
+            facts.nvenc_caps_words = Some(nvenc);
+        }
+        // A failed word only takes brand bits away, so what an earlier read gave stays.
+        facts.brand_caps |= if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
             super::brand_caps::from_attach(
                 facts.is_gv100(),
                 facts.pci_device_id,
@@ -7140,15 +7230,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
         fs_words.copy_from_slice(&values[13..22]);
-        facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
-            &fs_words,
-        ));
-        facts.gpc_mask_read = !crate::gpu::bar0_poll::is_pri_fault_word(fs_words[0])
-            && !crate::gpu::bar0_poll::is_pri_fault_word(fs_words[2]);
-        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
+        facts.gr_fs = crate::rmapi::gpu::GrFloorsweeping::from_read(&fs_words).or(facts.gr_fs);
+        let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
+        facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
+        if !failed(values[22]) {
+            facts.ecc_enabled = values[22] & 1 != 0;
+        }
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
-            if (val >> 20) != 0xbad && (val & 0xff) == 3 {
+            if failed(val) {
+                active_nvlink_mask |= facts.active_nvlink_mask & (1u32 << link);
+            } else if (val & 0xff) == 3 {
                 active_nvlink_mask |= 1u32 << link;
             }
         }
@@ -7165,24 +7257,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
+        // With a word of the chip's window unread, or not asked for, the map is partly or wholly a default:
+        // it does not replace one that an earlier open gave.
+        let ce_complete = complete(facts, 2, 2 + kernel_ce::REGISTERS.len());
         facts.ce = match mapping {
+            // `refresh_invalidated_ce` reads the map again when the topology change is complete.
+            _ if facts.ce == CeState::Invalidated => facts.ce,
+            _ if !ce_complete && matches!(facts.ce, CeState::Loaded(_)) => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
+            None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
+            None => facts.ce,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
-        // (`DieSensor`). No reading is unknown (0), never a stale or low value.
+        // (`DieSensor`). No reading is unknown (0), and does not replace an earlier one.
         let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
-        facts.temp_celsius = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
+        if let Some(celsius) = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
             values[ATTACH_TEMPERATURE]
-        })
-        .unwrap_or(0);
-        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
-        let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
-        fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
-        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words) {
+        }) {
+            facts.temp_celsius = celsius;
+        }
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. `from_registers` puts a default in place of some
+        // unread words, so such a result does not replace an earlier one.
+        let fb_words: [u32; super::gpu::FbGeometry::REGISTERS.len()] =
+            core::array::from_fn(|i| values[ATTACH_FB + i]);
+        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words)
+            && (facts.fb_geo.is_none() || complete(facts, ATTACH_FB, ATTACH_VGX_FUSE))
+        {
             facts.fb_geo = Some(geo);
             facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+        }
+        for (index, &value) in values.iter().enumerate() {
+            if !failed(value) {
+                facts.attach_unread &= !(1 << index);
+            } else if asked >> index & 1 != 0 && facts.attach_word_decides(index) {
+                facts.attach_unread |= 1 << index;
+            }
         }
         facts.gpu_initialized = true;
         Ok(())
@@ -7190,19 +7300,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
     /// `minor`: [`ATTACH_REGISTERS`]`[index]`, except at [`ATTACH_TEMPERATURE`], where it is
-    /// the temperature sensor of the chip. `None` for an unknown GPU or index.
+    /// the temperature sensor of the chip. `None` for an unknown GPU or index, for a register that this
+    /// chip does not have, and for one that an earlier open has read.
     pub fn gpu_attach_register(&self, minor: u32, index: usize) -> Option<u32> {
         let facts = self
             .gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
         let register = *ATTACH_REGISTERS.get(index)?;
-        let last = ATTACH_REGISTERS.len() - 1;
-        if index == last && !facts.is_gv100()
-            || index >= ATTACH_VGX_FUSE
-                && facts.maxwell_pascal_chip().is_none()
-                && !facts.is_gv100()
-        {
+        if !facts.has_attach_register(index) || !facts.lacks_attach_register(index) {
             return None;
         }
         Some(if index == ATTACH_TEMPERATURE {
@@ -7569,6 +7675,93 @@ mod version_negotiation_tests {
         );
         assert_eq!(got[3], [invalid, ControlPlan::Copy(36)], "kernel caller");
         assert_eq!(unlisted, [ControlPlan::Copy(16), invalid]);
+    }
+
+    /// A file registered (`NV_ESC_REGISTER_FD`) to a control file issues its controls for that file's owner
+    /// (`rmapi_node.c` resolves `context->control`). When it never ran `NV_ESC_CHECK_VERSION_STR` itself, the size of
+    /// a refused control whose size changed with R620 follows the control file's release, as
+    /// `userspace_from_r620_for_caller` selects it, before the driver's advertised version: with an R580 control
+    /// file a 36-byte `0x2080_0a01` meets the INTERNAL refusal (NOT_SUPPORTED) and a 32-byte one ends with
+    /// INVALID_ARGUMENT, as for the R580 file itself, whatever `driver_version` says; an R620 control file the reverse.
+    #[test]
+    fn refused_resized_control_size_follows_the_registered_control_file_release() {
+        use crate::rmapi::abi::{self, Abi};
+        let (unsupported, invalid) = (status::NOT_SUPPORTED.0, status::INVALID_ARGUMENT.0);
+        for advertised in [&b"620.85.02"[..], b"580.178.04"] {
+            let mut node: ControlNode<0, 0> = ControlNode::new();
+            node.configure_version_for_test(false, true, advertised);
+            let (ctl580, reg580, ctl620, reg620) = (0x6301u64, 0x6302u64, 0x6303u64, 0x6304u64);
+            assert_eq!(
+                run_version_ioctl(&mut node, ctl580, true, 0, b"580.178.04").0,
+                0
+            );
+            assert_eq!(
+                run_version_ioctl(&mut node, ctl620, true, 0, b"620.85.02").0,
+                0
+            );
+            let served = parse_version_major(advertised);
+            // the registered files negotiated nothing: alone, they are served the advertised version
+            assert_eq!(node.negotiated_major(reg580), served);
+            assert_eq!(node.negotiated_major(reg620), served);
+            assert_eq!(node.negotiated_major_for(reg580, ctl580), Some(580));
+            assert_eq!(node.negotiated_major_for(reg620, ctl620), Some(620));
+            // a file's own negotiation comes first
+            assert_eq!(node.negotiated_major_for(ctl580, ctl620), Some(580));
+            let files = [
+                (ctl580, reg580, 0xc100_0031u32),
+                (ctl620, reg620, 0xc100_0032),
+            ];
+            for (ctl, _, client) in files {
+                alloc_root(&mut node, ctl, client);
+            }
+            // the status a control on the registered file ends with, copied and run when the plan asks for it
+            let run = |node: &mut ControlNode<0, 0>, ctl: u64, reg: u64, client: u32, size: u32| {
+                let mut top = [0u8; 32];
+                set_word(&mut top, 0, client);
+                set_word(&mut top, 4, client);
+                set_word(&mut top, 8, 0x2080_0a01);
+                top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+                set_word(&mut top, 24, size);
+                let call = Call {
+                    caller: caller_for(ctl),
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                match node.prepare_with_file_owner(&call, reg, None, &mut top) {
+                    Step::Finish(rc) => assert_eq!(rc, 0),
+                    Step::Copy { len, .. } => {
+                        assert_eq!(len, size as usize);
+                        let mut params = [0u8; 36];
+                        let mut writes = UserWrites::default();
+                        let rc = node.execute_with_file_owner(
+                            &call,
+                            reg,
+                            &mut top,
+                            &mut params[..len],
+                            &mut writes,
+                        );
+                        assert_eq!(rc, 0);
+                    }
+                }
+                word(&top, 28)
+            };
+            abi::set_thread_override(Some(Abi::R580));
+            let got = files.map(|(ctl, reg, client)| {
+                [36, 32].map(|size| run(&mut node, ctl, reg, client, size))
+            });
+            abi::set_thread_override(None);
+            let who = core::str::from_utf8(advertised).unwrap();
+            assert_eq!(
+                got[0],
+                [unsupported, invalid],
+                "R580 control file, driver {who}"
+            );
+            assert_eq!(
+                got[1],
+                [invalid, unsupported],
+                "R620 control file, driver {who}"
+            );
+        }
     }
 
     /// The `NV_ESC_RM_ALLOC` copy length of a channel class follows the caller's negotiated userspace

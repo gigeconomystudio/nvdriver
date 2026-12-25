@@ -46,11 +46,14 @@ extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_ga10x_gsp_alive(u32 gpu_id);
+extern void nv_rs_ga10x_sleep_perf_boosts(u32 gpu_id, bool asleep);
 extern bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_supported(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_end(u32 gpu_id);
-extern int nv_rs_ga10x_sleep_save(u32 gpu_id);
+extern void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve);
+extern int nv_rs_ga10x_sleep_save(u32 gpu_id, bool hibernate);
 extern int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered);
+extern void nv_rs_ga10x_sleep_discard(u32 gpu_id);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
@@ -90,7 +93,7 @@ MODULE_PARM_DESC(s2idle_keep_gpu, "Leave the GPU powered during suspend-to-idle,
 /* stock divergence SD-190 */
 static bool sleep_save_vram = false;
 module_param(sleep_save_vram, bool, 0644);
-MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU that a CUDA program uses to system memory during suspend, so the program survives (GB20x, 580; experimental; default: 0)");
+MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU that a CUDA program uses to system memory during suspend and hibernation, so the program survives (GB20x, 580; experimental; default: 0)");
 
 static inline bool nv_rs_rtd3_active(void)
 {
@@ -400,6 +403,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* Removed while it sleeps: drops what was saved, so that the teardown below finds the GPU. */
     if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
         (void)nv_rs_ga10x_sleep_restore(nv_rs_pdev_gpu_id(pdev), false);
+    nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
@@ -1007,7 +1011,7 @@ static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
 
 /* Saves the video memory and the GSP-RM state of a GPU that a program uses (sleep_save_vram). When this fails the GPU is
  * torn down as in every other suspend. */
-static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, bool hibernate)
 {
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     int error;
@@ -1015,7 +1019,7 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
     if (!nv_rs_pm_can_save(pdev, owner))
         return false;
     nv_rs_modeset_notify_suspend(gpu_id);
-    error = nv_rs_ga10x_sleep_save(gpu_id);
+    error = nv_rs_ga10x_sleep_save(gpu_id, hibernate);
     if (error) {
         /* the teardown stops the display again, unless it is refused and the GPU runs on */
         nv_rs_modeset_notify_resume(gpu_id);
@@ -1024,17 +1028,18 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
     return error == 0;
 }
 
-/* The counterpart: what was saved returns, or the GPU starts anew without its programs. A GPU that does not power on is
- * left asleep the first time, and nv_rs_pm_quiesce() tries again when the whole system is up. */
-static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, bool last)
+static int nv_rs_pm_power_on_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_pm_power_on_and_verify(dev, pdev, owner, nv_rs_gpu_owner_state(owner), nv_rs_pdev_gpu_id(pdev),
+                                        NV_RS_PM_QUARANTINE_NONE, NULL);
+}
+
+/* With the GPU powered on: what was saved returns, or the GPU starts anew without its programs. */
+static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
 {
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-    int error = nv_rs_pm_power_on_and_verify(dev, pdev, owner, nv_rs_gpu_owner_state(owner), gpu_id,
-                                             NV_RS_PM_QUARANTINE_NONE, NULL);
 
-    if (error && !last)
-        return error;
-    if (nv_rs_ga10x_sleep_restore(gpu_id, error == 0) == 0) {
+    if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0) {
         nv_rs_modeset_notify_resume(gpu_id);
         return 0;
     }
@@ -1044,12 +1049,15 @@ static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct 
     return nv_rs_pm_do_resume(dev) ? -EIO : 0;
 }
 
-/* The entry gate opens once the GPU is back. If it is not, the gate stays closed until nv_rs_pm_quiesce() has tried again:
- * calls wait for that instead of finding no GPU. */
+/* The counterpart of nv_rs_pm_saved(). A GPU that does not power on is left asleep: a teardown now would take it for lost
+ * and quarantine it until a reboot. The entry gate opens once the GPU is back. If it is not, nv_rs_pmops_complete() tries
+ * again and opens it. */
 static int nv_rs_pm_resume_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
-    int error = nv_rs_pm_wake_saved(dev, pdev, owner, false);
+    int error = nv_rs_pm_power_on_saved(dev, pdev, owner);
 
+    if (!error)
+        error = nv_rs_pm_restore_saved(dev, pdev);
     if (!error)
         nv_rs_gate_open(dev);
     return error;
@@ -1057,6 +1065,48 @@ static int nv_rs_pm_resume_saved(struct device *dev, struct pci_dev *pdev, struc
 
 static void nv_rs_pm_restart_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_pm_restart_work, nv_rs_pm_restart_fn);
+
+static void nv_rs_pm_restart_later(void)
+{
+    queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+}
+
+/* A hibernation image was made while a GPU was saved: the GPU stays off while it is written. The image itself has this
+ * unset. */
+static bool nv_rs_pm_image_made;
+
+/* The second try. After it the programs' state is given up, because they run on, and the GPU is restarted when it powers
+ * on. */
+static void nv_rs_pm_resume_last(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+
+    if (nv_rs_pm_resume_saved(dev, pdev, owner) == 0 || !nv_rs_ga10x_asleep(gpu_id))
+        return;
+    dev_err(dev, "the GPU does not power on: its programs are lost, and it is tried again until it does\n");
+    nv_rs_ga10x_sleep_discard(gpu_id);
+    nv_rs_rmapi_fail_user_mappings(gpu_id);
+    nv_rs_pm_restart_later();
+}
+
+#ifdef CONFIG_PM_SLEEP
+/* All devices are back and the user tasks still frozen, so nobody waits at the gate for the second try. The PM core calls
+ * this after .thaw too, before the image is written. */
+static void nv_rs_pmops_complete(struct device *dev)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+
+    if (!owner)
+        return;
+    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev))) {
+        if (nv_rs_pm_image_made)
+            return;
+        nv_rs_pm_resume_last(dev, pdev, owner);
+    }
+    nv_rs_gate_open(dev);
+}
+#endif
 
 /* Restarts a GPU whose channels a failed restore left off, because an open of the diagnostic node held it and its teardown
  * was refused. False when the GPU is still held. The caller holds the device's lock and opens the gate afterwards. */
@@ -1072,6 +1122,18 @@ static bool nv_rs_pm_restart_blocked(struct device *dev, struct nv_rs_gpu_owner 
     return true;
 }
 
+/* The same for a GPU that did not power on after a sleep. The gate, which all GPUs share, closes only once it does. */
+static bool nv_rs_pm_restart_asleep(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    if (nv_rs_pm_power_on_saved(dev, pdev, owner))
+        return false;
+    if (nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS)) {
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        return false;
+    }
+    return nv_rs_pm_restore_saved(dev, pdev) == 0;
+}
+
 static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -1079,8 +1141,9 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
 
     device_lock(dev);
     owner = pci_get_drvdata(pdev);
-    if (owner && !nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev))) {
-        if (!nv_rs_pm_restart_blocked(dev, owner, false))
+    if (owner) {
+        if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
+                                                        : !nv_rs_pm_restart_blocked(dev, owner, false))
             *(bool *)blocked = true;
         nv_rs_gate_open(dev);
     }
@@ -1088,19 +1151,21 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
     return 0;
 }
 
-/* Tries until no GPU is held any more. The next sleep cancels it before it prepares the GPUs. */
+/* Tries until every GPU is back. The next sleep cancels it before it prepares the GPUs. */
 static void nv_rs_pm_restart_fn(struct work_struct *work)
 {
     bool blocked = false;
 
     (void)work;
     if (driver_for_each_device(&nv_rs_driver.driver, NULL, &blocked, nv_rs_pm_restart_one) || blocked)
-        queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+        nv_rs_pm_restart_later();
 }
 
-/* Around a suspend, while the programs are not frozen: before it, lets their GPU work end; after it, gives them the GPU
- * back in case the suspend stopped before the GPU's turn. The kernel does not tell yet which suspend it will be, so this
- * also runs before one that leaves the GPU powered (s2idle_keep_gpu). */
+/* Around a sleep, while the programs are not frozen. Before it: allocates the memory for what will be saved, and lets
+ * the GPU work of the programs end. After it: gives the programs the GPU back in case the sleep stopped before the GPU's
+ * turn. A hibernation that fails after its snapshot has not resumed a saved GPU either (nv_rs_pmops_thaw).
+ * The kernel does not tell yet which suspend it will be, so this also runs before one that leaves the GPU powered
+ * (s2idle_keep_gpu). */
 static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -1110,14 +1175,25 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
     device_lock(dev);
     owner = pci_get_drvdata(pdev);
     if (owner && !prepare) {
-        if (nv_rs_ga10x_asleep(gpu_id))
-            (void)nv_rs_pm_wake_saved(dev, pdev, owner, true);
-        if (!nv_rs_pm_restart_blocked(dev, owner, true)) {
-            dev_err(dev, "the GPU is not restarted yet: the programs that use it stay blocked meanwhile\n");
-            queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+        if (nv_rs_ga10x_asleep(gpu_id)) {
+            /* neither .restore nor .complete has tried it after an image was made: two tries here */
+            if (!nv_rs_pm_image_made)
+                nv_rs_pm_restart_later();
+            else if (nv_rs_pm_resume_saved(dev, pdev, owner) && nv_rs_ga10x_asleep(gpu_id))
+                nv_rs_pm_resume_last(dev, pdev, owner);
         }
-    } else if (owner && nv_rs_pm_can_save(pdev, owner) && !nv_rs_ga10x_sleep_quiesce(gpu_id)) {
-        dev_warn(dev, "the GPU did not get idle: a sleep that powers it off ends the programs that use it\n");
+        nv_rs_ga10x_sleep_reserve(gpu_id, false);
+        /* A failed restore whose teardown was refused, because a diagnostic open held the GPU: once more after that. */
+        if (!nv_rs_ga10x_asleep(gpu_id) && !nv_rs_pm_restart_blocked(dev, owner, true)) {
+            dev_err(dev, "the GPU is not restarted yet: the programs that use it stay blocked meanwhile\n");
+            nv_rs_pm_restart_later();
+        }
+    } else if (owner && nv_rs_pm_can_save(pdev, owner)) {
+        nv_rs_ga10x_sleep_reserve(gpu_id, true);
+        if (!nv_rs_ga10x_sleep_quiesce(gpu_id)) {
+            nv_rs_ga10x_sleep_reserve(gpu_id, false); /* another GPU may use it */
+            dev_warn(dev, "the GPU did not get idle: a sleep that powers it off ends the programs that use it\n");
+        }
     }
     if (!prepare)
         nv_rs_gate_open(dev);
@@ -1127,15 +1203,18 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
 
 static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, void *data)
 {
+    bool prepare = event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE;
+    int error;
+
     (void)block;
     (void)data;
-    if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND)
-        return NOTIFY_DONE;
-    if (event == PM_SUSPEND_PREPARE)
+    if (prepare)
         cancel_delayed_work_sync(&nv_rs_pm_restart_work);
-    return notifier_from_errno(driver_for_each_device(&nv_rs_driver.driver, NULL,
-                                                      event == PM_SUSPEND_PREPARE ? &nv_rs_driver : NULL,
-                                                      nv_rs_pm_quiesce));
+    else if (event != PM_POST_SUSPEND && event != PM_POST_HIBERNATION)
+        return NOTIFY_DONE;
+    error = driver_for_each_device(&nv_rs_driver.driver, NULL, prepare ? &nv_rs_driver : NULL, nv_rs_pm_quiesce);
+    nv_rs_pm_image_made = false;
+    return notifier_from_errno(error);
 }
 
 static struct notifier_block nv_rs_pm_notifier = { .notifier_call = nv_rs_pm_notify };
@@ -1161,12 +1240,20 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
         dev_warn(dev, "system sleep refused: it was refused for another GPU\n");
         return -EBUSY;
     }
+    /* It did not power on after the last sleep and is still off. Without a good copy of its configuration the PCI core
+     * takes one itself. */
+    if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev))) {
+        if (nv_rs_pci_save_state_master_disabled(pdev))
+            dev_warn(dev, "the PCI configuration of the GPU that is off could not be saved\n");
+        return 0;
+    }
     /* The gate stays closed meanwhile. */
     if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_stays_on(pdev, owner)) {
         dev_info(dev, "programs use the GPU: it stays powered during suspend-to-idle\n");
+        nv_rs_ga10x_sleep_perf_boosts(nv_rs_pdev_gpu_id(pdev), true);
         return 0;
     }
-    if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_saved(pdev, owner)) {
+    if (owner && nv_rs_pm_saved(pdev, owner, action == NV_RS_PM_ACTION_HIBERNATE)) {
         error = nv_rs_pm_enter_d3hot(pdev, false);
         if (error)
             (void)nv_rs_pm_resume_saved(dev, pdev, owner);
@@ -1181,7 +1268,13 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
 /* Opens the gate whatever the resume returns: the calls then find the GPU as it is, instead of sleeping for ever. */
 static int nv_rs_pm_system_resume(struct device *dev)
 {
-    int error = nv_rs_pm_do_resume(dev);
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    int error;
+
+    if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
+        return nv_rs_pm_resume_saved(dev, pdev, owner);
+    error = nv_rs_pm_do_resume(dev);
 
     nv_rs_gate_open(dev);
     return error ? -EIO : 0;
@@ -1217,11 +1310,13 @@ static int nv_rs_pmops_resume(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    bool stayed_on = owner && nv_rs_pm_running(pdev, owner);
 
-    if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
-        return nv_rs_pm_resume_saved(dev, pdev, owner);
-    /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. */
-    if (owner && nv_rs_pm_running(pdev, owner) && !nv_rs_pm_session_alive(pdev, owner)) {
+    /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. A sleep that is
+     * given up later also comes here: the PM core resumes every device whose .suspend succeeded. */
+    if (stayed_on && nv_rs_pm_session_alive(pdev, owner)) {
+        nv_rs_ga10x_sleep_perf_boosts(nv_rs_pdev_gpu_id(pdev), false);
+    } else if (stayed_on) {
         dev_err(dev, "the GPU did not stay powered during suspend-to-idle\n");
         if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY)) {
             nv_rs_gate_open(dev);
@@ -1231,15 +1326,23 @@ static int nv_rs_pmops_resume(struct device *dev)
     return nv_rs_pm_system_resume(dev);
 }
 
+/* Before a snapshot of the system memory, which then has the saved video memory in it. The kernel that loads an image
+ * calls this too; in a test_resume its GPU is still off. */
 static int nv_rs_pmops_freeze(struct device *dev)
 {
     return nv_rs_pm_system_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
 }
 
+/* The image is written now, or the snapshot failed. A hibernation that fails from here on gets no other callback before
+ * user tasks run: a saved GPU stays off, with the gate closed, until nv_rs_pm_quiesce() wakes it. */
 static int nv_rs_pmops_thaw(struct device *dev)
 {
-    /* the image is made; a hibernation that fails from here on gets no other callback before user tasks run */
-    nv_rs_gate_open(dev);
+    struct pci_dev *pdev = to_pci_dev(dev);
+
+    if (pci_get_drvdata(pdev) && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
+        nv_rs_pm_image_made = true;
+    else
+        nv_rs_gate_open(dev);
     return 0;
 }
 
@@ -1266,6 +1369,8 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
+        return -EBUSY; /* off since a sleep, until nv_rs_pm_restart_fn() brings it back */
     if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
         return -EBUSY;
 
@@ -1386,6 +1491,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 static const struct dev_pm_ops nv_rs_pm_ops = {
 #ifdef CONFIG_PM_SLEEP
     .prepare         = nv_rs_pmops_prepare,
+    .complete        = nv_rs_pmops_complete,
 #endif
     .suspend         = nv_rs_pmops_suspend,
     .resume          = nv_rs_pmops_resume,
