@@ -1381,7 +1381,7 @@ fn display_internal_controls_are_refused_to_callers_outside_rm_as_stock() {
 }
 
 // nvdriver's in-kernel callers pass the INTERNAL check (`ControlMethod::caller_check`); stock refuses them too
-// (`Nv04ControlKernel` uses RMAPI_EXTERNAL, `bInternal` false): stock divergence SD-169.
+// (`Nv04ControlKernel` uses RMAPI_EXTERNAL, `bInternal` false): stock divergence SD-192.
 #[test]
 fn display_internal_controls_reach_the_object_layer_for_kernel_callers() {
     let mut server = Server::<4, 64>::new();

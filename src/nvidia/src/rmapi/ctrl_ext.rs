@@ -74,7 +74,7 @@ pub const CMD_CIPHER_SESSION_KEY_STATUS: u32 = 0x2080_0905;
 /// This and the other display INTERNAL controls here (0x20800a4b, 0x20800af0) carry ROUTE_TO_PHYSICAL | INTERNAL
 /// (0xc0): stock refuses them to every caller outside RM (`serverControl_ValidateCookie`, `_nv056312rm` +0x65:
 /// NOT_SUPPORTED), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
-/// nvdriver's in-kernel callers get here, with the headless answer on every pre-GSP chip (stock divergence SD-169).
+/// nvdriver's in-kernel callers get here, with the headless answer on every pre-GSP chip (stock divergence SD-192).
 pub const CMD_INTERNAL_DISP_0A01: u32 = 0x2080_0a01;
 /// `_nv058065rm` (1 B): reads `nvlink+0x306d0` (`0` on GV100), returns `OK`.
 pub const CMD_INTERNAL_NVLINK_GET_306D0: u32 = 0x2080_0a29;
@@ -664,7 +664,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),
 
         // ---- Subdevice: INTERNAL (`0x20800axx`) ----
-        // The display ones answer as a GPU without a display object (stock divergence SD-169).
+        // The display ones answer as a GPU without a display object (stock divergence SD-192).
         CMD_INTERNAL_DISP_0A01
         | CMD_INTERNAL_DISP_0A4B
         | CMD_INTERNAL_2360_0A57

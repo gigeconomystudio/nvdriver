@@ -2738,7 +2738,7 @@ a new entry starts at SD-26.
   (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
 - **Status:** open.
 
-### SD-169: a kernel caller gets an answer to the display INTERNAL controls `0x20800a01`, `0x20800a4b`, `0x20800af0`
+### SD-192: a kernel caller gets an answer to the display INTERNAL controls `0x20800a01`, `0x20800a4b`, `0x20800af0`
 - **Stock:** the three controls (DISPLAY_GET_STATIC_INFO, 36 bytes in 580.178.04 and 32 in 620.85.02;
   DISPLAY_GET_IP_VERSION, 4 bytes; DISPLAY_ACPI_SUBSYSTEM_ACTIVATED, none) have flags 0xc0, ROUTE_TO_PHYSICAL |
   INTERNAL (`g_subdevice_nvoc.c` in both releases). `serverControl_ValidateCookie` (`control.c`; `_nv056312rm` +0x65
@@ -2762,7 +2762,7 @@ a new entry starts at SD-26.
   driver sends these controls: `nvidia-modeset` does not name them, and the command numbers are not in the code of the
   580.178.04 userspace libraries and tools (one unaligned match in the read-only data of `libnvidia-present`).
 - **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_INTERNAL_DISP_0A01`, `dispatch`), comments
-  `stock divergence SD-169`; the kernel-caller pass is `ControlMethod::caller_check` (`control_access.rs`) and
+  `stock divergence SD-192`; the kernel-caller pass is `ControlMethod::caller_check` (`control_access.rs`) and
   `gsp_route::validate`.
 - **Status:** open.
 

@@ -15213,7 +15213,7 @@ mod tests {
 
     /// The display INTERNAL controls (flags 0xc0) from user space: INVALID_ARGUMENT for a size that is not the
     /// exported one, else NOT_SUPPORTED (`_rmapiRmControl`, then `serverControl_ValidateCookie`), never forwarded.
-    /// An in-kernel caller goes on to GSP-RM (stock divergence SD-169).
+    /// An in-kernel caller goes on to GSP-RM (stock divergence SD-192).
     #[test]
     fn display_internal_controls_are_refused_to_user_callers() {
         for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
