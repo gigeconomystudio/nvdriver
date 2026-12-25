@@ -821,6 +821,25 @@ pub trait SystemView {
                 )
             })
     }
+    /// The probed-GPU slot `gpumgrGetGpuInitStatus` finds for `gpu_id` (620.85.02 `gpu_mgr.c:2774-2786`):
+    /// `None` when no slot holds it, `Some(None)` when its init was never attempted, `Some(Some(status))`
+    /// for the recorded init status. This default knows only the attached GPUs as initialized, and the id
+    /// of a free slot (`INVALID_ID`) as never attempted.
+    fn init_status(&self, gpu_id: u32) -> Option<Option<NvStatus>> {
+        if (0..MAX_GPUS)
+            .map_while(|index| self.attached(index))
+            .any(|gpu| gpu.gpu_id == gpu_id)
+        {
+            return Some(Some(status::OK));
+        }
+        let mut slots = 0;
+        let mut found = false;
+        for gpu in (0..MAX_GPUS).map_while(|index| self.probed(index)) {
+            slots += 1;
+            found |= gpu.gpu_id == gpu_id;
+        }
+        (found || (gpu_id == INVALID_ID && slots < MAX_GPUS)).then_some(None)
+    }
 }
 
 /// 0x21b `NV0000_CTRL_CMD_GPU_GET_PCI_INFO` (`_nv019632rm` -> `_nv031429rm`, 12 bytes):
@@ -1385,29 +1404,22 @@ pub fn gpus_power_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
 
 /// 0x203 `NV0000_CTRL_CMD_GPU_GET_INIT_STATUS` (8 bytes): `gpuId` (+0), `status` (+4).
 /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2765-2800`) searches the 32 probed-GPU slots for `gpuId`.
-/// A GPU whose state init was attempted answers its init status; this driver records one only for the GPUs
-/// it attached, which initialized (status OK). A probed GPU without an attempt, or `gpuId` `INVALID_ID` while
-/// a slot is free (a free slot holds that id), is INVALID_STATE; any other id is INVALID_ARGUMENT.
+/// A GPU whose state init was attempted answers its init status ([`SystemView::init_status`]); this driver
+/// records one when it first attaches a GPU, which initializes it (status OK), and keeps it while the GPU
+/// stays probed, after its last file closes too, as the slot keeps `bInitAttempted` (`gpu_mgr.c:2845-2864`).
+/// A probed GPU without an attempt, or `gpuId` `INVALID_ID` while a slot without one is free (a free slot
+/// holds that id), is INVALID_STATE; any other id is INVALID_ARGUMENT.
 pub fn gpu_init_status<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let gpu_id = get(params, 0);
-    if find_attached(system, gpu_id).is_some() {
-        put(params, 4, 0);
-        return status::OK;
-    }
-    let probed = (0..MAX_GPUS).map_while(|index| system.probed(index));
-    let mut slots = 0;
-    let mut found = false;
-    for gpu in probed {
-        slots += 1;
-        found |= gpu.gpu_id == gpu_id;
-    }
-    if found || (gpu_id == INVALID_ID && slots < MAX_GPUS) {
-        status::INVALID_STATE
-    } else {
-        status::INVALID_ARGUMENT
+    match system.init_status(get(params, 0)) {
+        Some(Some(init)) => {
+            put(params, 4, init.0);
+            status::OK
+        }
+        Some(None) => status::INVALID_STATE,
+        None => status::INVALID_ARGUMENT,
     }
 }
 
