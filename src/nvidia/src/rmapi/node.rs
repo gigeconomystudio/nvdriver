@@ -49,7 +49,9 @@ pub const EOPNOTSUPP: i32 = -95;
 /// Largest parameter block the adapter is asked to copy. Every command with a table entry
 /// needs its exact size (e.g., `0x2080a0a4` `PERF_VPSTATES_GET_INFO` is 67,396 bytes, and
 /// `0x00fe0101` `NV00FE_CTRL_CMD_SUBMIT_OPERATIONS` is 229,392 bytes); the bound only limits
-/// commands that have none, where the original would allocate what the caller asked for.
+/// commands that have none, where the original would allocate what the caller asked for. A larger
+/// block is not copied (the adapter's pre-copy holds to the same bound): a control refused whatever
+/// it holds is answered unread (`Server::control_refusal`), any other with INVALID_ARGUMENT.
 pub const MAX_PARAMS: usize = 0x4_0000;
 
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
@@ -1152,7 +1154,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Step::Finish(0)
                 }
                 ControlPlan::Copy(len) if len > MAX_PARAMS => {
-                    set_word(top, 28, status::INVALID_ARGUMENT.0);
+                    // a block that is not copied: a control refused whatever it holds (`0x2080_4003`,
+                    // INTERNAL, 694,280 bytes in 580 and 695,432 in 620) is answered unread, as the adapter
+                    // copies nothing above the bound either (`rmapi_node.c`); stock divergence SD-191
+                    let refusal = self
+                        .server
+                        .control_refusal(&caller, &control_request(top))
+                        .unwrap_or(status::INVALID_ARGUMENT);
+                    set_word(top, 28, refusal.0);
                     Step::Finish(0)
                 }
                 ControlPlan::Copy(len) => Step::Copy {
