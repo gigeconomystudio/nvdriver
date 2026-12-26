@@ -4763,9 +4763,13 @@ impl Ga10xGpu {
     /// `PROGRAM_BUFFERREADY`) on GSP-RM's internal client, registering it at stock's points in an NVLink core library
     /// of its own (boot runs without the RM API node lock, so the per-node library is joined later, under it); every
     /// answer is logged. [`Self::nvlink`] then holds StateLoad's masks and [`Self::nvlink_load`] what the per-node
-    /// library takes from it. A failed step leaves NVLink absent and the boot goes on (stock divergence SD-273: stock
-    /// fails the GPU's load); the first transport error ends it. Whether StateLoad completed.
+    /// library takes from it. A failure that ends StateLoad (not the bridge-filter SYNC, `ARE_LINKS_TRAINED` or
+    /// `0x20800aae`, whose RM errors stock ignores), or one that keeps it from starting, leaves NVLink absent and the
+    /// boot goes on (stock divergence SD-273: stock fails the GPU's load); the first transport error ends it. Whether
+    /// StateLoad completed.
     fn nvlink_state_load(&mut self) -> bool {
+        // NVLink stays absent unless StateLoad completes, also when it cannot start (SD-273).
+        let mut state = core::mem::replace(&mut self.nvlink, nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT);
         let Some(layout) = nvlink_stateload::for_firmware(self.gmc()) else {
             ga10x_gsp::note(self.pci, b"nvlink stateload: no verified layout for this GSP-RM; nothing sent\0", 0, 0, 0, 0);
             return false;
@@ -4779,7 +4783,6 @@ impl Ga10xGpu {
             ga10x_gsp::error(self.pci, b"nvlink stateload: no memory for its parameters; skipped\0", 0, 0, 0, 0);
             return false;
         };
-        let mut state = self.nvlink;
         let (pci, gpu_id) = (self.pci, self.gpu_id);
         let r = nvlink_stateload::run(
             layout,
