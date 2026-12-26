@@ -659,8 +659,9 @@ fn send<T: ProbeTransport, L: ProbeLog>(
 /// The read-only NVLink probe: after GSP-RM is up, the discovery stock's `knvlinkIsPresent_IMPL` makes
 /// (`0x20800a87`, then `0x20800a8e` for each IOCTRL), `ARE_LINKS_TRAINED` (`0x20800a90`) and
 /// `GET_LINK_AND_CLOCK_INFO` (`0x20800a93`) for the discovered links, each answer logged. It sends nothing else, and
-/// nothing at all without a known layout. Stock stops when discovery fails (`knvlinkIsPresent` is then false); so does
-/// this. Every other failure is logged and the next query is still sent; a transport error stops it. It never fails:
+/// nothing at all without a known layout. Stock stops when discovery (`0x20800a87` or any `0x20800a8e`) fails
+/// (`knvlinkIsPresent` is then false); so does this. A refused `0x20800a90` or `0x20800a93` is logged and the next
+/// query is still sent; a transport error stops it. It never fails:
 /// the caller's boot goes on whatever it finds. `scratch` must hold [`Layout::max_param_bytes`].
 ///
 /// stock divergence SD-270: stock sends `0x20800a90` and `0x20800a93` for the links its StateLoad enabled and after
@@ -787,8 +788,8 @@ pub fn run_probe<T: ProbeTransport, L: ProbeLog>(
             &mut scratch[..m],
         ) {
             Sent::Answered => {}
-            Sent::Failed => continue,
-            Sent::Stop => return done(log, &r),
+            // part of `knvlinkIsPresent_IMPL`: a refusal is a failed discovery
+            Sent::Failed | Sent::Stop => return done(log, &r),
         }
         if let Some(io) = decode_ioctrl_info(&scratch[..m]) {
             log.note(
