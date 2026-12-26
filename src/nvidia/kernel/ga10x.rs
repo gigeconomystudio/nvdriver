@@ -1131,6 +1131,9 @@ pub(crate) struct Ga10xGpu {
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
     pub hwmon_temp_max_c: u32,
     pub hwmon_temp_crit_c: u32,
+    /// GSP-RM's `NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS` answer of the last bring-up ([`Self::init_pcie_p2p_caps`]),
+    /// published to the GPU's facts with the heap.
+    pub pcie_p2p: nv_rs_core::rmapi::client::PcieP2pCaps,
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
@@ -5074,6 +5077,7 @@ impl Ga10xGpu {
         }
         // optional (`uvm_kchan=1`): a failure only leaves the GPU without the UVM kernel channel
         crate::uvm_kchan::bring_up(self);
+        self.init_pcie_p2p_caps();
         // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
         nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
             ga10x_gsp::error(
@@ -5086,6 +5090,40 @@ impl Ga10xGpu {
             );
             ENODEV
         })
+    }
+
+    /// `_gpuInitPcieP2PCapability` (620.85.02 `gpu.c:2577-2612`), the last step of `gpuStateLoad` (`gpu.c:2911`): asks
+    /// GSP-RM's internal subdevice for the GPU's own PCIe P2P read and write statuses
+    /// (`NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS`, 0x20800ab8, in R580's 3-byte layout,
+    /// [`PcieP2pCaps::r580_request`](nv_rs_core::rmapi::client::PcieP2pCaps::r580_request)). As in stock, the fuse flag
+    /// is cleared first, a zero-FB GPU does not ask, and a failure keeps the earlier values (`NV_ASSERT_OR_RETURN_VOID`),
+    /// which are the zeroed GPU's at the first bring-up. GSP-RM 615 (GMC) is not asked: its layout of the control is not
+    /// known, so its GPUs keep the zeroed values (stock divergence SD-PRNUM).
+    #[inline(never)]
+    fn init_pcie_p2p_caps(&mut self) {
+        use nv_rs_core::rmapi::client::PcieP2pCaps;
+        self.pcie_p2p.fuse_disabled = false;
+        if self.mem.zero_fb || self.gmc() {
+            return;
+        }
+        let mut p = PcieP2pCaps::r580_request();
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let rc = self.rm_control_with_copyback(c, s, PcieP2pCaps::CMD, &mut p);
+        let answered = match rc {
+            Ok((0, true)) => PcieP2pCaps::from_r580_reply(&p),
+            _ => None,
+        };
+        if let Some(caps) = answered {
+            self.pcie_p2p = caps;
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"PCIe P2P caps: read, write status, RM status, error\0",
+            u64::from(self.pcie_p2p.read),
+            u64::from(self.pcie_p2p.write),
+            u64::from(rc.map(|(st, _)| st).unwrap_or(u32::MAX)),
+            rc.err().map_or(0, |e| e as u64),
+        );
     }
 
     /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown
@@ -7548,6 +7586,7 @@ fn publish_heap_locked(
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
         let bar1_state = (g.dyn_bar1.is_active(), g.mem.bar1_mapped);
+        let pcie_p2p = g.pcie_p2p;
         // R580 g_gpu_nvoc.c: GB20B/C have SDM, GB10B is iGPU only.
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
         let display = g.mem.zero_fb.then(|| {
@@ -7577,6 +7616,7 @@ fn publish_heap_locked(
                 gcx,
                 vbios,
                 bar1_mappable_end,
+                pcie_p2p,
             )
         };
         start_client_heap_scrub(gpu_id, g, base, last);
@@ -8160,6 +8200,53 @@ mod tests {
                         "boot42 {boot42:#x}, bIsMigSupported {mig_supported}"
                     );
                 });
+            });
+        }
+    }
+
+    /// Bring-up asks GSP-RM for the GPU's PCIe P2P statuses once, with R580's 3-byte parameters and the switch flag a
+    /// one-GPU mask has (`[1, 0, 0]`), and keeps the read and write statuses it answers; a refusal or a reply without
+    /// the parameters keeps the zeroed values, and a GSP-RM 615 (GMC) GPU is not asked.
+    #[test]
+    fn bring_up_asks_gsp_rm_for_the_pcie_p2p_statuses() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::client::PcieP2pCaps;
+        let mut answer = [0u8; H + 3];
+        fw::wr32(&mut answer, 8, 0x2080_0ab8).unwrap();
+        answer[H..].copy_from_slice(&[1, 1, 1]);
+        let mut refused = answer;
+        fw::wr32(&mut refused, 12, nv_rs_core::rmapi::status::NOT_SUPPORTED.0).unwrap();
+        let short = [0u8; H];
+        let gsp_rm_1 = PcieP2pCaps { read: 1, write: 1, ..Default::default() };
+        // (GMC, GSP-RM's reply, the statuses kept)
+        for (gmc, reply, expected) in [
+            (false, Some(&answer[..]), gsp_rm_1),
+            (false, Some(&refused[..]), PcieP2pCaps::default()),
+            (false, Some(&short[..]), PcieP2pCaps::default()),
+            (true, None, PcieP2pCaps::default()),
+        ] {
+            let replies: &[(u32, &[u8])] = match reply {
+                Some(r) => &[(function::GSP_RM_CONTROL, r)],
+                None => &[],
+            };
+            crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+                gsp.gmc = gmc;
+                let caps = with_test_control_gpu(0x0007_0ab8, gsp, || {
+                    let g = get(0x0007_0ab8).unwrap();
+                    g.pcie_p2p.fuse_disabled = true;
+                    g.init_pcie_p2p_caps();
+                    g.pcie_p2p
+                });
+                assert_eq!(caps, expected, "gmc {gmc}, reply {:?}", reply.map(<[u8]>::len));
+                if gmc {
+                    assert_eq!(gsp.test_cmdq_writes(), 0, "GSP-RM 615 is not asked");
+                    return;
+                }
+                assert_eq!(gsp.test_cmdq_writes(), 1, "one RPC");
+                let sent = gsp.test_cmdq_payload(0, H + 3);
+                assert_eq!(fw::rd32(&sent, 8).unwrap(), 0x2080_0ab8, "command");
+                assert_eq!(fw::rd32(&sent, 16).unwrap(), 3, "parameter size");
+                assert_eq!(&sent[H..], &[1, 0, 0], "bCommonPciSwitchFound of a one-GPU mask");
             });
         }
     }

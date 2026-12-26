@@ -34,6 +34,101 @@ pub const FORCE_P2P_DEFAULT: u32 = 0x11;
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
+/// `NV0000_P2P_CAPS_STATUS_OK` (`ctrl0000system.h`).
+pub const P2P_STATUS_OK: u8 = 0;
+/// `NV0000_P2P_CAPS_STATUS_GPU_NOT_SUPPORTED`.
+pub const P2P_STATUS_GPU_NOT_SUPPORTED: u8 = 2;
+/// `NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED`.
+pub const P2P_STATUS_NOT_SUPPORTED: u8 = 5;
+/// `NV0000_CTRL_P2P_CAPS_INDEX_TABLE_SIZE`: the entries of `p2pCapsStatus`.
+pub const P2P_CAPS_STATUS_ENTRIES: usize = 9;
+
+/// What the physical RM says of one GPU's own PCIe P2P: `pcieP2PReadCaps`, `pcieP2PWriteCaps`,
+/// `bPcieP2PSkipChipsetCheck` and `bPcieP2PFuseDisabled` of the GPU object, which `_gpuInitPcieP2PCapability`
+/// (620.85.02 `gpu.c:2577-2612`) sets from `NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS` at the end of every state load
+/// (`gpu.c:2911`). The default is the zeroed GPU object, which a failed query leaves (`NV_ASSERT_OR_RETURN_VOID`):
+/// read and write `NV0000_P2P_CAPS_STATUS_OK` (0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcieP2pCaps {
+    pub read: u8,
+    pub write: u8,
+    pub skip_chipset_check: bool,
+    pub fuse_disabled: bool,
+}
+
+impl PcieP2pCaps {
+    /// `NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS`.
+    pub const CMD: u32 = crate::rmapi::ctrl_ext5::CMD_INTERNAL_0AB8;
+    /// `NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS` of R580 GSP-RM (580.178.04 `ctrl2080internal.h:2575-2579`):
+    /// `bCommonPciSwitchFound` (+0, in), `p2pReadCapsStatus` (+1), `p2pWriteCapsStatus` (+2). R620 adds
+    /// `bSkipChipsetCheck` (+3) and `bPcieP2PFuseDisabled` (+4) (620.85.02 `ctrl2080internal.h:2610-2616`, 5 bytes),
+    /// which R580 GSP-RM does not have: they keep their defaults.
+    pub const R580_PARAMS_BYTES: usize = 3;
+
+    /// The R580 request. 620.85.02 sends the zeroed structure, whose `bCommonPciSwitchFound` R620 no longer reads:
+    /// it returns `bSkipChipsetCheck` and leaves the chipset to the kernel side, which skips that check for a mask of
+    /// one GPU (`p2p_caps.c:612-614`). R580 GSP-RM still takes the switch from the kernel side
+    /// (580.178.04 `p2p_caps.c:556-569`), which sends `NV_TRUE` for a mask of one GPU (it starts as `NV_TRUE`,
+    /// `p2p_caps.c:410`, and only a second GPU can clear it), and its handler (the same code is `_nv058012rm` in
+    /// 580.178.04 `nv-kernel.o`, 0x76d90) ORs that byte into the flags it matches its table with (0x76e0a, 0x76e73):
+    /// this asks it for the answer it gives about the GPU on its own, the one R620's kernel side reconciles
+    /// (stock divergence SD-PRNUM).
+    pub const fn r580_request() -> [u8; Self::R580_PARAMS_BYTES] {
+        [1, 0, 0]
+    }
+
+    /// The statuses of an R580 reply that GSP-RM copied back.
+    pub fn from_r580_reply(params: &[u8]) -> Option<Self> {
+        let reply = params.get(..Self::R580_PARAMS_BYTES)?;
+        Some(Self {
+            read: reply[1],
+            write: reply[2],
+            skip_chipset_check: false,
+            fuse_disabled: false,
+        })
+    }
+
+    /// The read and write statuses `_kp2pCapsGetStatusOverPcie` (620.85.02 `p2p_caps.c:600-649`) gives a mask of this
+    /// GPU alone, with no `ForceP2P` override: the system statuses start OK, a single GPU has its common switch so
+    /// the chipset is not checked, and a status of the GPU that is not OK wins over KernelBif's (`kbif_disabled`:
+    /// `PDB_PROP_KBIF_P2P_READS_DISABLED` and `_WRITES_DISABLED`, which give `GPU_NOT_SUPPORTED`).
+    pub fn loopback_statuses(self, kbif_disabled: bool) -> (u8, u8) {
+        let kbif = if kbif_disabled {
+            P2P_STATUS_GPU_NOT_SUPPORTED
+        } else {
+            P2P_STATUS_OK
+        };
+        let pick = |gpu: u8| if gpu == P2P_STATUS_OK { kbif } else { gpu };
+        (pick(self.read), pick(self.write))
+    }
+}
+
+/// `p2pCaps` and `p2pCapsStatus` of `CliGetSystemP2pCaps` (620.85.02 `client_resource.c:333-640`) for one GPU
+/// without NVLink, from the PCIe `read` and `write` statuses of [`PcieP2pCaps::loopback_statuses`]. When neither is
+/// OK, `p2pGetCapsStatus` (`p2p_caps.c:960-984`) finds no connectivity: no caps, and every status NOT_SUPPORTED but
+/// the two. Otherwise it is mailbox PCIe (BAR1 P2P is not offered for a GPU with itself before Hopper,
+/// `kbusIsPcieBar1P2PMappingSupported`): READS and WRITES for each OK status, PCI, PROP and LOOPBACK, and the PCI, PROP
+/// and LOOPBACK statuses OK. Atomics stay NOT_SUPPORTED.
+pub const fn pcie_loopback(read: u8, write: u8) -> (u32, [u8; P2P_CAPS_STATUS_ENTRIES]) {
+    let mut status = [P2P_STATUS_NOT_SUPPORTED; P2P_CAPS_STATUS_ENTRIES];
+    status[0] = read;
+    status[1] = write;
+    if read != P2P_STATUS_OK && write != P2P_STATUS_OK {
+        return (0, status);
+    }
+    // PROP (4), LOOPBACK (5) and PCI (6) of `NV0000_CTRL_P2P_CAPS_INDEX_*`
+    status[4] = P2P_STATUS_OK;
+    status[5] = P2P_STATUS_OK;
+    status[6] = P2P_STATUS_OK;
+    let mut caps = 0x4 | 0x20 | 0x40; // PROP | LOOPBACK | PCI
+    if write == P2P_STATUS_OK {
+        caps |= 0x1; // WRITES
+    }
+    if read == P2P_STATUS_OK {
+        caps |= 0x2; // READS
+    }
+    (caps, status)
+}
 
 pub const CMD_BUILD_VERSION: u32 = 0x101;
 pub const CMD_SYSTEM_CPU_INFO: u32 = 0x102;
@@ -787,6 +882,11 @@ pub trait SystemView {
     fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
         false
     }
+    /// What the physical RM reported of the GPU's own PCIe P2P ([`PcieP2pCaps`]); the zeroed GPU object's values for a
+    /// GPU that has not asked (every GPU nvdriver runs itself, and a GA10x one whose query failed).
+    fn pcie_p2p_caps(&self, _gpu_id: u32) -> PcieP2pCaps {
+        PcieP2pCaps::default()
+    }
     /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
     /// and neither peer sits behind a translating IOMMU).
     fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
@@ -1104,10 +1204,17 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     put(params, 0x88, 0);
     put(params, 0x8c, 0);
     if gpu_count == 1 {
-        // Observed on stock Tesla V100 (`0000:1a:00.0`): caps=0x67, status[2,3,7,8]=5.
-        put(params, 0x84, 0x67);
-        const SINGLE_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 0, 0, 5, 5, 0, 0, 0];
-        crate::le::idx::copy(&mut params[0x90..0x9c], &SINGLE_STATUS);
+        // One GPU over PCIe ([`pcie_loopback`]): with the statuses OK, caps 0x67 and status[2,3,7,8] = 5, as observed on
+        // stock Tesla V100 (`0000:1a:00.0`). The statuses are those the GPU's physical RM reported (GA10x GSP-RM). Unlike
+        // the 0x13a self entry, the KernelBif statuses of a chip without the P2P mailbox are not taken in here: this
+        // answer has always been 0x67 on such a chip and has not been compared with stock there.
+        let (read, write) = system
+            .pcie_p2p_caps(get(params, 0))
+            .loopback_statuses(false);
+        let (caps, status) = pcie_loopback(read, write);
+        put(params, 0x84, caps);
+        crate::le::idx::copy(&mut params[0x90..0x90 + P2P_CAPS_STATUS_ENTRIES], &status);
+        crate::le::idx::zero(&mut params[0x90 + P2P_CAPS_STATUS_ENTRIES..0x9c]);
     } else {
         let mut all_nvlink = true;
         let mut all_p2p_allowed = true;
@@ -1568,9 +1675,10 @@ pub fn nvd_timestamp(params: &mut [u8], mut cpu_clock: impl FnMut(u8) -> Option<
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100), and 0 on a
+/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps ([`pcie_loopback`], `0x67` on GV100), and 0 on a
 /// chip without the P2P mailbox: there stock's KernelBif turns P2P reads and writes off
-/// (`_nv005789rm`), and `_nv049874rm` then gives no caps.
+/// (`_nv005789rm`), and `_nv049874rm` then gives no caps. They are 0 too when the GPU's physical RM reported neither
+/// reads nor writes ([`SystemView::pcie_p2p_caps`]; GSP-RM does so for a GA10x GeForce).
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
     if params.len() < 1352 {
         return status::INVALID_PARAM_STRUCT;
@@ -1609,12 +1717,10 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             };
             let idx = a * 8 + b;
             if id_a == id_b {
-                let loopback = if system.lacks_p2p_mailbox(id_a) {
-                    0
-                } else {
-                    0x67
-                };
-                put(params, 72 + 4 * idx, loopback);
+                let (read, write) = system
+                    .pcie_p2p_caps(id_a)
+                    .loopback_statuses(system.lacks_p2p_mailbox(id_a));
+                put(params, 72 + 4 * idx, pcie_loopback(read, write).0);
             } else {
                 let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
                     system.nvlink_link_mask(id_a, id_b)
@@ -2728,6 +2834,134 @@ pub(crate) mod tests {
             status::OK
         );
         assert_eq!(get(&buf, 0x84), 0x1b);
+    }
+
+    /// R580's `NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS`: 3 bytes, the switch flag of a one-GPU mask in, the read
+    /// and write statuses at +1 and +2; R620's two flags are not in it.
+    #[test]
+    fn r580_pcie_p2p_caps_reply_decodes_read_and_write() {
+        assert_eq!(PcieP2pCaps::CMD, 0x2080_0ab8);
+        assert_eq!(PcieP2pCaps::r580_request(), [1, 0, 0]);
+        let caps = PcieP2pCaps::from_r580_reply(&[1, 1, 2]).unwrap();
+        assert_eq!(
+            caps,
+            PcieP2pCaps {
+                read: 1,
+                write: 2,
+                skip_chipset_check: false,
+                fuse_disabled: false
+            }
+        );
+        assert_eq!(PcieP2pCaps::from_r580_reply(&[1, 0]), None);
+        assert_eq!(
+            PcieP2pCaps::default(),
+            PcieP2pCaps::from_r580_reply(&[0; 3]).unwrap()
+        );
+    }
+
+    /// `_kp2pCapsGetStatusOverPcie` for one GPU: a GPU status that is not OK wins, KernelBif's only replaces an OK one.
+    #[test]
+    fn loopback_statuses_reconcile_the_gpu_and_kernel_bif() {
+        let ok = PcieP2pCaps::default();
+        let geforce = PcieP2pCaps {
+            read: 1,
+            write: 1,
+            ..ok
+        };
+        assert_eq!(ok.loopback_statuses(false), (0, 0));
+        assert_eq!(ok.loopback_statuses(true), (2, 2));
+        assert_eq!(geforce.loopback_statuses(false), (1, 1));
+        assert_eq!(geforce.loopback_statuses(true), (1, 1));
+        let read_only = PcieP2pCaps { write: 1, ..ok };
+        assert_eq!(read_only.loopback_statuses(false), (0, 1));
+    }
+
+    /// `CliGetSystemP2pCaps` of one GPU over PCIe: no connectivity without an OK status, mailbox PCIe with one.
+    #[test]
+    fn pcie_loopback_caps_follow_the_statuses() {
+        assert_eq!(pcie_loopback(0, 0), (0x67, [0, 0, 5, 5, 0, 0, 0, 5, 5]));
+        assert_eq!(pcie_loopback(1, 1), (0, [1, 1, 5, 5, 5, 5, 5, 5, 5]));
+        assert_eq!(pcie_loopback(2, 2), (0, [2, 2, 5, 5, 5, 5, 5, 5, 5]));
+        assert_eq!(pcie_loopback(0, 1), (0x66, [0, 1, 5, 5, 0, 0, 0, 5, 5]));
+        assert_eq!(pcie_loopback(1, 0), (0x65, [1, 0, 5, 5, 0, 0, 0, 5, 5]));
+    }
+
+    /// The self entries of 0x13a and the one-GPU answer of 0x127 follow the statuses the GPU's physical RM reported:
+    /// a GA10x GeForce, whose GSP-RM says neither reads nor writes (status 1), has none, as stock 620.85.02 answers on
+    /// an RTX 3090 [O]; a GPU that reported OK, or never asked, keeps 0x67. Pairs are answered as before.
+    #[test]
+    fn p2p_self_caps_follow_the_gsp_rm_statuses() {
+        struct Gsp(PcieP2pCaps);
+        impl SystemView for Gsp {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                [0x0100, 0x0200].get(index).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: index as u32,
+                    device_instance: index as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn pcie_p2p_caps(&self, gpu_id: u32) -> PcieP2pCaps {
+                // only the first GPU reported
+                if gpu_id == 0x0100 {
+                    self.0
+                } else {
+                    PcieP2pCaps::default()
+                }
+            }
+        }
+        let geforce = Gsp(PcieP2pCaps {
+            read: 1,
+            write: 1,
+            ..PcieP2pCaps::default()
+        });
+        let ok = Gsp(PcieP2pCaps::default());
+
+        // 0x13a reflexive, one GPU: the RTX 3090 request (grpACount 1, grpBCount 0)
+        for (system, self_caps) in [(&geforce, 0), (&ok, 0x67)] {
+            let mut mat = [0xa5u8; 1352];
+            put(&mut mat, 0, 1);
+            put(&mut mat, 4, 0);
+            put(&mut mat, 8, 0x0100);
+            assert_eq!(p2p_caps_matrix(system, &mut mat), status::OK);
+            assert_eq!(get(&mat, 0x48), self_caps);
+            assert!(mat[0x4c..1352].iter().all(|&b| b == 0));
+        }
+        // both GPUs: only the self entry of the one that reported changes; the pair keeps the force_p2p answer
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&geforce, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0);
+        assert_eq!(get(&mat, 72 + 4), 0x47);
+        assert_eq!(get(&mat, 72 + 4 * 8), 0x47);
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+
+        // 0x127, one GPU and the same GPU twice
+        for twice in [false, true] {
+            let mut buf = [0xa5u8; 176];
+            put(&mut buf, 0, 0x0100);
+            put(&mut buf, 4, 0x0100);
+            put(&mut buf, 0x80, if twice { 2 } else { 1 });
+            assert_eq!(p2p_get_caps_v2(&geforce, &mut buf), status::OK);
+            assert_eq!(get(&buf, 0x84), 0);
+            assert_eq!((get(&buf, 0x88), get(&buf, 0x8c)), (0, 0));
+            assert_eq!(&buf[0x90..0x9c], &[1, 1, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0]);
+            assert_eq!(p2p_get_caps_v2(&ok, &mut buf), status::OK);
+            assert_eq!(get(&buf, 0x84), 0x67);
+            assert_eq!(&buf[0x90..0x9c], &[0, 0, 5, 5, 0, 0, 0, 5, 5, 0, 0, 0]);
+        }
     }
 
     /// `CliGetSystemP2pCaps` (580.178.04 `client_resource.c:391-428`): `gpuCount * gpuCount` words of each table, the

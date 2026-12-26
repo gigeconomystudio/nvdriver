@@ -4513,6 +4513,29 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`bif_get_data_r620_on_580`).
 - **Status:** open.
 
+### SD-PRNUM: the PCIe P2P statuses of a GPU on 580 GSP-RM are asked for with R580's parameters and a common switch
+- **Stock:** 620.85.02 `_gpuInitPcieP2PCapability` (`gpu.c:2577-2612`, the last step of `gpuStateLoad`, `gpu.c:2911`)
+  sends `NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS` (`0x20800ab8`) to its own GSP-RM with the zeroed 5-byte R620
+  parameters and keeps `p2pReadCapsStatus`, `p2pWriteCapsStatus`, `bSkipChipsetCheck` and `bPcieP2PFuseDisabled`.
+  `_kp2pCapsGetStatusOverPcie` (`p2p_caps.c:600-649`) then does the chipset check itself unless `bSkipChipsetCheck`.
+  580.178.04 instead sends the 3-byte R580 parameters at every P2P caps query, with the common-switch result of the
+  queried GPUs as input (`p2p_caps.c:556-569`; `NV_TRUE` for one GPU), and its handler (`_nv058012rm`, `nv-kernel.o`
+  0x76d90) applies the chipset table itself.
+- **nvdriver:** on the 580 firmware (`ga10x_gsp=1`) the GA10x route asks once at bring-up, as 620.85.02 does, in the
+  R580 layout with `bCommonPciSwitchFound = 1` (`PcieP2pCaps::r580_request`), and keeps the read and write statuses;
+  `bSkipChipsetCheck` and `bPcieP2PFuseDisabled` do not exist in R580 and stay false. GSP-RM 615 (GMC) is not asked.
+  The statuses decide the P2P caps of a GPU with itself (0x13a self entry, 0x127 and 0x12b for one GPU).
+- **Why:** 580 GSP-RM takes only its own layout. With the switch flag set it answers about the GPU alone (the brand,
+  fuse and passthrough entries of its table come before the switch entry), which is what R620's kernel side reconciles
+  for one GPU, for which it skips the chipset check; with the flag clear R580 would apply its chipset table to a
+  single GPU, which neither stock release does.
+- **Stock's likely reason:** 620 moved the chipset check to the kernel side, which reads the PCIe topology itself.
+- **Suspect it when:** on 580 GSP-RM, a non-GeForce GPU with itself gets P2P caps that stock 620.85.02 does not give
+  (or the reverse), or a GPU whose R620 GSP-RM would report the P2P fuse or the chipset skip behaves differently.
+- **Code:** `src/nvidia/kernel/ga10x.rs` (`init_pcie_p2p_caps`), `src/nvidia/src/rmapi/client.rs` (`PcieP2pCaps`,
+  comment `stock divergence SD-PRNUM`).
+- **Status:** open.
+
 ### SD-194: `MSENC_GET_CAPS_V2` of a GV100 is refused while one of its inputs is not read
 
 - **Stock:** `_nv046437rm` builds the 5 capability bytes of each NVENC engine from fuse id `0xff000026` and from the
