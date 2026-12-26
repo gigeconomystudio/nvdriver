@@ -4609,6 +4609,14 @@ impl Ga10xGpu {
     ///   logged, nothing kept (stock divergence SD-270).
     /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
     ///   (stock divergence SD-271).
+    /// Whether GSP-RM has left any request unanswered (or there is no transport): an opt-in NVLink request is then
+    /// not sent ([`Self::nvlink_boot_budget_spent`], [`Self::nvlink_status`]).
+    fn nvlink_query_budget_spent(&self) -> bool {
+        // SAFETY: `gsp` is checked non-null first and points to this GPU's transport, owned by `self`; this is a
+        // plain read of one field.
+        self.gsp.is_null() || unsafe { (*self.gsp).rpc_timeouts() } != 0
+    }
+
     #[inline(never)]
     /// Whether the opt-in NVLink boot step (`ga10x_nvlink=probe` or `status`) must be skipped. It shares boot's GSP-RM
     /// transport, whose third unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first
@@ -4711,8 +4719,13 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=status`: GSP-RM's `GET_LINK_AND_CLOCK_INFO` (`0x20800a93`) for the links `GET_NVLINK_STATUS`
     /// reports, on GSP-RM's internal client as stock sends it (`common_nvlinkapi.c` 580.178.04 :922-934), and the
     /// caller's block answered from it ([`nvlink_gsp_ctrl::encode_status`]). `Err` is the status to answer with:
-    /// GSP-RM's refusal, `INVALID_STATE` for a lost reply.
+    /// GSP-RM's refusal, `INVALID_STATE` for a lost reply. Once GSP-RM has left any request unanswered nothing is
+    /// sent and the answer is that of a lost reply: as with the boot step ([`Self::nvlink_boot_budget_spent`]), an
+    /// opt-in NVLink query is never the request that gives GSP-RM up (`rpc_timed_out`). Not logged: STATUS is polled.
     pub(crate) fn nvlink_status(&mut self, params: &mut [u8]) -> Result<(), u32> {
+        if self.nvlink_query_budget_spent() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE.0);
+        }
         let state = self.nvlink;
         let links = nvlink_gsp_ctrl::status_links(&state);
         let (client, subdevice, gpu_id) = (self.mem.info.client, self.mem.info.subdevice, self.gpu_id);
@@ -8757,6 +8770,27 @@ mod tests {
             });
             assert_eq!(report, None, "{value:?} {counted}");
             assert_eq!(writes, 0, "{value:?} {counted}");
+        }
+    }
+
+    /// `GET_NVLINK_STATUS` under `ga10x_nvlink=status` once GSP-RM has left a request unanswered: nothing is sent and
+    /// the answer is that of a lost reply, so a polled STATUS query cannot add the request that gives GSP-RM up.
+    #[test]
+    fn nvlink_status_sends_nothing_once_a_request_went_unanswered() {
+        let _param = NvlinkParam::set(c"status");
+        for counted in [1u8, 2] {
+            let (st, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                gsp.set_rpc_timeouts_for_test(counted);
+                let st = crate::ga10x::with_test_control_gpu(0x0007_0205, &mut *gsp, || {
+                    let g = crate::ga10x::get(0x0007_0205).unwrap();
+                    g.test_set_ga102();
+                    let mut params = std::vec![0u8; 27_704];
+                    g.nvlink_status(&mut params)
+                });
+                (st, gsp.test_cmdq_writes())
+            });
+            assert_eq!(st, Err(nv_rs_core::rmapi::status::INVALID_STATE.0), "{counted}");
+            assert_eq!(writes, 0, "{counted}");
         }
     }
 
