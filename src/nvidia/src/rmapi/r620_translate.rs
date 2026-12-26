@@ -303,10 +303,6 @@ pub const SIZE_620_PERF_A0F1: usize = 9_216;
 pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
 pub const SIZE_580_THERMAL_CHANNEL_INFO: usize = 1_456;
 pub const SIZE_610_THERMAL_CHANNEL_INFO: usize = 15_352;
-/// 620.85.02: a `0x34` header and 255 entries of `0x44` B, `0x34 + 255*0x44 = 17,392` (`libnvidia-ml.so.620.85.02`
-/// clears and sends `0x43f0` B, 0xc1f7f..0xc1fa9 and 0xeaf60/0xeb063). Not a plain extension of the 580 entries:
-/// see [`thermal_channel_info_r620_status`].
-pub const SIZE_620_THERMAL_CHANNEL_INFO: usize = 17_392;
 const THERMAL_CHANNEL_HDR_580: usize = 0x30;
 const THERMAL_CHANNEL_HDR_610: usize = 0x34;
 const THERMAL_CHANNEL_COUNT: usize = 32;
@@ -447,31 +443,6 @@ pub fn zbc_table_size_reply_r620(params: &mut [u8]) {
 pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool {
     (cmd == CMD_FB_GET_REMAPPED_BANKS && caller_size == SIZE_620_FB_REMAPPED_BANKS)
         || (cmd == CMD_PERF_A0F1 && caller_size == SIZE_620_PERF_A0F1)
-}
-
-/// The status an R620-sized `NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO` (`0x2080_853a`, 17,392 B) is answered with,
-/// without a GSP-RM control; `None` for any other control or size. `ga102_on_580` is a GA102 booted on the 580
-/// firmware.
-///
-/// - GA102 on the 580 firmware: NOT_SUPPORTED (stock divergence SD-284). Stock 620.85.02 answers OK on an RTX 3090,
-///   with a channel table whose GPU channel (`+0x25`) lacks the readable bit (`0x40` of entry `+0x21`) and no channel
-///   both readable and of the memory type (3). `libnvidia-ml.so.620.85.02` then reports NOT_SUPPORTED for the GPU and
-///   memory maximum temperatures without sending `0x2080_853b` (0xc20e0..0xc210a; 0xeb135..0xeb162). Its two readers of
-///   this control map an RM status through the same table, NOT_SUPPORTED to NVML_ERROR_NOT_SUPPORTED
-///   (`0x1cc400`/`0x1ef400`, called at 0xc2037 and 0xeb393), so nvidia-smi shows the same N/A. 580 GSP-RM's reply on
-///   the same card is not a prefix of 620's: entry `+0x22` moves to `+0x21`, the fields from `+0x24` one byte later,
-///   seven channels' type turns 0xff and the header gains a byte at `+0x29` (1 where 580 has 0).
-/// - any other GPU: INVALID_ARGUMENT, the 580 table's size refusal this request had before the size was accepted;
-///   620's answer there is not recorded.
-pub fn thermal_channel_info_r620_status(cmd: u32, len: usize, ga102_on_580: bool) -> Option<u32> {
-    if cmd != CMD_THERMAL_CHANNEL_GET_INFO || len != SIZE_620_THERMAL_CHANNEL_INFO {
-        return None;
-    }
-    Some(if ga102_on_580 {
-        status::NOT_SUPPORTED.0
-    } else {
-        status::INVALID_ARGUMENT.0
-    })
 }
 
 pub const SIZE_580_NVLINK_STATUS: usize = 13_344;
@@ -3031,38 +3002,6 @@ mod tests {
         assert_eq!(rd32(&r620, 0xcc + 0x0c), 5_001_000);
     }
 
-    /// R620's THERMAL_CHANNEL_GET_INFO size is answered without GSP-RM: NOT_SUPPORTED on GA102 (SD-284), the old
-    /// INVALID_ARGUMENT elsewhere; other sizes and commands are not this rule's.
-    #[test]
-    fn thermal_channel_info_r620_status_by_arch() {
-        let info = CMD_THERMAL_CHANNEL_GET_INFO;
-        assert_eq!(SIZE_620_THERMAL_CHANNEL_INFO, 0x34 + 255 * 0x44);
-        assert_eq!(
-            thermal_channel_info_r620_status(info, SIZE_620_THERMAL_CHANNEL_INFO, true),
-            Some(status::NOT_SUPPORTED.0)
-        );
-        assert_eq!(
-            thermal_channel_info_r620_status(info, SIZE_620_THERMAL_CHANNEL_INFO, false),
-            Some(status::INVALID_ARGUMENT.0)
-        );
-        for len in [
-            SIZE_580_THERMAL_CHANNEL_INFO,
-            SIZE_610_THERMAL_CHANNEL_INFO,
-            17_391,
-        ] {
-            assert_eq!(
-                thermal_channel_info_r620_status(info, len, true),
-                None,
-                "{len}"
-            );
-        }
-        assert_eq!(
-            thermal_channel_info_r620_status(0x2080_853b, SIZE_620_THERMAL_CHANNEL_INFO, true),
-            None
-        );
-        // not forwarded: no 580 size for it
-        assert_eq!(target_580_size(info, SIZE_620_THERMAL_CHANNEL_INFO), None);
-    }
 
     #[test]
     fn pmgr_pwr_monitor_info_translates_between_r580_and_r620() {
