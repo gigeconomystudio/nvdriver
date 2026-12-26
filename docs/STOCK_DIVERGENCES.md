@@ -1683,7 +1683,8 @@ a new entry starts at SD-26.
 - **Why:** NVML and `nvidia-smi nvlink` read CAPS bit SUPPORTED and STATUS; GSP-RM's zero answers make them report "Device
   does not have or support Nvlink" where stock reports four inactive links. The SYNC control writes GSP-RM state and
   belongs to StateLoad, which `stateload` and `train` send after this discovery (SD-303); with them CAPS and STATUS
-  are answered from StateLoad's masks instead.
+  are answered from StateLoad's masks instead, and with `train` from the bridge masks the library's filter keeps
+  (SD-304).
 - **Stock's likely reason:** the SYNC carries the VBIOS and hypervisor link disables to the CPU side; the core-library
   discovery is what finds a bridge's far end.
 - **Suspect it when:** a GA102 board without NVLink fingers (RTX 3080, 3080 Ti) or a VM with links disabled by the
@@ -1767,7 +1768,9 @@ a new entry starts at SD-26.
   link to it is disconnected again (:973-986), its links and device unregistered, every other GPU's mask to it set to
   0 (`UPDATE_PEER_LINK_MASK` `0x20800a7d`, `kernel_nvlinkcorelib.c` :515-568), which returns at a failed RPC and
   leaves the device registered. The library runs lazily: `GET_NVLINK_STATUS` runs discovery and the bridge filter's
-  SYNC (`common_nvlinkapi.c` :862-890); the CE caps controls `0x20802a01`/`0x20802a03` (`kceGetDeviceCaps_IMPL`,
+  SYNC (`common_nvlinkapi.c` :862-890); `GET_NVLINK_CAPS` runs the bridge filter's SYNC (:271), whose bridged and
+  connected masks from each link's receiver detect stay in KernelNvlink for both and give CAPS its `SLI_BRIDGE`
+  (`kernel_nvlink_tu102.c` :45-100, `common_nvlinkapi.c` :116-118); the CE caps controls `0x20802a01`/`0x20802a03` (`kceGetDeviceCaps_IMPL`,
   `kernel_ce.c` :528-538) and `0x20802a0a` (`kernel_ce_shared.c` :297-308) run discovery; the NV0000 P2P caps
   controls (`0x127`, `0x12b`, `0x13a`) run `_gpumgrGetP2PCapsStatusOverNvLink` (`p2p_caps.c` :170-260): discovery,
   pairing and training of the first GPU's links to each other one, and report NVLink P2P in their answer. Each new
@@ -1793,7 +1796,8 @@ a new entry starts at SD-26.
   teardown was skipped, take the GPU out (nothing is sent to it; peers get their link and mask updates) and the device
   is unregistered even when a peer refused its mask update. The triggers are stock's (STATUS answers with a failed
   discovery other than `NOT_READY`, with no link while discovery is `NOT_READY`, and otherwise from the library: the
-  filtered bridge masks and each link's receiver-detect lanes, SID and far end; CE caps ignore its status); the P2P
+  filtered bridge masks and each link's receiver-detect lanes, SID and far end; CAPS runs the bridge filter and
+  answers from the filtered masks, which the library keeps for CAPS and STATUS; CE caps ignore its status); the P2P
   caps answer is nvdriver's own, which does not report NVLink P2P yet. After each successful `UPDATE_CURRENT_CONFIG`
   the CE remap is sent with stock's controls, order, sizes and map (`nvlink_ce.rs`, `top_level_update`), but: no
   remap is sent at the GA102's boot (only GA100's boot sends one, `ce_pce_lce_update`), so the first map cached is the
@@ -1818,8 +1822,9 @@ a new entry starts at SD-26.
   status or a map without LCE 4 on the hub PCEs; copy-engine counts differ from stock's after a bridge connects; GSP-RM
   errors after `UPDATE_CURRENT_CONFIG`; a GPU unbound while its peer stays shows the peer's mask still set.
 - **Code:** `src/nvidia/kernel/ga10x.rs` (`nvlink_library`, `nvlink_library_sync`, `nvlink_leave`, comments `stock
-  divergence SD-304`), `src/nvidia/kernel/gsp_route.rs` (P2P caps, CE caps and STATUS triggers),
-  `src/nvidia/src/gpu/nvlink_core.rs` (`update_current_config`, `remove_gpu`, `Device::ce_max`),
+  divergence SD-304`), `src/nvidia/kernel/gsp_route.rs` (P2P caps, CE caps, CAPS and STATUS triggers),
+  `src/nvidia/src/gpu/nvlink_core.rs` (`update_current_config`, `get_nvlink_caps`, `remove_gpu`,
+  `Device::ce_max`),
   `src/nvidia/src/gpu/nvlink_ce.rs` (`top_level_update`, `HubMasks::decode`, `get_mappings`).
 - **Status:** open (opt-in, default off). The CE remap is offline only (synthetic GSP-RM answers); not run on
   hardware.
