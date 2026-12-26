@@ -2979,6 +2979,16 @@ fn gpu_engines_v2_cached(
     })
 }
 
+/// [`fw::route_control_copyback`] for an answer taken in a scratch block, except that a successful reply that copied
+/// no parameters back is `ST_INVALID_STATE`, as [`require_copyback`] has it: the scratch block holds no answer to
+/// give, and `NOT_SUPPORTED` would not reach the native handler either (`route_control_reply` keeps it as a status).
+fn scratch_copyback(r: Result<(u32, bool), (i32, bool)>, len: usize) -> Option<Result<bool, u32>> {
+    if len != 0 && r == Ok((0, false)) {
+        return Some(Err(ST_INVALID_STATE));
+    }
+    fw::route_control_copyback(r, len)
+}
+
 /// `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` (`0x2080_0170`, 340 B: `engineCount`, `engineList[84]`) for a client:
 /// `subdeviceCtrlCmdGpuGetEnginesV2_IMPL` (flags 0x10109, CPU-RM; 620.85.02 `subdevice_ctrl_gpu_kernel.c:1461-1580`,
 /// `kmigmgrFilterEngineList` `kernel_mig_manager.c:3766-3826`, `gpuGetNv2080EngineTypeList` `gpu_engine_type.c:198-212`)
@@ -2990,7 +3000,7 @@ fn gpu_engines_v2_cached(
 fn gpu_engines_v2_gsp(g: &mut Ga10xGpu, client: u32, object: u32, params: &mut [u8]) -> Option<u32> {
     let v2 = scratch(params.len());
     let r = gpu_engines_v2_cached(g, client, object, v2);
-    if let Err(st) = fw::route_control_copyback(r, v2.len())? {
+    if let Err(st) = scratch_copyback(r, v2.len())? {
         return Some(st);
     }
     let listed = 4 + 4 * (rd(v2, 0) as usize).min((params.len() - 4) / 4);
@@ -3015,7 +3025,7 @@ fn virtualization_mode_gsp(
 ) -> Option<u32> {
     let reply = scratch(params.len());
     let r = whole_answer_cached(g, 0x0080, client, object, 0x0080_0289, reply, |_, _| {});
-    if let Err(st) = fw::route_control_copyback(r, reply.len())? {
+    if let Err(st) = scratch_copyback(r, reply.len())? {
         return Some(st);
     }
     nv_rs_core::rmapi::gpu::put_virtualization_mode(params, rd(reply, 0), grid_supported);
@@ -16214,6 +16224,16 @@ mod tests {
     }
 
     #[test]
+    fn scratch_copyback_rejects_a_short_successful_reply() {
+        assert_eq!(scratch_copyback(Ok((0, false)), 340), Some(Err(ST_INVALID_STATE)));
+        assert_eq!(scratch_copyback(Ok((0, true)), 340), Some(Ok(true)));
+        // a control without parameters needs only the reply header
+        assert_eq!(scratch_copyback(Ok((0, false)), 0), Some(Ok(false)));
+        assert_eq!(scratch_copyback(Ok((ST_NOT_SUPPORTED, false)), 340), None);
+        assert_eq!(scratch_copyback(Ok((ST_INVALID_ARGUMENT, false)), 340), Some(Err(ST_INVALID_ARGUMENT)));
+    }
+
+    #[test]
     fn require_copyback_rejects_short_zero_status_reply() {
         assert_eq!(require_copyback(Ok((0, true))), Ok(0));
         assert_eq!(require_copyback(Ok((0, false))), Ok(ST_INVALID_STATE));
@@ -18841,14 +18861,16 @@ mod tests {
         });
     }
 
-    /// The replies GSP-RM can give to the two controls: a refusal and a reply without the parameters are the caller's
-    /// status, "not supported" goes to the native handler, and none of them reaches the caller's block or is kept.
+    /// The replies GSP-RM can give to the two controls: a refusal is the caller's status, a successful reply without
+    /// the parameters is `ST_INVALID_STATE` (as `require_copyback` had it before), "not supported" goes to the native
+    /// handler, and none of them reaches the caller's block or is kept.
     #[test]
     fn uncached_engines_and_virtualization_mode_keep_the_fallback_of_the_route() {
         const GPU: u32 = 1;
         const HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
         let not_supported = nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
         let busy = nv_rs_core::rmapi::status::BUSY_RETRY.0;
+        let invalid_state = ST_INVALID_STATE;
         let control = fw::function::GSP_RM_CONTROL;
         let reply = |st: u32, mode: u32| {
             let mut b = [0x5au8; HDR + 8];
@@ -18869,12 +18891,12 @@ mod tests {
         crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
             ga10x::with_test_control_gpu(GPU, gsp, || {
                 let g = ga10x::get(GPU).unwrap();
-                for expected in [Some(busy), None, Some(not_supported)] {
+                for expected in [Some(busy), None, Some(invalid_state)] {
                     let mut params = [0xa5u8; 340];
                     assert_eq!(gpu_engines_v2_gsp(g, 2, 3, &mut params), expected);
                     assert_eq!(params, [0xa5; 340]);
                 }
-                for expected in [Some(busy), None, Some(not_supported)] {
+                for expected in [Some(busy), None, Some(invalid_state)] {
                     let mut params = [0xa5u8; 8];
                     assert_eq!(virtualization_mode_gsp(g, 2, 3, false, &mut params), expected);
                     assert_eq!(params, [0xa5; 8]);
