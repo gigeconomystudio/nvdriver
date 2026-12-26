@@ -1,6 +1,6 @@
 //! NVLink peer IDs for GA10x GPUs on GSP-RM: the per-GPU peer-ID table stock's CPU-RM keeps in `KernelBus`, the
 //! internal controls that set an NVLink peer up and take it down, and the two sequences stock runs when an NV50_P2P
-//! (`0x503b`) object over NVLink is constructed and destroyed (S9 of the NVLink plan, `S9-peerid.md`).
+//! (`0x503b`) object over NVLink is constructed and destroyed.
 //!
 //! Stock is open source for all of it (A = open-gpu-kernel-modules 580.178.04, B = 620.85.02; paths under
 //! `src/nvidia/src/kernel/gpu/`, line numbers A's with B's function start where it moved). GA102 binds
@@ -15,7 +15,7 @@
 //! `knvlinkRemoveMapping_GA100` (`nvlink/arch/ampere/kernel_nvlink_ga100.c` A :128, B :128). B differs from A in
 //! these only by keeping link masks as bit vectors (`PRE_SETUP_NVLINK_PEER` grew to 40 B, [`pre_setup_bytes`]).
 //!
-//! The peer-ID rules ([`PeerTable`]; `S9-peerid.md` §1.4):
+//! The peer-ID rules ([`PeerTable`]):
 //! - each GPU has one space of 8 IDs (`P2P_MAX_NUM_PEERS`, `generated/g_kern_bus_nvoc.h` A :162 / B :169) shared by
 //!   PCIe-mailbox and NVLink peers: `busPeer[id].refCount` counts PCIe mappings, `busPeer[id].bReserved` marks an
 //!   NVLink one, and a free ID has neither;
@@ -29,7 +29,7 @@
 //! 1. One [`PeerTable`] per GPU; the slot index is that GPU's peer ID, for both kinds. #1367's PCIe-mailbox path
 //!    takes a slot with [`pcie_create_mapping`] (refcount) and gives it back with [`pcie_remove_mapping`]; the NVLink
 //!    path only through [`setup_peer_mapping`] and [`remove_peer_mapping`] (reserved). Neither path picks an ID on
-//!    its own (a "first slot with no remote" scan would hand an NVLink ID to a mailbox, `S9-peerid.md` §3.3 item 2).
+//!    its own (a "first slot with no remote" scan would hand an NVLink ID, which has no PCIe remote, to a mailbox).
 //! 2. Remote GPUs are named by GPU instance (`gpuGetInstance`, the core library's `Device::instance`, below
 //!    [`MAX_INSTANCES`]), not by RM GPU ID; the kernel maps its GPU IDs to instances.
 //! 3. The reader of a pair's ID is [`PeerTable::peer_id`]: NVLink first, then PCIe, as stock's caps and PTE paths
@@ -42,9 +42,8 @@
 //!    [`PeerTable::clear`], not by assigning a new one, which would be a `memset` call.
 //!
 //! Not here: loopback (stock gives peer 0, or `RMP2PPeerId`'s, to a GPU's NVLink to itself), EGM peers (`bEgmPeer`
-//! is always 0, `S9-peerid.md` §0), NVSwitch (peer 0 for all), forced NVLink configurations (the static
-//! `peerNumberTable_GM107`), SPA mappings (counted twice), explicitly requested peer IDs (CUDA and UVM send none,
-//! §3.3 item 7), vGPU offload, and the PCIe mailbox's own controls (#1367's).
+//! is always 0 on GA102), NVSwitch (peer 0 for all), forced NVLink configurations (the static
+//! `peerNumberTable_GM107`), SPA mappings (counted twice), explicitly requested peer IDs (CUDA and UVM send none), vGPU offload, and the PCIe mailbox's own controls (#1367's).
 
 use super::nvlink_core::{CoreLib, CoreTransport, MAX_INSTANCES};
 use super::nvlink_gsp::{self as gsp, Layout, LinkMask};
@@ -697,7 +696,7 @@ fn remove_one<T: CoreTransport, F: FnMut(usize)>(
 /// `NV_ERR_INVALID_STATE` unless both are library devices and both tables map the IDs to each other (A :682-686); [`remove_one`] on `d0`, then on
 /// `d1` (`NV_ASSERT_OK_OR_RETURN`, A :689-690); then each GPU's ID no longer used by NVLink is unreserved (A :696-722),
 /// a failure returning. `flush(d)` is the caller's `kbusFlush_GM107` of device `d` (a BAR0 flush from the CPU in
-/// stock; what nvdriver does there on the GSP route is `S9-peerid.md` §5 item 4).
+/// stock; what the GSP route does there is for the kernel change that calls this).
 #[allow(clippy::too_many_arguments)]
 pub fn remove_peer_mapping<T: CoreTransport, F: FnMut(usize)>(
     lib: &mut CoreLib,

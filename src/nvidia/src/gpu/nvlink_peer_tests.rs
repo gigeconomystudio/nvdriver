@@ -201,7 +201,7 @@ impl CoreTransport for Gsp<'_> {
 }
 
 /// Two GA102s with an NV4 bridge, discovered, paired and trained by the core library (a P2P caps query), the log
-/// cleared: the state an NV50_P2P construct finds (`S9-peerid.md` §1.9).
+/// cleared: the state an NV50_P2P construct finds.
 fn paired(layout: Layout) -> (Box<CoreLib>, Sim) {
     let mut lib = library(2, 4);
     let mut sim = Sim::new(2, 4);
@@ -307,7 +307,7 @@ const OK_SETUP: PeerSetup = PeerSetup {
     post: 0,
 };
 
-/// A first NV50_P2P over the NV4 bridge (`S9-peerid.md` §1.9): each GPU's lowest free ID, 0 and 0 (ga100.c :1124),
+/// A first NV50_P2P over the NV4 bridge: each GPU's lowest free ID, 0 and 0 (ga100.c :1124),
 /// reserved (gm200.c :748-771); the masks and refcounts (gp100.c :339-357); the enables, then each GPU's pre-setup,
 /// config update and post-setup, with stock's sizes in both layouts.
 #[test]
