@@ -2,7 +2,7 @@
 //! (`NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2`). Layout, units and the rules of the ring are those of
 //! `ctrl2080perf.h` and `ctrl2080gpumon.h` in NVIDIA's open-gpu-kernel-modules. The header words and the words of an
 //! engine without a process are those of a Tesla P100 under stock 580.178.04 (observed on 2026-12-25).
-use crate::le::idx::{put_u32, put_u64, u32 as get_u32, zero};
+use crate::le::idx::{put_u32, put_u64, u32 as get_u32, u64 as get_u64, zero};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -122,19 +122,20 @@ pub enum PidRule {
 }
 
 /// The kernel side of `0x20802096` on a GPU with GSP-RM, after GSP-RM has filled the samples: the processes as the
-/// caller's PID namespace sees them. `ns_pid` gives the number of an init-namespace process in the caller's
-/// namespace, 0 when it cannot see it.
+/// caller's PID namespace sees them.
 ///
-/// Stock names the process of a sample by the `pOsPidInfo` that CPU-RM gave GSP-RM with the client
-/// (`NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, 620.85.02 `rpc.h:78`), and a sample of a kernel client has none.
-/// This driver gives GSP-RM no kernel pointer, so a sample whose process is not `NV2080_GPUMON_PID_INVALID` (the
-/// `KERNEL_PID` of a kernel client) is the one that has it, and its init-namespace number is looked up instead
-/// (stock divergence SD-285).
+/// GSP-RM hands back in each sample's `pOsPidInfo` the value it got with the root of the client whose work the sample
+/// shows (`NV0000_ALLOC_PARAMETERS.pOsPidInfo`, `NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, 580.178.04 `rpc.h:76`), and 0
+/// for a kernel client. Stock gives it a counted `struct pid *` and translates through it (`osFindNsPid`, `pid_vnr`);
+/// this driver gives it a token that names the root and keeps the `struct pid` itself (stock divergence SD-285).
+/// `token_ns_pid` gives the number of a token's process in the caller's namespace (`pid_vnr` of its `struct pid`), 0
+/// when the token names no root of this driver or the namespace cannot see the process. A number GSP-RM has reused for
+/// another process is never looked up.
 pub fn sanitize_pids(
     params: &mut [u8],
     rule: PidRule,
     in_init_ns: bool,
-    ns_pid: impl Fn(u32) -> u32,
+    token_ns_pid: impl Fn(u64) -> u32,
 ) -> NvStatus {
     if params.len() != HEADER_BYTES + SAMPLES * SAMPLE_BYTES {
         return status::INVALID_PARAM_STRUCT;
@@ -150,28 +151,29 @@ pub fn sanitize_pids(
         for engine in 0..ENGINES {
             let block = HEADER_BYTES + i * SAMPLE_BYTES + 8 + engine * ENGINE_BYTES;
             let block = &mut params[block..block + ENGINE_BYTES];
-            let pid = get_u32(block, PROC_ID);
-            let seen = match pid {
-                PID_INVALID => None,
-                _ if in_init_ns => Some(pid),
-                _ => Some(ns_pid(pid)),
+            let token = get_u64(block, OS_PID_INFO);
+            // no process, or a kernel client's: stock leaves the block as it is
+            if token == 0 {
+                continue;
+            }
+            // only 620 gets here for a caller in the init namespace, which keeps GSP-RM's number
+            let seen = if in_init_ns {
+                None
+            } else {
+                Some(token_ns_pid(token))
             };
             match (rule, seen) {
-                (_, None) | (PidRule::R580, Some(0)) => {}
-                (_, Some(seen @ 1..)) => {
-                    put_u32(block, PROC_ID, seen);
-                    put_u64(block, OS_PID_INFO, 0);
-                }
+                (_, Some(seen @ 1..)) => put_u32(block, PROC_ID, seen),
+                // 580 leaves the number and the token of a process the caller cannot see
+                (PidRule::R580, _) => continue,
                 (PidRule::R620, Some(0)) => {
                     put_u32(block, PROC_ID, PID_INVALID);
                     put_u32(block, SUB_PROCESS_ID, PID_INVALID);
                     zero(&mut block[SUB_PROCESS_NAME..SUB_PROCESS_NAME + SUB_PROCESS_NAME_BYTES]);
                 }
+                (PidRule::R620, None) => {}
             }
-            // 620 returns no kernel pointer in any block
-            if rule == PidRule::R620 {
-                put_u64(block, OS_PID_INFO, 0);
-            }
+            put_u64(block, OS_PID_INFO, 0);
         }
     }
     status::OK
@@ -185,39 +187,43 @@ mod tests {
     use std::vec::Vec;
 
     const BYTES: usize = HEADER_BYTES + SAMPLES * SAMPLE_BYTES;
-    /// A kernel pointer as GSP-RM could hand back the `pOsPidInfo` it was given.
-    const POINTER: u64 = 0xffff_8881_0000_1000;
+    /// The token of a root whose process the caller's namespace sees as 7.
+    const SEEN: u64 = 0x11;
+    /// The token of a root whose process the caller's namespace does not see.
+    const HIDDEN: u64 = 0x12;
+    /// A token that names no root any more: its client was freed, its process may be gone.
+    const GONE: u64 = 0x13;
 
     fn block_at(sample: usize, engine: usize) -> usize {
         HEADER_BYTES + sample * SAMPLE_BYTES + 8 + engine * ENGINE_BYTES
     }
 
-    /// A full ring as GSP-RM fills it: the process of GR in sample 0 is `gr0`, in sample 1 `gr1`; every other
-    /// block has none. Every block has a name and a pointer, so what is cleared shows.
-    fn reply(gr0: u32, gr1: u32) -> Vec<u8> {
+    /// A full ring as GSP-RM fills it: the process and token of GR in sample 0 are `gr0`, in sample 1 `gr1`; every
+    /// other block has none. Every block has a name, so what is cleared shows.
+    fn reply(gr0: (u32, u64), gr1: (u32, u64)) -> Vec<u8> {
         let mut params = std::vec![0u8; BYTES];
         params[0] = PERFMON_UTIL;
         put_u32(&mut params, 4, (SAMPLES * SAMPLE_BYTES) as u32);
         for sample in 0..SAMPLES {
             for engine in 0..ENGINES {
                 let at = block_at(sample, engine);
-                let pid = match (sample, engine) {
+                let (pid, token) = match (sample, engine) {
                     (0, GR) => gr0,
                     (1, GR) => gr1,
-                    _ => PID_INVALID,
+                    _ => (PID_INVALID, 0),
                 };
                 put_u32(&mut params, at, 4200);
                 put_u32(&mut params, at + 4, VGPU_SCALE);
                 put_u32(&mut params, at + PROC_ID, pid);
                 put_u32(&mut params, at + SUB_PROCESS_ID, 0);
                 params[at + SUB_PROCESS_NAME] = b'x';
-                put_u64(&mut params, at + OS_PID_INFO, POINTER);
+                put_u64(&mut params, at + OS_PID_INFO, token);
             }
         }
         params
     }
 
-    /// `procId`, `subProcessID`, the first byte of the name and the pointer of a block.
+    /// `procId`, `subProcessID`, the first byte of the name and the token of a block.
     fn block(params: &[u8], sample: usize, engine: usize) -> (u32, u32, u8, u64) {
         let at = block_at(sample, engine);
         (
@@ -228,34 +234,34 @@ mod tests {
         )
     }
 
-    /// The caller's namespace sees process 4242 as 7 and does not see 4343.
-    fn ns_pid(pid: u32) -> u32 {
-        match pid {
-            4242 => 7,
+    /// The process of a token in the caller's namespace. Only `SEEN` has one there, whatever number GSP-RM gives.
+    fn token_ns_pid(token: u64) -> u32 {
+        match token {
+            SEEN => 7,
             _ => 0,
         }
     }
 
     #[test]
     fn a_caller_in_the_init_namespace_gets_the_processes_of_gsp_rm() {
-        let mut params = reply(4242, 4343);
+        let mut params = reply((4242, SEEN), (4343, GONE));
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R620, true, ns_pid),
+            sanitize_pids(&mut params, PidRule::R620, true, token_ns_pid),
             status::OK
         );
+        // the numbers stay, even of a root that is gone, and no block keeps a token
         assert_eq!(block(&params, 0, GR), (4242, 0, b'x', 0));
         assert_eq!(block(&params, 1, GR), (4343, 0, b'x', 0));
-        // a block without a process keeps it, and no block keeps a pointer
         assert_eq!(block(&params, 0, FB), (PID_INVALID, 0, b'x', 0));
         assert_eq!(
             block(&params, SAMPLES - 1, ENGINES - 1),
             (PID_INVALID, 0, b'x', 0)
         );
         // 580 leaves the reply of an init-namespace caller alone
-        let mut params = reply(4242, 4343);
+        let mut params = reply((4242, SEEN), (4343, GONE));
         let before = params.clone();
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R580, true, ns_pid),
+            sanitize_pids(&mut params, PidRule::R580, true, token_ns_pid),
             status::OK
         );
         assert_eq!(params, before);
@@ -263,55 +269,94 @@ mod tests {
 
     #[test]
     fn a_caller_in_another_namespace_gets_its_own_numbers() {
-        let mut params = reply(4242, 4343);
+        let mut params = reply((4242, SEEN), (4343, HIDDEN));
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R620, false, ns_pid),
+            sanitize_pids(&mut params, PidRule::R620, false, token_ns_pid),
             status::OK
         );
         assert_eq!(block(&params, 0, GR), (7, 0, b'x', 0));
         // a process the caller does not see is none, in the vGPU too, and loses its name
         assert_eq!(block(&params, 1, GR), (PID_INVALID, PID_INVALID, 0, 0));
         assert_eq!(block(&params, 0, FB), (PID_INVALID, 0, b'x', 0));
-        // 580: a process the caller does not see keeps its number and its pointer, a block without one is not touched
-        let mut params = reply(4242, 4343);
+        // 580: a process the caller does not see keeps its number and its token, a block without one is not touched
+        let mut params = reply((4242, SEEN), (4343, HIDDEN));
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R580, false, ns_pid),
+            sanitize_pids(&mut params, PidRule::R580, false, token_ns_pid),
             status::OK
         );
         assert_eq!(block(&params, 0, GR), (7, 0, b'x', 0));
-        assert_eq!(block(&params, 1, GR), (4343, 0, b'x', POINTER));
-        assert_eq!(block(&params, 0, FB), (PID_INVALID, 0, b'x', POINTER));
+        assert_eq!(block(&params, 1, GR), (4343, 0, b'x', HIDDEN));
+        assert_eq!(block(&params, 0, FB), (PID_INVALID, 0, b'x', 0));
+    }
+
+    /// The process of a sample is found by its token, never by the number GSP-RM gives: a number in use by another
+    /// process names nothing when the root of the token is gone, and a live root names its own process whatever the
+    /// number.
+    #[test]
+    fn the_token_names_the_process_not_the_number() {
+        let mut params = reply((4242, GONE), (4343, SEEN));
+        assert_eq!(
+            sanitize_pids(&mut params, PidRule::R620, false, |token| {
+                assert_ne!(token, 0, "a block without a token is not looked up");
+                token_ns_pid(token)
+            }),
+            status::OK
+        );
+        assert_eq!(block(&params, 0, GR), (PID_INVALID, PID_INVALID, 0, 0));
+        assert_eq!(block(&params, 1, GR), (7, 0, b'x', 0));
+        let mut params = reply((4242, GONE), (4343, SEEN));
+        assert_eq!(
+            sanitize_pids(&mut params, PidRule::R580, false, token_ns_pid),
+            status::OK
+        );
+        assert_eq!(block(&params, 0, GR), (4242, 0, b'x', GONE));
+        assert_eq!(block(&params, 1, GR), (7, 0, b'x', 0));
+    }
+
+    /// A block of a kernel client carries no token (stock: no `pOsPidInfo`) and stays as GSP-RM gave it, whatever its
+    /// number.
+    #[test]
+    fn a_block_without_a_token_is_left_alone() {
+        for rule in [PidRule::R620, PidRule::R580] {
+            let mut params = reply((4242, 0), (PID_INVALID, 0));
+            let before = params.clone();
+            assert_eq!(
+                sanitize_pids(&mut params, rule, false, |_| unreachable!()),
+                status::OK
+            );
+            assert_eq!(params, before, "{rule:?}");
+        }
     }
 
     #[test]
     fn a_ring_larger_than_the_samples_is_refused() {
-        let mut params = reply(4242, 4343);
+        let mut params = reply((4242, SEEN), (4343, HIDDEN));
         put_u32(&mut params, 4, ((SAMPLES + 1) * SAMPLE_BYTES) as u32);
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R620, true, ns_pid),
+            sanitize_pids(&mut params, PidRule::R620, true, token_ns_pid),
             status::BUFFER_TOO_SMALL
         );
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R580, false, ns_pid),
+            sanitize_pids(&mut params, PidRule::R580, false, token_ns_pid),
             status::BUFFER_TOO_SMALL
         );
         // 580 does not count the samples for a caller in the init namespace
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R580, true, ns_pid),
+            sanitize_pids(&mut params, PidRule::R580, true, token_ns_pid),
             status::OK
         );
         // only the samples bufSize covers are looked at
-        let mut params = reply(4242, 4343);
+        let mut params = reply((4242, SEEN), (4343, HIDDEN));
         put_u32(&mut params, 4, SAMPLE_BYTES as u32);
         assert_eq!(
-            sanitize_pids(&mut params, PidRule::R620, false, ns_pid),
+            sanitize_pids(&mut params, PidRule::R620, false, token_ns_pid),
             status::OK
         );
         assert_eq!(block(&params, 0, GR), (7, 0, b'x', 0));
-        assert_eq!(block(&params, 1, GR), (4343, 0, b'x', POINTER));
+        assert_eq!(block(&params, 1, GR), (4343, 0, b'x', HIDDEN));
         let mut short = std::vec![0u8; BYTES - 8];
         assert_eq!(
-            sanitize_pids(&mut short, PidRule::R620, true, ns_pid),
+            sanitize_pids(&mut short, PidRule::R620, true, token_ns_pid),
             status::INVALID_PARAM_STRUCT
         );
     }
