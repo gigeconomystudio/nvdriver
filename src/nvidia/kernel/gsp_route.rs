@@ -3565,8 +3565,14 @@ fn nvlink_p2p_caps_query(node: &Node, cmd: u32, params: &[u8]) {
     for (i, id) in ids.iter_mut().enumerate().take(count) {
         *id = rd(params, 4 * i);
     }
+    #[cfg(test)]
+    TEST_P2P_CAPS_QUERIES.lock().unwrap().push(ids[0]);
     let _ = ga10x::nvlink_p2p_caps(&ids[..count], &instance_of);
 }
+
+/// The first GPU of each NV0000 P2P-caps query [`nvlink_p2p_caps_query`] ran for: a test sees its own GPU's.
+#[cfg(test)]
+static TEST_P2P_CAPS_QUERIES: std::sync::Mutex<std::vec::Vec<u32>> = std::sync::Mutex::new(std::vec::Vec::new());
 
 /// Whether the native path takes a call of `escape` with a block of `size` bytes on this node; it refuses others before
 /// it looks at them.
@@ -23454,6 +23460,18 @@ mod tests {
                     ..EMPTY
                 }));
                 let mut node = Node::new();
+                // the client is the caller's own in nvdriver's server, as the P2P caps hook requires
+                let caller = nv_rs_core::rmapi::server::Caller {
+                    owner,
+                    pid: 0,
+                    admin: false,
+                    gpu_access: 1,
+                    pinned: false,
+                };
+                let mut root =
+                    nv_rs_core::rmapi::server::Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+                let no = &mut nv_rs_core::rmapi::server::NoObjects;
+                assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], no).0, 0);
                 let pci_id = (0x2204u32 << 16) | 0x10de;
                 let card = Gpu {
                     card: CardInfo {
@@ -23492,10 +23510,12 @@ mod tests {
                 assert_eq!(r.0, Some(0));
                 // the GPU's own P2P caps (one GPU: its loopback) find no NVLink; its budget is spent, so nothing is
                 // sent
-                let mut p2p = std::vec![0u8; 0x84 + 4];
+                // (NV0000_CTRL_SYSTEM_GET_P2P_CAPS_V2_PARAMS, 176 bytes: the GPU IDs, then the count at 0x80)
+                let mut p2p = std::vec![0u8; 176];
                 wr(&mut p2p, 0, gpu);
                 wr(&mut p2p, 0x80, 1);
                 let _ = control_through_pre(&mut node, (client, owner), client, 0x127, &mut p2p, &mut []);
+                assert!(TEST_P2P_CAPS_QUERIES.lock().unwrap().contains(&gpu));
                 // last close: detached, so the next operation takes it out of the library
                 drop_client(gpu, client);
                 let _ = node.gpu_release(0);
