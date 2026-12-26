@@ -329,6 +329,7 @@ struct Gsp {
     fail: Option<u32>,
     log: Vec<(u32, usize)>,
     v2: Vec<u8>,
+    config: Vec<u8>,
 }
 
 impl Gsp {
@@ -341,6 +342,7 @@ impl Gsp {
             fail: None,
             log: Vec::new(),
             v2: Vec::new(),
+            config: Vec::new(),
         }
     }
     fn cmds(&self) -> Vec<u32> {
@@ -364,6 +366,13 @@ impl CoreTransport for Gsp {
             CMD_HSHUB_GET_SYSMEM_NVLINK_MASK => idx::put_u32(p, 0, 0),
             CMD_HSHUB_GET_HSHUB_ID_FOR_LINKS => idx::zero(&mut p[4..]),
             CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2 => self.v2 = p.to_vec(),
+            CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE => {
+                self.config = p.to_vec();
+                // numPces, numLces, supportedPceMask, supportedLceMask, pcePerHshub
+                for (i, v) in [0u32, 0, 0x40, 0, 0].into_iter().enumerate() {
+                    idx::put_u32(p, 8 + 4 * i, v);
+                }
+            }
             _ => panic!("{cmd:#x}"),
         }
         0
@@ -435,4 +444,72 @@ fn top_level_update_stops_where_stock_returns() {
     assert_eq!((r.status, r.sent, cmds.len()), (0, true, 5));
     let (r, _) = run(CMD_HSHUB_GET_SYSMEM_NVLINK_MASK);
     assert_eq!((r.status, r.expose), (0, 0x13));
+}
+
+/// `kceStateLoad_GP100` (kernel_ce_gp100.c :32-96): the DECOMP PCE config query first (`lceType` 2, metadata 0, the
+/// rest zeroed; 28 B in 580, 32 B in 620), then the remap with no peer: stock's boot map on a GA102 with hub 0 PCEs
+/// 2-5 (LCE 4 on PCE 2 and 3), cached as the largest topology.
+#[test]
+fn state_load_asks_the_decomp_config_then_maps_with_no_peer() {
+    for layout in [Layout::R580, Layout::R620] {
+        let mut t = Gsp::ga102();
+        let mut cache = Mapping::default();
+        let mut buf = vec![0xa5u8; MAX_PARAM_BYTES];
+        let r = state_load(&mut t, 1, layout, &mut cache, &mut buf);
+        assert_eq!(
+            t.log,
+            [
+                (CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE, pce_config_bytes(layout)),
+                (CMD_CE_UPDATE_CLASS_DB, 4),
+                (CMD_CE_GET_HUB_PCE_MASK_V2, 136),
+                (CMD_HSHUB_GET_SYSMEM_NVLINK_MASK, 4),
+                (CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2, update_v2_bytes(layout)),
+                (CMD_CE_UPDATE_CLASS_DB, 4),
+            ]
+        );
+        let mut want = vec![0u8; pce_config_bytes(layout)];
+        want[0] = 2;
+        assert_eq!(t.config, want);
+        assert_eq!((r.config_status, r.decomp_pce_mask), (0, 0x40));
+        assert_eq!(
+            r.ce,
+            CeReport {
+                status: 0,
+                stubbed: Some(0x20),
+                sent: true,
+                expose: 0x1f,
+                map: 0xffff_ffff_ffff_4432,
+            }
+        );
+        assert_eq!(&first6(&cache), &[2, 3, 4, 4, NONE, NONE]);
+        // the cache keeps GRCE 0 and 1 (`NV_CE_MAX_GRCE`, ga100.c :285-327)
+        assert_eq!(cache.grce[..2], SHARED_2_3[..2]);
+    }
+}
+
+/// A refused DECOMP query ends stock's StateLoad (`NV_ASSERT_OK_OR_RETURN`, kernel_ce_gp100.c :61-69): no remap.
+#[test]
+fn state_load_sends_no_remap_after_a_refused_config_query() {
+    let mut t = Gsp::ga102();
+    t.fail = Some(CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE);
+    let mut cache = Mapping::default();
+    let mut buf = vec![0u8; MAX_PARAM_BYTES];
+    let r = state_load(&mut t, 1, Layout::R620, &mut cache, &mut buf);
+    assert_eq!(t.cmds(), [CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE]);
+    assert_eq!((r.config_status, r.ce), (0x1f, CeReport::default()));
+    assert_eq!(cache, Mapping::default());
+}
+
+/// Both export tables give the DECOMP query's size (`control_table.rs`, 580: 28; `v620_85_02/tables.rs`: 32).
+#[test]
+fn pce_config_sizes_match_the_export_tables() {
+    assert_eq!(
+        param_bytes(Layout::R580, CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE),
+        28
+    );
+    assert_eq!(
+        param_bytes(Layout::R620, CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE),
+        32
+    );
+    assert!(pce_config_bytes(Layout::R620) <= MAX_PARAM_BYTES);
 }

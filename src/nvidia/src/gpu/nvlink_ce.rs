@@ -57,6 +57,21 @@ pub const HSHUB_NEXT_HSHUB_ID_BYTES: usize = 1;
 /// sysmemLinkMask`.
 pub const CMD_HSHUB_GET_SYSMEM_NVLINK_MASK: u32 = 0x2080_0aab;
 pub const HSHUB_SYSMEM_NVLINK_MASK_BYTES: usize = 4;
+/// `NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE` (`ctrl2080ce.h` A :449-461, B :465-478): `lceType`,
+/// `metadataForLceType`, then (out) `numPces`, `numLces`, `supportedPceMask`, `supportedLceMask`, `pcePerHshub`;
+/// B adds `multipleLceShimPreference`. 28 B in A, 32 B in B (both export tables). Only the CE's StateLoad sends it
+/// ([`state_load`]).
+pub const CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE: u32 = 0x2080_2a0f;
+/// `NV2080_CTRL_CE_LCE_TYPE_DECOMP` (`ctrl2080ce.h` A :416).
+pub const LCE_TYPE_DECOMP: u32 = 2;
+
+/// The size of [`CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE`]'s block in `layout`.
+pub const fn pce_config_bytes(layout: Layout) -> usize {
+    match layout {
+        Layout::R580 => 28,
+        Layout::R620 => 32,
+    }
+}
 
 /// The controls of [`top_level_update`], in the order it may send them.
 pub const COMMANDS: [u32; 6] = [
@@ -90,6 +105,11 @@ const MAX_GRCE: usize = 2;
 /// `NV_CE_SYS_LCE_ALLOWED_HSPCE_CONFIG` (A :52): the LCE GA100's gen4 move takes to an HSHUB PCE.
 const SYS_LCE_ALLOWED_HSPCE: u32 = 0x8;
 
+/// Whether [`state_load`] sends `cmd`.
+pub fn is_state_load_command(cmd: u32) -> bool {
+    cmd == CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE || COMMANDS.contains(&cmd)
+}
+
 /// The PCE count of `0x20802a0d`'s block in `layout`, and its size: A 156 B, B 284 B (`ctrl2080ce.h` A :192, B :200).
 pub const fn update_v2_pces(layout: Layout) -> usize {
     match layout {
@@ -102,7 +122,8 @@ pub const fn update_v2_bytes(layout: Layout) -> usize {
     update_v2_pces(layout) * 4 + MAX_GRCES * 4 + 12
 }
 
-/// The size of each of [`COMMANDS`] in `layout` (0 for any other control).
+/// The size of each of [`COMMANDS`] and of [`CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE`] in `layout` (0 for any other
+/// control).
 pub const fn param_bytes(layout: Layout, cmd: u32) -> usize {
     match cmd {
         CMD_CE_UPDATE_CLASS_DB => CE_UPDATE_CLASS_DB_BYTES,
@@ -111,6 +132,7 @@ pub const fn param_bytes(layout: Layout, cmd: u32) -> usize {
         CMD_HSHUB_GET_HSHUB_ID_FOR_LINKS => HSHUB_ID_FOR_LINKS_BYTES,
         CMD_HSHUB_NEXT_HSHUB_ID => HSHUB_NEXT_HSHUB_ID_BYTES,
         CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2 => update_v2_bytes(layout),
+        CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE => pce_config_bytes(layout),
         _ => 0,
     }
 }
@@ -729,6 +751,47 @@ pub fn top_level_update<T: CoreTransport>(
     }
     r.sent = true;
     r.status = update_class_db(t, d, &mut r);
+    r
+}
+
+/// What [`state_load`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateLoadReport {
+    /// The status of the decompression PCE query (`NV_OK`, or the status that ended the StateLoad).
+    pub config_status: u32,
+    /// Its `supportedPceMask`, stock's `decompPceMask`.
+    pub decomp_pce_mask: u32,
+    /// The remap, when the query was answered.
+    pub ce: CeReport,
+}
+
+/// `kceStateLoad_GP100` (`arch/pascal/kernel_ce_gp100.c` A :32-96, B :32-98) for the CE that owns the shim of a GA10x
+/// GPU on GSP-RM (one per GPU: every CE has shim 0, and the first to load owns it), device `d` of `t`:
+/// `kceGetPceConfigForLceType(DECOMP)` (`kernel_ce.c` A :977-1034), whose failure ends the StateLoad, then
+/// [`top_level_update`] with no NVLink peer. `cache` is the GPU's largest-topology [`Mapping`], empty at the first
+/// load; `buf` holds [`MAX_PARAM_BYTES`].
+pub fn state_load<T: CoreTransport>(
+    t: &mut T,
+    d: usize,
+    layout: Layout,
+    cache: &mut Mapping,
+    buf: &mut [u8],
+) -> StateLoadReport {
+    let mut r = StateLoadReport::default();
+    let n = pce_config_bytes(layout);
+    let Some(b) = buf.get_mut(..n) else {
+        r.config_status = NV_ERR_GENERIC;
+        return r;
+    };
+    // `portMemSet` of the block; `metadataForLceType` stays 0 for DECOMP (only the PCIe types fill it)
+    idx::zero(b);
+    idx::put_u32(b, 0, LCE_TYPE_DECOMP);
+    r.config_status = t.control(d, CMD_CE_GET_PCE_CONFIG_FOR_LCE_TYPE, b);
+    if r.config_status != 0 {
+        return r;
+    }
+    r.decomp_pce_mask = idx::u32(b, 16);
+    r.ce = top_level_update(t, d, layout, &[0; MAX_INSTANCES], cache, buf);
     r
 }
 

@@ -246,6 +246,10 @@ static const char *ga10x_nvlink = "off";
 const char *nv_rs_ga10x_nvlink(void) { return ga10x_nvlink; }
 void fixture_set_ga10x_nvlink(const char *value);
 void fixture_set_ga10x_nvlink(const char *value) { ga10x_nvlink = value; }
+static bool ga10x_ce_remap;
+bool nv_rs_ga10x_ce_remap(void) { return ga10x_ce_remap; }
+void fixture_set_ga10x_ce_remap(bool value);
+void fixture_set_ga10x_ce_remap(bool value) { ga10x_ce_remap = value; }
 static pthread_mutex_t nvlink_lib_lock = PTHREAD_MUTEX_INITIALIZER;
 void nv_rs_nvlink_lib_lock(void)
 {

@@ -69,6 +69,8 @@ unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     /// `ga10x_nvlink` (ga10x_adapter.c): never NULL.
     fn nv_rs_ga10x_nvlink() -> *const core::ffi::c_char;
+    /// `ga10x_ce_remap` (ga10x_adapter.c).
+    fn nv_rs_ga10x_ce_remap() -> bool;
     /// The per-node NVLink core library's mutex (ga10x_adapter.c), taken under the RM API node lock.
     fn nv_rs_nvlink_lib_lock();
     fn nv_rs_nvlink_lib_unlock();
@@ -1252,6 +1254,9 @@ pub(crate) struct Ga10xGpu {
     /// the first library operation ([`nvlink_library`]), with what StateLoad left ([`Self::nvlink_load`]).
     pub nvlink_loaded: bool,
     pub nvlink_load: nvlink_core::Loaded,
+    /// `ga10x_ce_remap`: the largest-topology PCE-LCE map of this boot's CE StateLoad ([`Self::ce_state_load`]),
+    /// which the NVLink library starts from when the GPU joins; all-zero is none.
+    pub ce_max: nvlink_ce::Mapping,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -4618,6 +4623,67 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
+    /// `ga10x_ce_remap` on GA102-GA107: stock's CE StateLoad for the shim's owner ([`nvlink_ce::state_load`]): the
+    /// DECOMP PCE config query, then the PCE-LCE remap with no NVLink peer, on GSP-RM's internal client. Off by
+    /// default; it runs only while GSP-RM has answered every request of this boot ([`Self::nvlink_boot_budget_spent`]'s
+    /// rule) and stops at its first transport error. A refused query or remap is logged and the boot goes on (stock
+    /// fails its StateLoad on either; stock divergence SD-275). The map is kept for the NVLink library.
+    #[inline(never)]
+    fn ce_state_load(&mut self) {
+        // SAFETY: no arguments; reads a module parameter.
+        if !unsafe { nv_rs_ga10x_ce_remap() } {
+            return;
+        }
+        let ga10x = self.boot_id().profile().is_some_and(|p| {
+            p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl != 0
+        });
+        let Some(layout) = nvlink_gsp::Layout::for_firmware(self.gmc()).filter(|_| ga10x) else {
+            ga10x_gsp::note(self.pci, b"ga10x_ce_remap: GA102-GA107 on 580 or 620 GSP-RM only; nothing sent\0", 0, 0, 0, 0);
+            return;
+        };
+        if self.rpc_timeouts() != 0 {
+            ga10x_gsp::error(
+                self.pci,
+                b"ga10x_ce_remap: skipped, GSP-RM already left requests unanswered this boot (count)\0",
+                u64::from(self.rpc_timeouts()),
+                0,
+                0,
+                0,
+            );
+            return;
+        }
+        let Ok(mut pb) = crate::ga10x_mem::params(nvlink_ce::MAX_PARAM_BYTES) else {
+            ga10x_gsp::error(self.pci, b"ga10x_ce_remap: no memory for its parameters; skipped\0", 0, 0, 0, 0);
+            return;
+        };
+        let mut cache = nvlink_ce::Mapping::default();
+        let (r, transport) = {
+            let mut gsp = NvlinkGsp(self, nvlink_ce::is_state_load_command);
+            let mut t = nvlink_core::OneGpu::new(&mut gsp, |ms| ga10x_gsp::sleep_us(ms.saturating_mul(1000)));
+            let r = nvlink_ce::state_load(&mut t, 0, layout, &mut cache, pb.get());
+            (r, t.transport_error())
+        };
+        self.ce_max = cache;
+        ga10x_gsp::note(
+            self.pci,
+            b"CE StateLoad remap (DECOMP query status | decomp PCE mask << 32, remap status | sent << 32 | -errno << 40, stubbed CE mask | expose << 32, PCE 0-15)\0",
+            u64::from(r.config_status) | u64::from(r.decomp_pce_mask) << 32,
+            u64::from(r.ce.status) | u64::from(r.ce.sent) << 32 | u64::from(transport.unwrap_or(0).unsigned_abs() & 0xffff) << 40,
+            u64::from(r.ce.stubbed.unwrap_or(u32::MAX)) | u64::from(r.ce.expose) << 32,
+            r.ce.map,
+        );
+    }
+
+    /// The requests of this boot GSP-RM left unanswered (`rpc_timed_out`); 0 without a transport.
+    fn rpc_timeouts(&self) -> u32 {
+        if self.gsp.is_null() {
+            return 0;
+        }
+        // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
+        // whole boot; this is a plain read of one field.
+        u32::from(unsafe { (*self.gsp).rpc_timeouts() })
+    }
+
     /// Whether the opt-in NVLink step (`ga10x_nvlink`) must be skipped. It shares GSP-RM's transport, whose third
     /// unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first transport error, so it can
     /// add at most one; it runs only while none has been counted, so an optional NVLink step can never be the request
@@ -4626,9 +4692,7 @@ impl Ga10xGpu {
         if self.gsp.is_null() {
             return true;
         }
-        // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
-        // whole boot; this is a plain read of one field.
-        let timeouts = unsafe { (*self.gsp).rpc_timeouts() };
+        let timeouts = self.rpc_timeouts();
         if timeouts != 0 {
             ga10x_gsp::error(
                 self.pci,
@@ -5260,6 +5324,8 @@ impl Ga10xGpu {
         }
         if ga100 {
             self.ce_pce_lce_update();
+        } else {
+            self.ce_state_load();
         }
         // opt-in (`ga10x_nvlink=probe`) and read-only; skipped once a request went unanswered, so it never spends the
         // timeout budget the boot needs
@@ -6897,6 +6963,10 @@ fn nvlink_library_sync(lib: &mut nvlink_core::CoreLib, instance_of: &dyn Fn(u32)
         id.instance = instance;
         id.uuid = g.mem.info.uuid.unwrap_or([0; 16]);
         let joined = nvlink_core::register_loaded(lib, &g.nvlink, &id, &g.nvlink_load);
+        // the boot's CE StateLoad map (`ga10x_ce_remap`) is where stock's largest-topology cache starts
+        if let Ok(d) = joined {
+            lib.devices[d].ce_max = g.ce_max;
+        }
         ga10x_gsp::note(
             g.pci,
             b"nvlink library: joined (slot, or 0xff with 1 = full, 2 = not NVLink 3.x, 3 = refused; GPU instance, GPUs in it)\0",

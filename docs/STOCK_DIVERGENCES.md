@@ -1662,8 +1662,8 @@ a new entry starts at SD-26.
   filtered bridge masks and each link's receiver-detect lanes, SID and far end; CE caps ignore its status); the P2P
   caps answer is nvdriver's own, which does not report NVLink P2P yet. After each successful `UPDATE_CURRENT_CONFIG`
   the CE remap is sent with stock's controls, order, sizes and map (`nvlink_ce.rs`, `top_level_update`), but: no
-  remap is sent at the GA102's boot (only GA100's boot sends one, `ce_pce_lce_update`), so the first map cached is the
-  one at the first NVLink connection; the cache lives with the library device and is lost when the GPU leaves the
+  remap is sent at the GA102's boot unless `ga10x_ce_remap` is on (SD-275; GA100's boot always sends one,
+  `ce_pce_lce_update`), so without it the first map cached is the one at the first NVLink connection; the cache lives with the library device and is lost when the GPU leaves the
   library; `stubbedCeMask` is only logged, as the GA10x engine exposure (`LegacySplit`, `ga10x_mem.rs`) does not
   follow the class DB, so the CEs userspace sees do not change; where a malformed GSP-RM reply would make stock index
   past its arrays, a hub-mask bit at or above the chip's PCE count names no PCE, a hub id of 32 or more has no PCE
@@ -1689,6 +1689,40 @@ a new entry starts at SD-26.
   `src/nvidia/src/gpu/nvlink_ce.rs` (`top_level_update`, `HubMasks::decode`, `get_mappings`).
 - **Status:** open (opt-in, default off). The CE remap is offline only (synthetic GSP-RM answers); not run on
   hardware.
+
+### SD-275: the GA102-GA107 boot sends stock's CE StateLoad remap only with `ga10x_ce_remap`, and goes on when it fails
+
+- **Stock:** at every load of a GPU on GSP-RM (not in a VM), the first copy engine to load owns the shim (every CE
+  of GA10x has shim 0, `kceSetShimInstance_b3696a`) and its StateLoad (`kceStateLoad_GP100`, `kernel_ce_gp100.c`
+  580.178.04 :32-96, 620.85.02 :32-98) sends `INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE` (`0x20802a0f`, `lceType`
+  DECOMP; 28 B in 580, 32 B in 620; `kceGetPceConfigForLceType_IMPL`, `kernel_ce.c` :977-1034) and keeps its
+  `supportedPceMask` as `decompPceMask`, then `kceTopLevelPceLceMappingsUpdate` (`kernel_ce.c` :708-823) with the
+  NVLink auto-config on (KernelNvlink is present on a GA102, so `PDB_PROP_GPU_SKIP_CE_MAPPINGS_NO_NVLINK` does not
+  apply, `kernel_ce_ga100.c` :149-153) and no peer: the controls of SD-274's remap without `0x20800a8a`, the map of
+  `kceGetMappings_GA100` (sysmem LCEs 2 and 3 on the FBHUB PCEs, the default async LCE 4 on the two lowest hub-0
+  PCEs, the GRCEs sharing LCEs 2 and 3), cached as the GPU's largest topology. Either control failing fails the CE's
+  StateLoad (`NV_ASSERT_OK_OR_RETURN`, :61-69 and :73-79), and with it the GPU's load.
+- **nvdriver:** sends nothing of it by default (the boot is as before). With `ga10x_ce_remap=1` a GA102-GA107 on 580
+  or 620 GSP-RM sends it once GSP-RM is up (`ga10x.rs` `ce_state_load`, `nvlink_ce.rs` `state_load`), with stock's
+  controls, order, sizes and map, before the NVLink step; the map becomes the GPU's largest-topology cache, which the
+  NVLink library (`ga10x_nvlink=train`, SD-274) starts from when the GPU joins. A refused or failed control is logged
+  (`ga10x: CE StateLoad remap`) and the boot goes on; it is skipped once GSP-RM has left a request unanswered during
+  the boot and stops at its first transport error, so it can add at most one timeout. `stubbedCeMask` is only
+  logged and `decompPceMask` is not used (GA10x has no decompression CE); the copy engines exposed to userspace come
+  from the boot's engine list as before (`LegacySplit`, `ga10x_mem.rs`). The suspend/resume path does not send it
+  again.
+- **Why:** which PCEs GSP-RM reports on each hub of a GA102 is not known, and the map changes which physical engines
+  serve the copy engines every CUDA copy uses, so it stays opt-in until it has been compared with stock on hardware.
+  An optional boot step must not fail a boot that works without it.
+- **Stock's likely reason:** GSP-RM keeps no NVLink topology, so the CPU side owns the map from the first load; the
+  DECOMP query sets up decompression CEs on chips that have them.
+- **Suspect it when:** with `ga10x_ce_remap=1`, the `ga10x: CE StateLoad remap` line has a non-zero status; CUDA
+  copies fail, slow down or fault (RC 71, Xid 13/31) where they work without it; `nvidia-smi` or CUDA see different
+  copy engines than without it.
+- **Code:** `src/nvidia/kernel/ga10x.rs` (`ce_state_load`, comment `stock divergence SD-275`; the library seed in
+  `nvlink_library_sync`), `src/nvidia/src/gpu/nvlink_ce.rs` (`state_load`), `kernel-open/nvidia/ga10x_adapter.c`
+  (`ga10x_ce_remap`).
+- **Status:** open (opt-in, default off).
 
 ## Channel preemption
 
