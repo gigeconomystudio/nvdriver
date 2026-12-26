@@ -36464,6 +36464,30 @@ fn nvenc_sessions_are_listed_per_gpu_like_stock() {
     );
     assert_eq!(res, 0);
     assert_eq!(nvenc_counts(&mut node, &monitor, mc, msub), (1, [1, 0, 0]));
+    // NvencSession keeps resCanCopy_IMPL (NV_FALSE): no duplicate shares its record
+    let mut dup = [0u8; 28];
+    for (i, value) in [ec, esub, 0x5e55_0d0f, ec, session].into_iter().enumerate() {
+        dup[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let call = Call {
+        caller: encoder,
+        escape: escape::RM_DUP_OBJECT,
+        control_node: true,
+    };
+    assert_eq!(
+        node.execute_full(
+            &mut super::memory::NoOs,
+            &mut super::channel::NoEngine,
+            &call,
+            &mut dup,
+            &mut [],
+            &mut [],
+            &mut UserWrites::default(),
+        ),
+        0
+    );
+    assert_eq!(word(&dup, 24), status::INVALID_ARGUMENT.0);
+    assert_eq!(nvenc_counts(&mut node, &monitor, mc, msub), (1, [1, 0, 0]));
 
     // NVA0BC UPDATE_INFO_V2 with three timestamps 10 us apart in a 76 us span
     let mut update = std::vec![0u8; 984];
@@ -36498,6 +36522,10 @@ fn nvenc_sessions_are_listed_per_gpu_like_stock() {
         (plan.input, plan.output, plan.len),
         (0x7000_0000, 0x7000_0000, 512 * 32)
     );
+    // a serialized request gets no embedded copy (embeddedParamCopyIn returns first)
+    let mut serialized = top;
+    serialized[12..16].copy_from_slice(&super::server::CONTROL_FLAG_SERIALIZED.to_le_bytes());
+    assert!(Node::nested_plan(&serialized, &info).is_none());
     let mut table = std::vec![0xa5u8; plan.len];
     let st = nvenc_control(
         &mut node,

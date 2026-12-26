@@ -1377,10 +1377,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 4 * count as usize,
             });
         }
-        if cmd == crate::rmapi::ctrl_ext3::CMD_GPU_016E && params.len() == 16 {
+        if cmd == crate::rmapi::ctrl_ext3::CMD_GPU_016E
+            && params.len() == 16
+            && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+        {
             // NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO: { u32 sessionInfoTblEntry; u32 pad; NvP64 sessionInfoTbl; }
             // of 32-byte records. Stock zeroes its copy instead of reading the caller's
-            // (`SKIP_COPYIN | ZERO_BUFFER`); the handler zeroes this one before it writes.
+            // (`SKIP_COPYIN | ZERO_BUFFER`); the handler zeroes this one before it writes. Serialized requests get
+            // no embedded copy (`embeddedParamCopyIn`, B `embedded_param_copy.c` :192-196).
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
             let entry = crate::rmapi::nvenc_session::SESSION_INFO_BYTES;

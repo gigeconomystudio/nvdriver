@@ -275,9 +275,13 @@ pub enum ControlPlan {
 /// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
 /// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
 /// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
+/// `NvencSession` (`0xa0bc`) keeps `resCanCopy_IMPL` too (A `g_nvencsession_nvoc.c` :242, B :161): its session record
+/// belongs to the one handle that allocated it.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
-        || super::channel::is_gr_class(class)
+    matches!(
+        class,
+        0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER | super::gpu::CLASS_NVENC_SW_SESSION
+    ) || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
