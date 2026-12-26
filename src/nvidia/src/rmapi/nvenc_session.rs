@@ -111,8 +111,10 @@ struct Session {
     client: u32,
     handle: u32,
     gpu: u32,
-    /// Append order: stock's list is in allocation order.
-    seq: u64,
+    /// The slots of the sessions allocated just before and after this one, on any GPU: stock's
+    /// lists are in allocation order, and a walk of this chain costs the live sessions only.
+    prev: Option<usize>,
+    next: Option<usize>,
     /// `NVA0BC_ALLOC_PARAMS_VER_0` or `_VER_1`.
     version: u32,
     /// The stats buffer of a `_VER_1` session.
@@ -122,11 +124,18 @@ struct Session {
 }
 
 /// The live sessions of every GPU, in allocation order per GPU.
+///
+/// The sessions sit in slab slots (reused after a free, so slot order is not allocation order)
+/// chained in allocation order through each session's `prev` and `next` from `head` to
+/// `tail`. Every walk runs along that chain, so a control holding the RM API lock visits each
+/// live session once, whatever the slab's size or how many of its slots are free.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     sessions: Slab<Session, 0, A>,
+    /// The oldest and newest live session.
+    head: Option<usize>,
+    tail: Option<usize>,
     /// `sessionCounter`: one counter for all GPUs, never reset.
     next_id: u32,
-    next_seq: u64,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -168,8 +177,9 @@ impl<A: RmAlloc> Table<A> {
     pub const fn new() -> Self {
         Self {
             sessions: Slab::new(),
+            head: None,
+            tail: None,
             next_id: 1,
-            next_seq: 0,
         }
     }
 
@@ -187,7 +197,8 @@ impl<A: RmAlloc> Table<A> {
             client,
             handle,
             gpu,
-            seq: self.next_seq,
+            prev: self.tail,
+            next: None,
             version: params.version,
             h_mem: params.h_mem,
             record: Record {
@@ -202,30 +213,68 @@ impl<A: RmAlloc> Table<A> {
             },
             cursor: StatsCursor::default(),
         };
-        if self.sessions.insert(session).is_none() {
+        let Some(idx) = self.sessions.insert(session) else {
             return status::NO_MEMORY;
+        };
+        match self.tail.and_then(|tail| self.at_mut(tail)) {
+            Some(tail) => tail.next = Some(idx),
+            None => self.head = Some(idx),
         }
+        self.tail = Some(idx);
         self.next_id = self.next_id.wrapping_add(1);
-        self.next_seq += 1;
         status::OK
     }
 
+    fn at_mut(&mut self, idx: usize) -> Option<&mut Session> {
+        self.sessions.as_mut_slice().get_mut(idx)?.as_mut()
+    }
+
+    /// `(slot, session)` of every live session, of every GPU, in allocation order.
+    fn in_order(&self) -> impl Iterator<Item = (usize, &Session)> {
+        let mut at = self.head;
+        core::iter::from_fn(move || {
+            let idx = at?;
+            let session = self.sessions.as_slice().get(idx)?.as_ref()?;
+            at = session.next;
+            Some((idx, session))
+        })
+    }
+
     fn slot(&self, client: u32, handle: u32) -> Option<usize> {
-        self.sessions
-            .iter()
-            .position(|s| s.is_some_and(|s| s.client == client && s.handle == handle))
+        self.in_order()
+            .find(|(_, s)| s.client == client && s.handle == handle)
+            .map(|(idx, _)| idx)
     }
 
     fn session_mut(&mut self, client: u32, handle: u32) -> Option<&mut Session> {
         let idx = self.slot(client, handle)?;
-        self.sessions.as_mut_slice().get_mut(idx)?.as_mut()
+        self.at_mut(idx)
+    }
+
+    /// Frees the slot of the session at `idx` and closes the chain over it.
+    fn unlink(&mut self, idx: usize) -> Option<Session> {
+        let session = self.sessions.clear_slot(idx)?;
+        match session.prev.and_then(|prev| self.at_mut(prev)) {
+            Some(prev) => prev.next = session.next,
+            None => self.head = session.next,
+        }
+        match session.next.and_then(|next| self.at_mut(next)) {
+            Some(next) => next.prev = session.prev,
+            None => self.tail = session.prev,
+        }
+        Some(session)
     }
 
     /// Drops every session `keep` refuses.
     fn retain(&mut self, mut keep: impl FnMut(&Session) -> bool) {
-        for idx in 0..self.sessions.len() {
-            if self.sessions.get(idx).is_some_and(|s| !keep(&s)) {
-                let _ = self.sessions.clear_slot(idx);
+        let mut at = self.head;
+        while let Some(idx) = at {
+            let Some(session) = self.sessions.get(idx) else {
+                return;
+            };
+            at = session.next;
+            if !keep(&session) {
+                let _ = self.unlink(idx);
             }
         }
     }
@@ -247,11 +296,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// `listCount(&pGpu->nvencSessionList)`.
     pub fn count(&self, gpu: u32) -> u32 {
-        self.sessions
-            .iter()
-            .flatten()
-            .filter(|s| s.gpu == gpu)
-            .count() as u32
+        self.in_order().filter(|(_, s)| s.gpu == gpu).count() as u32
     }
 
     /// The record of `(client, handle)`, if it is a live session.
@@ -261,23 +306,13 @@ impl<A: RmAlloc> Table<A> {
             .map(|s| s.record)
     }
 
-    /// The sessions of `gpu` in allocation order, until `f` returns false.
+    /// The sessions of `gpu` in allocation order, until `f` returns false: one walk of the
+    /// chain.
     fn each_in_order(&self, gpu: u32, mut f: impl FnMut(&Session) -> bool) {
-        let mut after: Option<u64> = None;
-        loop {
-            let next = self
-                .sessions
-                .iter()
-                .flatten()
-                .filter(|s| s.gpu == gpu && after.is_none_or(|a| s.seq > a))
-                .min_by_key(|s| s.seq);
-            let Some(session) = next else {
-                return;
-            };
+        for (_, session) in self.in_order().filter(|(_, s)| s.gpu == gpu) {
             if !f(session) {
                 return;
             }
-            after = Some(session.seq);
         }
     }
 
@@ -288,7 +323,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_PARAM_STRUCT;
         }
         let (mut count, mut fps, mut latency) = (0u32, 0u32, 0u32);
-        for s in self.sessions.iter().flatten().filter(|s| s.gpu == gpu) {
+        for (_, s) in self.in_order().filter(|(_, s)| s.gpu == gpu) {
             count += 1;
             fps = fps.wrapping_add(s.record.average_encode_fps);
             latency = latency.wrapping_add(s.record.average_encode_latency);

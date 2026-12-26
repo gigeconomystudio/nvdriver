@@ -504,3 +504,131 @@ fn version_1_sessions_are_the_stats_buffers_of_a_pass() {
         (30, 7400)
     );
 }
+
+/// The session ids along the allocation-order chain, after checking that the chain links both
+/// ways, ends at `tail` and holds every occupied slot of the slab.
+fn chain(table: &Table) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut prev = None;
+    let mut at = table.head;
+    while let Some(idx) = at {
+        let session = table.sessions.get(idx).expect("a chained slot is occupied");
+        assert_eq!(session.prev, prev, "slot {idx} links back");
+        ids.push(session.record.session_id);
+        prev = Some(idx);
+        at = session.next;
+    }
+    assert_eq!(table.tail, prev);
+    assert_eq!(ids.len(), table.sessions.iter().flatten().count());
+    ids
+}
+
+fn ids_in_order(table: &Table, gpu: u32) -> Vec<u32> {
+    let mut ids = Vec::new();
+    table.each_in_order(gpu, |s| {
+        ids.push(s.record.session_id);
+        true
+    });
+    ids
+}
+
+/// The session ids `session_info_v2` writes for `gpu`.
+fn listed_ids(table: &Table, gpu: u32) -> Vec<u32> {
+    let mut params = std::vec![0u8; SESSION_INFO_V2_PARAMS_BYTES];
+    params[0..4].copy_from_slice(&MAX_COPYOUT_ENTRIES.to_le_bytes());
+    assert_eq!(table.session_info_v2(gpu, &mut params), status::OK);
+    (0..word(&params, 0) as usize)
+        .map(|i| word(&params, 4 + i * 32 + 8))
+        .collect()
+}
+
+#[test]
+fn churned_sessions_stay_in_allocation_order_per_gpu() {
+    let mut table: Table = Table::new();
+    // (client, handle, gpu, session id) of the live sessions, in allocation order
+    let mut live: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut next_id = 1;
+    let mut add = |table: &mut Table, live: &mut Vec<_>, handle: u32| {
+        let (client, gpu) = (1 + handle % 3, [GPU, OTHER_GPU][(handle / 2 % 2) as usize]);
+        assert_eq!(
+            table.add(client, handle, gpu, 7, alloc_params(0, 1, 1, handle % 2, 0)),
+            status::OK
+        );
+        live.push((client, handle, gpu, next_id));
+        next_id += 1;
+    };
+    for handle in 0..96 {
+        add(&mut table, &mut live, handle);
+    }
+    let span = table.sessions.len();
+    // interleaved frees: every third session, then one client's sessions of one GPU
+    for handle in (0..96).step_by(3) {
+        let client = 1 + handle % 3;
+        table.remove(client, handle);
+        live.retain(|&(c, h, _, _)| (c, h) != (client, handle));
+    }
+    table.remove_gpu(OTHER_GPU, |client| client != 2);
+    live.retain(|&(c, _, g, _)| (c, g) != (2, OTHER_GPU));
+    table.remove(9, 9);
+    for handle in 96..160 {
+        add(&mut table, &mut live, handle);
+    }
+    assert!(
+        table.sessions.len() < span + 64,
+        "the new sessions reuse freed slots"
+    );
+    let ids: Vec<u32> = live.iter().map(|s| s.3).collect();
+    assert_eq!(chain(&table), ids);
+    for gpu in [GPU, OTHER_GPU] {
+        let ids: Vec<u32> = live.iter().filter(|s| s.2 == gpu).map(|s| s.3).collect();
+        assert_eq!(ids_in_order(&table, gpu), ids);
+        assert_eq!(listed_ids(&table, gpu), ids);
+        assert_eq!(table.count(gpu), ids.len() as u32);
+    }
+    for &(client, handle, _, id) in &live {
+        assert_eq!(table.record(client, handle).unwrap().session_id, id);
+    }
+    table.remove_client(1);
+    table.remove_client(2);
+    table.remove_client(3);
+    assert!(chain(&table).is_empty());
+    assert_eq!((table.head, table.tail), (None, None));
+}
+
+#[test]
+fn a_walk_visits_live_sessions_only_at_high_session_counts() {
+    let mut table: Table = Table::new();
+    for handle in 0..1200 {
+        let gpu = if handle % 5 == 4 { OTHER_GPU } else { GPU };
+        assert_eq!(
+            table.add(1, handle, gpu, 7, alloc_params(0, 1, 1, 0, 0)),
+            status::OK
+        );
+    }
+    let ids: Vec<u32> = (0..1200).filter(|h| h % 5 != 4).map(|h| h + 1).collect();
+    assert_eq!(ids_in_order(&table, GPU), ids);
+    assert_eq!(listed_ids(&table, GPU), ids[..512]);
+    // free all but every 100th session: the slab keeps its 1200 slots, a walk visits 12
+    for handle in (0..1200).filter(|h| h % 100 != 0) {
+        table.remove(1, handle);
+    }
+    assert_eq!(table.sessions.len(), 1200);
+    let kept: Vec<u32> = (0..1200).step_by(100).map(|h| h + 1).collect();
+    assert_eq!(chain(&table), kept);
+    assert_eq!(table.in_order().count(), 12);
+    assert_eq!(ids_in_order(&table, GPU), kept);
+    assert_eq!(table.count(OTHER_GPU), 0);
+    // 600 more fill the freed slots below the old end, and the list keeps allocation order
+    for handle in 1200..1800 {
+        assert_eq!(
+            table.add(1, handle, GPU, 7, alloc_params(0, 1, 1, 0, 0)),
+            status::OK
+        );
+    }
+    assert_eq!(table.sessions.len(), 1200);
+    let ids: Vec<u32> = kept.iter().copied().chain(1201..=1800).collect();
+    assert_eq!(chain(&table), ids);
+    assert_eq!(ids_in_order(&table, GPU), ids);
+    assert_eq!(listed_ids(&table, GPU), ids[..512]);
+    assert_eq!(table.count(GPU), 612);
+}
