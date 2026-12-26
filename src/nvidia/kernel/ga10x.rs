@@ -4655,12 +4655,12 @@ impl Ga10xGpu {
     /// nothing; no failure of either value fails the boot.
     /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
     ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
-    ///   logged, nothing kept (stock divergence SD-270).
+    ///   logged, nothing kept (stock divergence SD-300).
     /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
-    ///   (stock divergence SD-271).
-    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-273).
+    ///   (stock divergence SD-301).
+    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-303).
     /// - `train`: `stateload`; the GPU then joins the per-node core library at its first library operation, which
-    ///   stock runs lazily (the first `GET_NVLINK_STATUS`, CE-caps or P2P-caps query; [`nvlink_library`]; SD-274).
+    ///   stock runs lazily (the first `GET_NVLINK_STATUS`, CE-caps or P2P-caps query; [`nvlink_library`]; SD-304).
     /// Each step runs only while [`Self::nvlink_boot_budget_spent`] says no.
     #[inline(never)]
     pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
@@ -4725,7 +4725,7 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=status` on a GA10x other than GA100: stock's `knvlinkIsPresent_IMPL` (`GET_NVLINK_DEVICE_INFO`,
     /// then `GET_IOCTRL_DEVICE_INFO` per IOCTRL; [`nvlink_gsp_ctrl::discover`]) on GSP-RM's internal client, and the
     /// state stock's StateLoad would leave kept in [`Self::nvlink`]. Nothing else of StateLoad is sent (no SYNC, no
-    /// ENABLE_LINKS, no training; stock divergence SD-271). A failed query leaves NVLink absent, as in stock.
+    /// ENABLE_LINKS, no training; stock divergence SD-301). A failed query leaves NVLink absent, as in stock.
     fn nvlink_discover(&mut self) {
         let ga10x = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl != 0
@@ -4774,10 +4774,10 @@ impl Ga10xGpu {
     /// answer is logged. [`Self::nvlink`] then holds StateLoad's masks and [`Self::nvlink_load`] what the per-node
     /// library takes from it. A failure that ends StateLoad (not the bridge-filter SYNC, `ARE_LINKS_TRAINED` or
     /// `0x20800aae`, whose RM errors stock ignores), or one that keeps it from starting, leaves NVLink absent and the
-    /// boot goes on (stock divergence SD-273: stock fails the GPU's load); the first transport error ends it. Whether
+    /// boot goes on (stock divergence SD-303: stock fails the GPU's load); the first transport error ends it. Whether
     /// StateLoad completed.
     fn nvlink_state_load(&mut self) -> bool {
-        // NVLink stays absent unless StateLoad completes, also when it cannot start (SD-273).
+        // NVLink stays absent unless StateLoad completes, also when it cannot start (SD-303).
         let mut state = core::mem::replace(&mut self.nvlink, nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT);
         let Some(layout) = nvlink_stateload::for_firmware(self.gmc()) else {
             ga10x_gsp::note(self.pci, b"nvlink stateload: no verified layout for this GSP-RM; nothing sent\0", 0, 0, 0, 0);
@@ -4829,7 +4829,7 @@ impl Ga10xGpu {
     /// reports, on GSP-RM's internal client as stock sends it (`common_nvlinkapi.c` 580.178.04 :922-934), and the
     /// caller's block answered from it ([`nvlink_gsp_ctrl::encode_status`]). `Err` is the status to answer with:
     /// GSP-RM's refusal, `INVALID_STATE` for a lost reply. No core library: no link has a known far end (stock
-    /// divergence SD-271); `train` answers through [`nvlink_status_train`].
+    /// divergence SD-301); `train` answers through [`nvlink_status_train`].
     /// Once GSP-RM has left any request unanswered nothing is sent and the answer is that of a lost reply: as with the
     /// boot step ([`Self::nvlink_boot_budget_spent`]), an opt-in NVLink query is never the request that gives GSP-RM
     /// up (`rpc_timed_out`). Not logged: STATUS is polled.
@@ -6776,7 +6776,7 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
 static NVLINK_LIB: AtomicPtr<nvlink_core::CoreLib> = AtomicPtr::new(ptr::null_mut());
 
 /// The library's mutex (`nv_rs_nvlink_lib_lock`, stock's top-level core-library lock; stock's per-link locks are not
-/// taken, as every operation holds this one: stock divergence SD-274) for as long as this lives. Taken under the RM
+/// taken, as every operation holds this one: stock divergence SD-304) for as long as this lives. Taken under the RM
 /// API node lock only.
 struct NvlinkLibGuard;
 
@@ -6876,7 +6876,7 @@ fn nvlink_ports(lib: &nvlink_core::CoreLib, except: Option<usize>) -> nvlink_cor
 /// at the same GPU instance; each such GPU not in the library joins ([`nvlink_core::register_loaded`]) with its
 /// instance and UUID. `instance_of` gives an attached GPU's instance. Stock registers at StateLoad itself; here
 /// StateLoad runs at boot without the RM API node lock, so the GPU joins at the first operation after it (stock
-/// divergence SD-274).
+/// divergence SD-304).
 fn nvlink_library_sync(lib: &mut nvlink_core::CoreLib, instance_of: &dyn Fn(u32) -> Option<u32>) {
     let mut t = nvlink_ports(lib, None);
     for d in 0..nvlink_core::MAX_DEVICES {

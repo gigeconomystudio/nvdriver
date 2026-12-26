@@ -3746,7 +3746,7 @@ pub(crate) fn pre_for_file(
     }
     // NV0000 P2P caps (`0x127`, `0x12b`, `0x13a`) with `ga10x_nvlink=train`: stock's NVLink check and training for
     // the queried GPUs (`p2pGetCapsStatus`, `p2p_caps.c` 580.178.04 :843) before nvdriver's own answer, which does
-    // not report NVLink P2P (stock divergence SD-274)
+    // not report NVLink P2P (stock divergence SD-304)
     if client == object
         && matches!(
             cmd,
@@ -4121,7 +4121,7 @@ pub(crate) fn pre_for_file(
         // NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS / _GET_NVLINK_STATUS (flags 0x10118 / 0x10108, no ROUTE_TO_PHYSICAL):
         // stock's CPU-RM answers both from its KernelNvlink (`common_nvlinkapi.c` 580.178.04 :234, :726); GSP-RM, which
         // has none, answers with every link mask zero. With `ga10x_nvlink=status` and NVLink discovered at boot, the
-        // kernel side answers as stock does, STATUS after GSP-RM's link and clock info (stock divergence SD-271);
+        // kernel side answers as stock does, STATUS after GSP-RM's link and clock info (stock divergence SD-301);
         // otherwise the control goes to GSP-RM as before.
         nv_rs_core::gpu::nvlink_gsp_ctrl::CMD_GET_NVLINK_CAPS
             if m.class == 0x2080
@@ -23322,7 +23322,7 @@ mod tests {
     /// `ga10x_nvlink=status` with NVLink discovered on a GA102 (580 GSP-RM, no bridge): CAPS is answered without
     /// GSP-RM in the caller's layout; STATUS sends GSP-RM one `GET_LINK_AND_CLOCK_INFO` for the enabled links on the
     /// internal client and answers from it, as stock 620.85.02 did on an RTX 3090. Without the state both go to
-    /// GSP-RM as before (stock divergence SD-271).
+    /// GSP-RM as before (stock divergence SD-301).
     #[test]
     fn nvlink_caps_and_status_are_answered_on_the_kernel_side_with_nvlink_state() {
         use nv_rs_core::gpu::nvlink_gsp::{DeviceInfo, Layout, LinkMask};
