@@ -1377,6 +1377,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 4 * count as usize,
             });
         }
+        if cmd == crate::rmapi::ctrl_ext3::CMD_GPU_016E && params.len() == 16 {
+            // NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO: { u32 sessionInfoTblEntry; u32 pad; NvP64 sessionInfoTbl; }
+            // of 32-byte records. Stock zeroes its copy instead of reading the caller's
+            // (`SKIP_COPYIN | ZERO_BUFFER`); the handler zeroes this one before it writes.
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            let entry = crate::rmapi::nvenc_session::SESSION_INFO_BYTES;
+            let refused = crate::rmapi::abi::embedded_entries_refused(count, list_ptr, entry);
+            return (count != 0 && !refused).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: (entry * count) as usize,
+            });
+        }
         if cmd == 0x2080_0124 && params.len() == 16 {
             // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST: { u32 engineType; u32 numClasses; NvP64 classList; }
             // The whole list, as stock: a list with a part that is not mapped is refused.
