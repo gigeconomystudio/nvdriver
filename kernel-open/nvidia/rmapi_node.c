@@ -11520,6 +11520,13 @@ u32 nv_rs_rmapi_os_ns_pid(u32 pid)
     return vnr > 0 ? (u32)vnr : 0;
 }
 
+/* The calling task is in the init PID namespace (stock os_is_init_ns). */
+bool nv_rs_rmapi_os_in_init_pid_ns(void);
+bool nv_rs_rmapi_os_in_init_pid_ns(void)
+{
+    return task_active_pid_ns(current) == &init_pid_ns;
+}
+
 /* Validates and retains a `/dev/nvidia-caps` file descriptor for `expected_minor`, matching
  * stock `osRmCapAcquire` / `nv_cap_validate_and_dup_fd` (os.c:4992-5073, nv-caps.c:506-559).
  * Returns 0 (NV_OK) with a retained `struct file *` token in `*token_out`, 0x56

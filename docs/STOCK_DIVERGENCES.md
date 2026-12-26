@@ -1530,6 +1530,27 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
 - **Status:** open.
 
+### SD-285: GSP-RM's utilisation samples name their process by its number, not by a kernel `struct pid`
+
+- **Stock:** when CPU-RM makes a user client's root on GSP-RM it sends the client's `ProcID` and its `pOsPidInfo`, a
+  kernel pointer to the `struct pid` taken when the client was made (`NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`,
+  580.178.04 `rpc.h:67-76`, 620.85.02 `rpc.h:69-78`; `rmclientConstruct_IMPL`, 620.85.02 `client.c:130-133`). The
+  samples of `0x20802096` carry it back (`pOsPidInfo` of `NV2080_CTRL_PERF_GPUMON_ENGINE_UTIL_SAMPLE`, `ctrl2080perf.h`). For a caller outside the init PID namespace CPU-RM uses it to name the
+  process in the caller's namespace (`osFindNsPid`); 620 also gives -1 for a process the caller cannot see and returns
+  no pointer (`kern_perf_ctrl.c:41-70` and `:128-174` of 620.85.02; 580.178.04 `kern_perf_ctrl.c:95-172` only
+  translates, and only outside the init namespace).
+- **nvdriver:** the root carries the `ProcID` and no pointer. After GSP-RM's reply, a sample with a process (not
+  `NV2080_GPUMON_PID_INVALID`, which is also the `KERNEL_PID` of a kernel client) is looked up by its init-namespace
+  number in the caller's namespace, by the rule of the release the caller's file negotiated (580 or 620).
+- **Why:** a kernel pointer would have to be kept alive for each mirrored root and would reach a firmware that has no use
+  for it but to return it; the number gives the same answer while the process lives.
+- **Stock's likely reason:** guess: a `struct pid` stays tied to its process after the number is reused.
+- **Suspect it when:** a caller in a container sees a sample of a process that has exited named as another process of
+  its own namespace that got the same number (stock gives -1).
+- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`sanitize_pids`, comment `stock divergence SD-285`),
+  `src/nvidia/kernel/gsp_route.rs` (`root_process_id`, `gpumon_samples_reply`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK

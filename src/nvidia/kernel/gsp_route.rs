@@ -2406,8 +2406,22 @@ pub(crate) fn free_firmware_clients(g: &mut Ga10xGpu) {
     }
 }
 
+/// The `processID` of the root that GSP-RM gets for `client` when `owner` allocates under it
+/// (`NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, `rpc.h:67-76` of 580.178.04, `rpc.h:69-78` of 620.85.02):
+/// `KERNEL_PID` for a kernel caller, else the client's `ProcID`, the process that made the client. GSP-RM names the
+/// process of its utilisation samples (`0x20802096`) by it; a root of `KERNEL_PID` gives samples without one. Stock's
+/// `pOsPidInfo` is not sent (stock divergence SD-285).
+fn root_process_id(node: &Node, client: u32, owner: u64) -> u32 {
+    match node.server.client_pid(client) {
+        Some(pid @ 1..) if owner != KERNEL_MODESET_OWNER => pid,
+        _ => nv_rs_core::gpu::kchan::KERNEL_PID,
+    }
+}
+
+/// Makes the firmware root of `client` (`NV0000_ALLOC_PARAMETERS` with `process_id`, see [`root_process_id`]) unless
+/// it has one; false when it cannot, or when the root belongs to another owner.
 #[inline(never)]
-fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
+fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> bool {
     if let Some(root) = find_root(g.gpu_id, client) {
         // A root whose firmware free was refused keeps its mirror after the native object is gone,
         // and native RM is free to hand the same number to another file.  Approving the new file's
@@ -2424,7 +2438,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
     let p = scratch(120);
     wr(p, 0, client);
-    wr(p, 4, u32::MAX);
+    wr(p, 4, process_id);
     fw::copy(&mut p[8..17], b"nvidia_rs");
     let r = g.rm_alloc(client, 0, client, CLASS_ROOT, p);
     trace(
@@ -5183,6 +5197,12 @@ pub(crate) fn pre_for_file(
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
+    } else if copied_back && cmd == nv_rs_core::rmapi::ctrl_ext6::CMD_PERF20_2096 && m.class == 0x2080 {
+        let st = gpumon_samples_reply(|| node.negotiated_major_for(file_owner, owner), params);
+        if st != 0 {
+            wr(top, 28, st);
+            return Some(0);
+        }
     } else if cmd == 0x2080_1303 && params.len() >= 4 {
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap
         // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748), so HEAP_SIZE (0x09),
@@ -5972,6 +5992,19 @@ fn ns_pid(pid: u32) -> u32 {
     crate::rmapi_node::memory_os::KernelOs.caller_ns_pid(pid)
 }
 
+/// `NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2` as GSP-RM answered it: the processes of the samples as the
+/// caller's PID namespace sees them, by the rule of the CPU-RM release the caller's file negotiated
+/// ([`nv_rs_core::rmapi::util_log::sanitize_pids`]). The status for the caller.
+fn gpumon_samples_reply(userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) -> u32 {
+    use nv_rs_core::rmapi::util_log::{sanitize_pids, PidRule};
+    let os = crate::rmapi_node::memory_os::KernelOs;
+    let rule = match userspace_major() {
+        Some(major) if major >= 620 => PidRule::R620,
+        _ => PidRule::R580,
+    };
+    sanitize_pids(params, rule, os.caller_in_init_pid_ns(), |pid| os.caller_ns_pid(pid)).0
+}
+
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
@@ -6584,7 +6617,7 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_NO_MEMORY);
     }
-    if !ensure_client(g, dst_client, owner) {
+    if !ensure_client(g, dst_client, owner, root_process_id(node, dst_client, owner)) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
     }
@@ -8488,7 +8521,7 @@ fn post_alloc(
             if !has_mirror_slots(need) {
                 return Some(ST_NO_MEMORY);
             }
-            if !ensure_client(g, client, owner) {
+            if !ensure_client(g, client, owner, root_process_id(node, client, owner)) {
                 return Some(ST_INVALID_STATE);
             }
             // NV0080_ALLOC_PARAMETERS (56 bytes): GSP-RM has one device (deviceId = 0).
@@ -15040,7 +15073,7 @@ pub(crate) fn modeset_gsp_register_mem(
     if h_client == 0 || h_device == 0 || h_memory == 0 || size == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // Map standard RM memory classes (`0x0040` / `0x003e`) to GSP-RM's `NV01_MEMORY_LIST_FBMEM`
@@ -15167,7 +15200,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if h_client == 0 || h_device == 0 || h_ctxdma == 0 || h_memory == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // `NV01_CONTEXT_DMA` (`0x0002`) is 100% host-side in 580.x open-RM (`ctxdmaConstruct_IMPL`);
@@ -16045,6 +16078,75 @@ mod tests {
         let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
         assert_eq!(st.0, 0);
         root.new
+    }
+
+    /// The root GSP-RM gets for a client names the process that made it, as stock's
+    /// `NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT` does: GSP-RM names the process of its utilisation samples by it. A
+    /// client of the kernel (modeset) or one without a process has `KERNEL_PID`.
+    #[test]
+    fn a_firmware_root_carries_the_process_of_its_client() {
+        use nv_rs_core::gpu::kchan::KERNEL_PID;
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        let gpu = 0xd1e0;
+        let mut node = Node::new();
+        let user = client_of(&mut node, 4242);
+        let no_process = client_of(&mut node, 0);
+        let modeset = 0xc1d0_00e1;
+        let owner = node.server.client_owner(user).unwrap();
+        assert_eq!(root_process_id(&node, user, owner), 4242);
+        assert_eq!(root_process_id(&node, user, KERNEL_MODESET_OWNER), KERNEL_PID);
+        assert_eq!(root_process_id(&node, no_process, 0), KERNEL_PID);
+        assert_eq!(root_process_id(&node, modeset, KERNEL_MODESET_OWNER), KERNEL_PID);
+        let ok = [0u8; H + nv_rs_core::gpu::kchan::CLIENT_PARAMS];
+        let replies: [(u32, &[u8]); 2] = [(fw::function::GSP_RM_ALLOC, &ok), (fw::function::GSP_RM_ALLOC, &ok)];
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                // a client that GSP-RM has already: no second root
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                assert!(ensure_client(g, modeset, KERNEL_MODESET_OWNER, KERNEL_PID));
+                drop_client(gpu, user);
+                drop_client(gpu, modeset);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            for (page, client, pid) in [(0, user, 4242), (1, modeset, KERNEL_PID)] {
+                let sent = gsp.test_cmdq_payload(page, H + 8);
+                // hClient, hParent, hObject, hClass, then NV0000_ALLOC_PARAMETERS: hClient, processID
+                let words = [0, 4, 8, 12, H, H + 4].map(|at| rd(&sent, at));
+                assert_eq!(words, [client, 0, client, CLASS_ROOT, client, pid]);
+            }
+        });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    /// GSP-RM's utilisation samples go to the caller by the CPU-RM rule of the release its file negotiated: 620 returns
+    /// no kernel pointer, 580 leaves the reply of a caller in the init PID namespace (the fixture's) as it is.
+    #[test]
+    fn gpumon_samples_follow_the_negotiated_release() {
+        const BYTES: usize = 55_888;
+        // sample 0, GR: share, scale, process, process in a vGPU, name, then the kernel pointer at +120
+        const GR: usize = 16 + 8 + 128;
+        let reply = || {
+            let mut params = std::vec![0u8; BYTES];
+            params[0] = 2;
+            wr(&mut params, 4, (BYTES - 16) as u32);
+            wr(&mut params, GR, 4200);
+            wr(&mut params, GR + 8, 4242);
+            wr64(&mut params, GR + 120, 0xffff_8881_0000_1000);
+            params
+        };
+        for (major, pointer) in [(Some(620), 0), (Some(630), 0), (Some(580), 0xffff_8881_0000_1000), (None, 0xffff_8881_0000_1000)] {
+            let mut params = reply();
+            assert_eq!(gpumon_samples_reply(|| major, &mut params), 0, "{major:?}");
+            assert_eq!((rd(&params, GR + 8), rd64(&params, GR + 120)), (4242, pointer), "{major:?}");
+        }
+        let mut params = reply();
+        wr(&mut params, 4, (BYTES - 16 + 776) as u32);
+        assert_eq!(gpumon_samples_reply(|| Some(620), &mut params), nv_rs_core::rmapi::status::BUFFER_TOO_SMALL.0);
     }
 
     /// `GET_PID_INFO` adds the video memory objects of a client to the entry of its process: a private one, a shared one
