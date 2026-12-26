@@ -4689,7 +4689,7 @@ impl Ga10xGpu {
                     self.nvlink_loaded = loaded;
                     ga10x_gsp::note(
                         self.pci,
-                        b"nvlink train: StateLoad completed (1 = yes); the core library runs at the first NVLink status, CE caps or P2P caps query ",
+                        b"nvlink train: StateLoad completed (1 = yes); the core library runs at the first NVLink status, CE caps or P2P caps query\0",
                         u64::from(loaded),
                         0,
                         0,
