@@ -1635,7 +1635,7 @@ a new entry starts at SD-26.
 - **Status:** open. Not measured: nvdriver's power beside stock's at the same clocks, nvdriver's power with two GV100s
   open, and a V100 PCIe or SXM2 on stock.
 
-### SD-288: `ga10x_nvlink=probe` asks GSP-RM about NVLink without KernelNvlink's StateLoad
+### SD-300: `ga10x_nvlink=probe` asks GSP-RM about NVLink without KernelNvlink's StateLoad
 
 - **Stock:** CPU-RM sends the four read-only internal controls as parts of KernelNvlink, on GSP-RM's internal client
   (`knvlinkExecGspRmRpc`, `kernel_nvlink.c` 580.178.04 :2635). `GET_NVLINK_DEVICE_INFO` (`0x20800a87`) and
@@ -1658,11 +1658,11 @@ a new entry starts at SD-26.
   after the `nvlink probe:` lines (the GSP-RM handlers are closed; that they only read is inferred from their stock
   use and their headers, not read from the firmware), or a link's state differs between two boots with and without
   the probe.
-- **Code:** `src/nvidia/src/gpu/nvlink_gsp.rs` (`run_probe`, comment `stock divergence SD-288`),
+- **Code:** `src/nvidia/src/gpu/nvlink_gsp.rs` (`run_probe`, comment `stock divergence SD-300`),
   `src/nvidia/kernel/ga10x.rs` (`nvlink_probe`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-271: `ga10x_nvlink=status` answers NVLink CAPS and STATUS from discovery alone
+### SD-301: `ga10x_nvlink=status` answers NVLink CAPS and STATUS from discovery alone
 
 - **Stock:** CPU-RM answers `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) and `_GET_NVLINK_STATUS`
   (`0x20803002`) itself, from KernelNvlink (`common_nvlinkapi.c` 580.178.04 :234-347 and :726-985, 620.85.02 :739-998;
@@ -1682,7 +1682,7 @@ a new entry starts at SD-26.
   go to GSP-RM as before, which answers every mask zero.
 - **Why:** NVML and `nvidia-smi nvlink` read CAPS bit SUPPORTED and STATUS; GSP-RM's zero answers make them report "Device
   does not have or support Nvlink" where stock reports four inactive links. The SYNC control writes GSP-RM state and
-  belongs to StateLoad, which `stateload` and `train` send after this discovery (SD-273); with them CAPS and STATUS
+  belongs to StateLoad, which `stateload` and `train` send after this discovery (SD-303); with them CAPS and STATUS
   are answered from StateLoad's masks instead.
 - **Stock's likely reason:** the SYNC carries the VBIOS and hypervisor link disables to the CPU side; the core-library
   discovery is what finds a bridge's far end.
@@ -1691,10 +1691,10 @@ a new entry starts at SD-26.
   connected or INIT where stock reports SAFE or ACTIVE with a far end; or CUDA peer setup on such a GPU differs.
 - **Code:** `src/nvidia/src/gpu/nvlink_gsp_ctrl.rs` (`discover`, `encode_caps`, `encode_status`),
   `src/nvidia/kernel/ga10x.rs` (`nvlink_discover`, `nvlink_status`), `src/nvidia/kernel/gsp_route.rs` (the
-  `0x20803001`/`0x20803002` arms), comments `stock divergence SD-271`.
+  `0x20803001`/`0x20803002` arms), comments `stock divergence SD-301`.
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-272: `ga10x_nvlink=train` runs the NVLink core library's discovery for one GPU at a time
+### SD-302: `ga10x_nvlink=train` runs the NVLink core library's discovery for one GPU at a time
 
 - **Stock:** the NVLink core library runs on the CPU and reaches GSP-RM through one `CORE_CALLBACK` (`0x20800a24`) per
   link step (`kernel_nvlinkcorelibcallback.c` 580.178.04, the same in 620.85.02). The GPU is registered with it in
@@ -1710,17 +1710,17 @@ a new entry starts at SD-26.
 - **nvdriver:** `nvlink_core.rs` ports the core library's NVLink 3.x path (OFF to SWCFG, SID/token discovery, the
   ALT training to ACTIVE, `knvlinkTrainP2pLinksToActive`), the connection RPCs and the per-node library, exercised
   offline against a simulated bridge of two and four GPUs. With `ga10x_nvlink=train` the per-node library, the
-  activation RPCs and the lazy trigger are stock's (with the differences of SD-274). The token is a per-library
+  activation RPCs and the lazy trigger are stock's (with the differences of SD-304). The token is a per-library
   counter; `POST_INITOPTIMIZE` is sent at most 11 times (10 s of polls); the `SET_RX_SUBLINK_MODE` block is zeroed
   like every other one.
 - **Why:** the token only has to be unique among the registered links; 10 s is stock's thread timeout.
 - **Stock's likely reason:** one library per node is what lets two GPUs' links pair.
 - **Suspect it when:** with `train`, the `nvlink train:` lines show every request failing, INITPHASE1 or receiver
   detect failing on a GPU with a bridge, a GSP-RM error or Xid after them, or a link stuck in INITOPTIMIZE.
-- **Code:** `src/nvidia/src/gpu/nvlink_core.rs` (comments `stock divergence SD-272`).
+- **Code:** `src/nvidia/src/gpu/nvlink_core.rs` (comments `stock divergence SD-302`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-273: `ga10x_nvlink=stateload` sends KernelNvlink's StateLoad after the boot, and a failure leaves NVLink absent
+### SD-303: `ga10x_nvlink=stateload` sends KernelNvlink's StateLoad after the boot, and a failure leaves NVLink absent
 
 - **Stock:** KernelNvlink is an engine of CPU-RM's GPU state machine. Its StatePreInit copies the device info again
   (`GET_NVLINK_DEVICE_INFO` `0x20800a87`, `kernel_nvlinkstate.c` 580.178.04 :289-333) and its StateLoad (:347-706;
@@ -1740,7 +1740,7 @@ a new entry starts at SD-26.
   stub and lane shutdown needs the `RMNvlinkForceLaneshutdown` key or a drain-state client
   (`kernel_nvlinkoverrides.c` :243-252).
 - **nvdriver:** only with `ga10x_nvlink=stateload` or `train`, on GA102-GA107, once GSP-RM is up and discovery
-  (SD-271) found NVLink: the same controls in the same order with the same parameters, `platformLineRate` 0, every
+  (SD-301) found NVLink: the same controls in the same order with the same parameters, `platformLineRate` 0, every
   answer logged (`nvlink stateload:` lines). A failure that ends StateLoad, or the first transport error, leaves
   NVLink absent (CAPS and STATUS go to GSP-RM again) and the boot goes on; that is any refused control except the
   bridge-filter SYNC, `ARE_LINKS_TRAINED` (`0x20800a90`) and the fabric address query (`0x20800aae`), whose RM errors
@@ -1755,11 +1755,11 @@ a new entry starts at SD-26.
 - **Suspect it when:** with `stateload` or `train`, GSP-RM refuses one of the controls (`nvlink stateload: control
   failed`), an Xid or GSP-RM error follows `ENABLE_LINKS` or `PROGRAM_BUFFERREADY`, the link speed GSP-RM answers is
   0, SYNC asks for training or safe mode at load, or the next stock load on the same GPU behaves differently.
-- **Code:** `src/nvidia/src/gpu/nvlink_stateload.rs` (comments `stock divergence SD-273`), `src/nvidia/kernel/ga10x.rs`
+- **Code:** `src/nvidia/src/gpu/nvlink_stateload.rs` (comments `stock divergence SD-303`), `src/nvidia/kernel/ga10x.rs`
   (`nvlink_state_load`, `NvlinkGsp`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-274: `ga10x_nvlink=train` joins the per-node NVLink library at its first operation and skips the CE remap
+### SD-304: `ga10x_nvlink=train` joins the per-node NVLink library at its first operation and skips the CE remap
 
 - **Stock:** one NVLink core library per node (`nvlinkLibCtx`), guarded by its top-level lock (a semaphore,
   `nvlink_lib_top_lock_acquire`) and per-link locks. A GPU joins it in KernelNvlink's StateLoad, at attach
@@ -1775,7 +1775,7 @@ a new entry starts at SD-26.
   `UPDATE_CURRENT_CONFIG` (`0x20800a78`), then the CE PCE-LCE remap (`knvlinkUpdateCurrentConfig_IMPL`,
   `kernel_nvlink.c` :635-723, `kceTopLevelPceLceMappingsUpdate`). 620.85.02 is the same here but for the bitvector
   forms, an `API_GPU_IN_RESET` check in `UpdateCurrentConfig` and an NVLE key clear at StatePostUnload.
-- **nvdriver:** StateLoad (SD-273) runs at boot without the RM API node lock and registers the GPU in a private
+- **nvdriver:** StateLoad (SD-303) runs at boot without the RM API node lock and registers the GPU in a private
   library; the per-node library (`ga10x.rs`, `NVLINK_LIB`, allocated with its first GPU and freed with its last) is
   brought up to date at the start of each operation, under the node lock and one kernel mutex
   (`nv_rs_nvlink_lib_lock`, `ga10x_adapter.c`) that stands for the top-level lock and every per-link lock: an active
@@ -1799,7 +1799,7 @@ a new entry starts at SD-26.
   run over PCIe; an `nvlink library:` line says a GPU did not join; GSP-RM errors after `UPDATE_CURRENT_CONFIG`; a
   GPU unbound while its peer stays shows the peer's mask still set.
 - **Code:** `src/nvidia/kernel/ga10x.rs` (`nvlink_library`, `nvlink_library_sync`, `nvlink_leave`, comments `stock
-  divergence SD-274`), `src/nvidia/kernel/gsp_route.rs` (P2P caps, CE caps and STATUS triggers),
+  divergence SD-304`), `src/nvidia/kernel/gsp_route.rs` (P2P caps, CE caps and STATUS triggers),
   `src/nvidia/src/gpu/nvlink_core.rs` (`update_current_config`, `remove_gpu`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
