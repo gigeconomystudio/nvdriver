@@ -4799,8 +4799,8 @@ impl Ga10xGpu {
         let pci = self.pci;
         let mut gsp = NvlinkGsp(self, nvlink_core::is_core_command);
         let mut t = nvlink_core::OneGpu::new(&mut gsp, |ms| ga10x_gsp::sleep_us(ms.saturating_mul(1000)));
-        let changed = lib.get().get_remote_device_info(&mut t, 0)[0];
-        let (sent, failed, transport_error) = (t.sent, t.failed, t.transport_error);
+        let changed = lib.get().get_remote_device_info(&mut t, 0).changed[0];
+        let (sent, failed, transport_error) = (t.sent(), t.failed(), t.transport_error());
         let lib = lib.as_ref();
         let (mut rx_detected, mut connected, mut lanes) = (0u64, 0u64, 0u64);
         for i in 0..nvlink_core::MAX_LINKS as u8 {

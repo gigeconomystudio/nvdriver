@@ -577,10 +577,10 @@ fn stateload_then_core_discovery() {
         let mut t = core_lib::OneGpu::new(&mut run.one, |ms| slept += ms);
         assert_eq!(
             run.lib.get_remote_device_info(&mut t, 0),
-            [0; core_lib::MAX_DEVICES]
+            core_lib::Discovery::default()
         );
         // the 44 (0x2c) a GA102 with no bridge sent under `ga10x_nvlink=train`
-        assert_eq!((t.sent, t.failed, t.transport_error), (44, 4, None));
+        assert_eq!((t.sent(), t.failed(), t.transport_error()), (44, 4, None));
         let _ = t;
         assert!(
             run.one.sim.violations.is_empty(),

@@ -414,6 +414,8 @@ pub struct Report {
     pub failed: u32,
     /// The last SYNC answer kept.
     pub sync: SyncOut,
+    /// KernelNvlink's `connectedLinksMask` after the bridge filter (step 11): what its next SYNC sends.
+    pub connected: LinkMask,
     /// `PROCESS_INIT_DISABLED_LINKS`' answer.
     pub init_disabled: u32,
     pub link_speed: u32,
@@ -447,9 +449,9 @@ impl<T: ProbeTransport, L: ProbeLog> Ctx<'_, T, L> {
     /// whole, is logged and given to the step, which decides as stock does.
     fn send(&mut self, cmd: u32, params: &mut [u8]) -> Sent {
         let st = self.t.control(0, cmd, params);
-        self.r.sent = self.t.sent;
-        self.r.failed = self.t.failed;
-        if let Some(e) = self.t.transport_error {
+        self.r.sent = self.t.sent();
+        self.r.failed = self.t.failed();
+        if let Some(e) = self.t.transport_error() {
             self.r.transport_error = Some(e);
             self.r.status = core_lib::NV_ERR_GENERIC;
             self.r.failed_cmd = cmd;
@@ -522,6 +524,26 @@ impl<T: ProbeTransport, L: ProbeLog> Ctx<'_, T, L> {
                 Err(())
             }
             Sent::Stop => Err(()),
+        }
+    }
+}
+
+/// `knvlinkFilterBridgeLinks_TU102`'s masks (`kernel_nvlink_tu102.c` A :48-81, B the same with bit vectors) on a
+/// GPU without a chiplib override: every discovered link bridge-sensable (A: the low 32), and each of the low 32
+/// discovered links connected and bridged when it is registered (`rx(link)` is `Some`) and passed receiver detect
+/// (`Some(true)`), cleared otherwise.
+pub fn filter_bridge_links(layout: Layout, m: &mut SyncIn, rx: impl Fn(usize) -> Option<bool>) {
+    m.bridge_sensable = get_mask(layout, m.discovered, 32);
+    for link in 0..32 {
+        if m.discovered.0[0] & (1 << link) == 0 {
+            continue;
+        }
+        if rx(link) == Some(true) {
+            m.connected.0[0] |= 1 << link;
+            m.bridged |= 1 << link;
+        } else {
+            m.connected.0[0] &= !(1 << link);
+            m.bridged &= !(1 << link);
         }
     }
 }
@@ -667,10 +689,7 @@ fn steps<T: ProbeTransport, L: ProbeLog>(
     let enabled = get_mask(layout, m.discovered, 64);
 
     // 11. `knvlinkFilterBridgeLinks_TU102`: every link sensable; none registered yet, so none connected or bridged
-    m.bridge_sensable = get_mask(layout, m.discovered, 32);
-    let low = m.discovered.0[0] & 0xffff_ffff;
-    m.connected = LinkMask([m.connected.0[0] & !low, m.connected.0[1]]);
-    m.bridged &= !(low as u32);
+    filter_bridge_links(layout, &mut m, |_| None);
     // its SYNC's status is not checked (KS A :515)
     if let Sent::Stop = c.sync(layout, &m, scratch) {
         return Err(());
@@ -678,6 +697,7 @@ fn steps<T: ProbeTransport, L: ProbeLog>(
     state.enabled = enabled;
     state.bridge_sensable = m.bridge_sensable;
     state.bridged = m.bridged;
+    c.r.connected = m.connected;
     c.log.note(
         b"nvlink stateload: masks (enabledLinks 0-63, bridgeSensableLinks 0-63, connectedLinksMask 0-63, bridgedLinks)\0",
         enabled.0[0],

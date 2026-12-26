@@ -1573,18 +1573,16 @@ a new entry starts at SD-26.
   apart until GSP-RM answers `bPollDone`; only a failed request or the 10 s thread timeout set before the loop ends it
   (KCB :583-662). `knvlinkCoreSetRxSublinkModeCallback` alone sends its block without clearing it first (:989-1029).
 - **nvdriver:** `nvlink_core.rs` ports the core library's NVLink 3.x path (OFF to SWCFG, SID/token discovery, the
-  ALT training to ACTIVE, `knvlinkTrainP2pLinksToActive`) and is exercised offline against a simulated bridge. With
-  `ga10x_nvlink=train` the boot runs StateLoad first (SD-273), which registers the GPU alone in a library of its own
-  at stock's points; when StateLoad completes, discovery runs once for that GPU and the library is dropped (nothing
-  kept, no second GPU, no connection RPCs, no training). The token is a per-library counter; `POST_INITOPTIMIZE` is sent at most 11 times (10
-  s of polls); the `SET_RX_SUBLINK_MODE` block is zeroed like every other one.
-- **Why:** S4 of the NVLink plan is the state machine and S3 StateLoad; the per-node library, the connection RPCs and
-  the lazy training trigger are S5. The token only has to be unique among the registered links.
+  ALT training to ACTIVE, `knvlinkTrainP2pLinksToActive`), the connection RPCs and the per-node library, exercised
+  offline against a simulated bridge of two and four GPUs. With `ga10x_nvlink=train` the per-node library, the
+  activation RPCs and the lazy trigger are stock's (with the differences of SD-274). The token is a per-library
+  counter; `POST_INITOPTIMIZE` is sent at most 11 times (10 s of polls); the `SET_RX_SUBLINK_MODE` block is zeroed
+  like every other one.
+- **Why:** the token only has to be unique among the registered links; 10 s is stock's thread timeout.
 - **Stock's likely reason:** one library per node is what lets two GPUs' links pair.
 - **Suspect it when:** with `train`, the `nvlink train:` lines show every request failing, INITPHASE1 or receiver
   detect failing on a GPU with a bridge, a GSP-RM error or Xid after them, or a link stuck in INITOPTIMIZE.
-- **Code:** `src/nvidia/src/gpu/nvlink_core.rs` (comments `stock divergence SD-272`), `src/nvidia/kernel/ga10x.rs`
-  (`nvlink_core_discovery`).
+- **Code:** `src/nvidia/src/gpu/nvlink_core.rs` (comments `stock divergence SD-272`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
 ### SD-273: `ga10x_nvlink=stateload` sends KernelNvlink's StateLoad after the boot, and a failure leaves NVLink absent
@@ -1622,6 +1620,48 @@ a new entry starts at SD-26.
   0, SYNC asks for training or safe mode at load, or the next stock load on the same GPU behaves differently.
 - **Code:** `src/nvidia/src/gpu/nvlink_stateload.rs` (comments `stock divergence SD-273`), `src/nvidia/kernel/ga10x.rs`
   (`nvlink_state_load`, `NvlinkGsp`).
+- **Status:** open (opt-in, default off). Not run on hardware.
+
+### SD-274: `ga10x_nvlink=train` joins the per-node NVLink library at its first operation and skips the CE remap
+
+- **Stock:** one NVLink core library per node (`nvlinkLibCtx`), guarded by its top-level lock (a semaphore,
+  `nvlink_lib_top_lock_acquire`) and per-link locks. A GPU joins it in KernelNvlink's StateLoad, at attach
+  (`kernel_nvlinkstate.c` 580.178.04 :415-535), and leaves it in StatePostUnload, at detach (:850-1060): each peer's
+  link to it is disconnected again (:973-986), its links and device unregistered, every other GPU's mask to it set to
+  0 (`UPDATE_PEER_LINK_MASK` `0x20800a7d`, `kernel_nvlinkcorelib.c` :515-568), which returns at a failed RPC and
+  leaves the device registered. The library runs lazily: `GET_NVLINK_STATUS` runs discovery and the bridge filter's
+  SYNC (`common_nvlinkapi.c` :862-890); the CE caps controls `0x20802a01`/`0x20802a03` (`kceGetDeviceCaps_IMPL`,
+  `kernel_ce.c` :528-538) and `0x20802a0a` (`kernel_ce_shared.c` :297-308) run discovery; the NV0000 P2P caps
+  controls (`0x127`, `0x12b`, `0x13a`) run `_gpumgrGetP2PCapsStatusOverNvLink` (`p2p_caps.c` :170-260): discovery,
+  pairing and training of the first GPU's links to each other one, and report NVLink P2P in their answer. Each new
+  connection gets `UPDATE_LINK_CONNECTION` (`0x20800a82`), `UPDATE_PEER_LINK_MASK` on both GPUs, SYNC and
+  `UPDATE_CURRENT_CONFIG` (`0x20800a78`), then the CE PCE-LCE remap (`knvlinkUpdateCurrentConfig_IMPL`,
+  `kernel_nvlink.c` :635-723, `kceTopLevelPceLceMappingsUpdate`). 620.85.02 is the same here but for the bitvector
+  forms, an `API_GPU_IN_RESET` check in `UpdateCurrentConfig` and an NVLE key clear at StatePostUnload.
+- **nvdriver:** StateLoad (SD-273) runs at boot without the RM API node lock and registers the GPU in a private
+  library; the per-node library (`ga10x.rs`, `NVLINK_LIB`, allocated with its first GPU and freed with its last) is
+  brought up to date at the start of each operation, under the node lock and one kernel mutex
+  (`nv_rs_nvlink_lib_lock`, `ga10x_adapter.c`) that stands for the top-level lock and every per-link lock: an active
+  `train` GPU whose StateLoad completed and that is attached joins with its GPU instance and UUID; a member no longer
+  active, attached at the same instance or loaded leaves. Teardown takes the GPU out (nothing is sent to it; peers get
+  their link and mask updates) and the device is unregistered even when a peer refused its mask update. The triggers
+  are stock's (STATUS answers with a failed discovery other than `NOT_READY`; CE caps ignore its status); the P2P
+  caps answer is nvdriver's own, which does not report NVLink P2P yet. The CE remap is not sent: CE caps and the
+  PCE-LCE map stay those of the boot. Each GPU's requests stop at its first transport error and are not sent while
+  its GSP-RM budget is spent (`nvlink_boot_budget_spent`).
+- **Why:** the RM API node lock is what keeps a GPU from going away while its GSP-RM is used, and boot does not hold
+  it; attach and detach (first open, last close) are where stock's StateLoad and StateUnload run, so membership
+  follows them at the next operation. One mutex is enough while every operation is serialized by the node lock. The
+  remap and the P2P caps answer need CE and P2P support over NVLink that nvdriver does not have yet; a peer's refusal
+  must not leave a GPU that is gone in the library.
+- **Stock's likely reason:** StateLoad has the GPU's state-machine locks; the remap moves copy engines onto the new
+  links for P2P copies.
+- **Suspect it when:** with `train` and a bridge, the links train but CUDA P2P over NVLink is not offered or copies
+  run over PCIe; an `nvlink library:` line says a GPU did not join; GSP-RM errors after `UPDATE_CURRENT_CONFIG`; a
+  GPU unbound while its peer stays shows the peer's mask still set.
+- **Code:** `src/nvidia/kernel/ga10x.rs` (`nvlink_library`, `nvlink_library_sync`, `nvlink_leave`, comments `stock
+  divergence SD-274`), `src/nvidia/kernel/gsp_route.rs` (P2P caps, CE caps and STATUS triggers),
+  `src/nvidia/src/gpu/nvlink_core.rs` (`update_current_config`, `remove_gpu`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
 ## Channel preemption

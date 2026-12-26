@@ -192,6 +192,7 @@ fn the_initoptimize_bound_is_ten_seconds_of_polls() {
 fn gpu(instance: u32, bus: u8) -> DeviceId {
     DeviceId {
         instance,
+        gpu_id: u32::from(bus) << 8,
         version: version::V3_1,
         domain: 0,
         bus,
@@ -201,7 +202,8 @@ fn gpu(instance: u32, bus: u8) -> DeviceId {
     }
 }
 
-/// Registers `gpus` GA102s with links `0..links` each, as StateLoad does.
+/// Registers `gpus` GA102s with links `0..links` each, as StateLoad does, with the masks StateLoad leaves
+/// (`nvlink_stateload` step 11: every link discovered and bridge-sensable, none connected or bridged).
 fn library(gpus: usize, links: u8) -> Box<CoreLib> {
     let mut lib = Box::<CoreLib>::default();
     for g in 0..gpus {
@@ -209,6 +211,12 @@ fn library(gpus: usize, links: u8) -> Box<CoreLib> {
         for l in 0..links {
             lib.add_link(d, l, version::V3_1).unwrap();
         }
+        let all = LinkMask([(1u64 << links) - 1, 0]);
+        lib.devices[d].masks = SyncIn {
+            discovered: all,
+            bridge_sensable: all,
+            ..SyncIn::default()
+        };
     }
     lib
 }
@@ -229,7 +237,13 @@ fn one_link_pair_golden_sequence() {
     sim.hs_delay = 2;
 
     let changed = lib.get_remote_device_info(&mut sim, 0);
-    assert_eq!(changed, [1, 1, 0, 0]);
+    assert_eq!(
+        changed,
+        Discovery {
+            status: 0,
+            changed: [1, 1, 0, 0]
+        }
+    );
     let want_discovery = lines(&[
         // _nvlink_core_all_links_initialized (nvlink_discovery.c :299-376)
         "0:0 GET_DL",
@@ -296,8 +310,22 @@ fn one_link_pair_golden_sequence() {
         "1:0 SET_DL POST_INITNEGOTIATE sync",
         // _nvlink_core_discover_topology: SIDs match, no token (nvlink_discovery.c :173-247)
         "0:0 GET_DL",
+        // knvlinkCoreGetRemoteDeviceInfo: the link is connected now (KT :226-257, KN :1617-1660)
+        "0 UPDATE_LINK_CONNECTION link=0 connected remote=11:0 type=2 sid=0x5100000000000002 pci=0x220410de lanes=0xf",
+        // _knvlinkActivateDiscoveredP2pConn (KT :1735-1793; KN :1029-1070)
+        "0 UPDATE_PEER_LINK_MASK inst=1 mask=0x1",
+        "1 UPDATE_LINK_CONNECTION link=0 connected remote=10:0 type=2 sid=0x5100000000000001 pci=0x220410de lanes=0xf",
+        "1 UPDATE_PEER_LINK_MASK inst=0 mask=0x1",
+        // knvlinkUpdateCurrentConfig on GPU 0, then on its peer (KT :1646-1662, :2475-2508; KN :635-723): the
+        // bridge filter's SYNC with the link passed receiver detect (kernel_nvlink_tu102.c :48-81)
+        "0 SYNC discovered=0x1 connected=0x1 sensable=0x1 bridged=0x1",
+        "0 UPDATE_CURRENT_CONFIG",
+        "1 SYNC discovered=0x1 connected=0x1 sensable=0x1 bridged=0x1",
+        "1 UPDATE_CURRENT_CONFIG",
     ]);
     assert_eq!(sim.log, want_discovery);
+    assert_eq!(lib.links_to_peer(0, 1), 1);
+    assert_eq!(lib.links_to_peer(1, 0), 1);
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
     let e00 = End { dev: 0, link: 0 };
     let e10 = End { dev: 1, link: 0 };
@@ -328,7 +356,10 @@ fn one_link_pair_golden_sequence() {
 
     // GPU 1's own discovery finds nothing left to do: no link of it is disconnected any more
     sim.log.clear();
-    assert_eq!(lib.get_remote_device_info(&mut sim, 1), [0; MAX_DEVICES]);
+    assert_eq!(
+        lib.get_remote_device_info(&mut sim, 1),
+        Discovery::default()
+    );
     assert!(sim.log.is_empty(), "{:?}", sim.log);
 
     let report = lib.train_p2p_links_to_active(&mut sim, Layout::R580, 0, 1);
@@ -423,6 +454,9 @@ fn four_crossed_links_pair_and_train() {
         let mut lib = library(2, 4);
         let mut sim = Sim::new(2, 4);
         sim.layout = layout;
+        for dev in lib.devices.iter_mut().take(2) {
+            dev.r620 = layout == Layout::R620;
+        }
         for i in 0..4 {
             sim.wire(0, i, 1, 3 - i);
         }
@@ -504,7 +538,7 @@ fn a_single_gpu_without_a_bridge_stops_at_receiver_detect() {
     let mut lib = library(1, 4);
     let mut sim = Sim::new(1, 4);
     let changed = lib.get_remote_device_info(&mut sim, 0);
-    assert_eq!(changed, [0; MAX_DEVICES]);
+    assert_eq!(changed, Discovery::default());
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
     let mut want = Vec::new();
     // all_links_initialized
@@ -663,7 +697,7 @@ fn a_dead_transport_leaves_the_links_disconnected() {
     sim.wire(0, 0, 1, 0);
     sim.dead_from = Some(20);
     let changed = lib.get_remote_device_info(&mut sim, 0);
-    assert_eq!(changed, [0; MAX_DEVICES]);
+    assert_eq!(changed, Discovery::default());
     assert_eq!(lib.conn_count, 0);
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
 }
@@ -745,16 +779,16 @@ fn one_gpu_registration_and_discovery() {
     };
     let mut slept = 0;
     let mut t = OneGpu::new(&mut one, |ms| slept += ms);
-    assert_eq!(lib.get_remote_device_info(&mut t, 0), [0; MAX_DEVICES]);
+    assert_eq!(lib.get_remote_device_info(&mut t, 0), Discovery::default());
     // 4 + 4 * 3 + 4 * 2 + 4 * 4 + 4: see a_single_gpu_without_a_bridge_stops_at_receiver_detect; a GA102 with no
     // bridge sent the same 44 (0x2c), 4 failed, under `ga10x_nvlink=train`
-    assert_eq!((t.sent, t.failed, t.transport_error), (44, 4, None));
+    assert_eq!((t.sent(), t.failed(), t.transport_error()), (44, 4, None));
     // a request for another device is not sent
     assert_eq!(
         t.control(1, CMD_CORE_CALLBACK, &mut [0; CORE_CALLBACK_BYTES]),
         NV_ERR_GENERIC
     );
-    assert_eq!(t.sent, 44);
+    assert_eq!(t.sent(), 44);
     let _ = t;
     assert_eq!(slept, 1);
 }
@@ -777,7 +811,413 @@ fn one_gpu_stops_at_the_first_transport_error() {
     let mut slept = 0;
     let mut t = OneGpu::new(&mut one, |ms| slept += ms);
     lib.get_remote_device_info(&mut t, 0);
-    assert_eq!((t.sent, t.transport_error), (7, Some(-110)));
+    assert_eq!((t.sent(), t.transport_error()), (7, Some(-110)));
     let _ = t;
     assert_eq!((one.calls, slept), (7, 0));
+}
+
+// --- the per-node library: activation, P2P caps, several GPUs, unload (S5) -------------------------------------------
+
+use super::sim::SimPorts;
+
+/// The sim's lines that are not a core-library request or a sleep: the activation RPCs, SYNC, `ARE_LINKS_TRAINED`,
+/// transport errors.
+fn rpcs(log: &[String]) -> Vec<String> {
+    log.iter()
+        .filter(|l| {
+            let first = l.split(' ').next().unwrap_or("");
+            !first.contains(':') && first != "sleep"
+        })
+        .cloned()
+        .collect()
+}
+
+/// A GPU instance at or past `NV_MAX_DEVICES` cannot index `peerLinkMasks`.
+#[test]
+fn registration_refuses_an_instance_past_the_peer_masks() {
+    let mut lib = Box::<CoreLib>::default();
+    assert_eq!(
+        lib.add_device(&gpu(MAX_INSTANCES as u32, 1)),
+        Err(RegisterError::Invalid)
+    );
+    assert_eq!(lib.add_device(&gpu(31, 1)), Ok(0));
+}
+
+/// The activation RPCs' blocks: offsets from A's and B's declarations (identical), sizes from both export tables.
+#[test]
+fn activation_rpcs_have_stocks_layout_and_sizes() {
+    let size = |abi, cmd| {
+        crate::rmapi::server::control_info_in(abi, cmd)
+            .unwrap()
+            .param_size as usize
+    };
+    for cmd in LIBRARY_COMMANDS {
+        assert_eq!(
+            size(crate::rmapi::abi::Abi::R580, cmd),
+            library_param_bytes(Layout::R580, cmd),
+            "{cmd:#x}"
+        );
+    }
+    assert_eq!(for_firmware(false), Some(Layout::R580));
+    {
+        let _reset = ResetProfile;
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        for cmd in LIBRARY_COMMANDS {
+            assert_eq!(
+                size(crate::rmapi::abi::Abi::Gmc, cmd),
+                library_param_bytes(Layout::R620, cmd),
+                "{cmd:#x}"
+            );
+        }
+        assert_eq!(for_firmware(true), Some(Layout::R620));
+    }
+    let mut l = Link {
+        lane_rxdet_status_mask: 0xf,
+        ..Link::default()
+    };
+    l.remote = RemoteEndInfo {
+        connected: true,
+        domain: 0x0102_0304,
+        bus: 0x41,
+        device: 2,
+        function: 3,
+        pci_device_id: 0x2204_10de,
+        device_type: DEVICE_TYPE_GPU,
+        link_number: 3,
+        chip_sid: 0x1122_3344_5566_7788,
+        ..RemoteEndInfo::default()
+    };
+    let mut b = [0xa5u8; UPDATE_LINK_CONNECTION_BYTES];
+    encode_link_connection(1, &l, &mut b);
+    let mut want = [0u8; UPDATE_LINK_CONNECTION_BYTES];
+    want[0] = 2; // remoteDeviceType
+    want[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes()); // remoteChipSid
+    want[16] = 1; // linkId
+    want[20] = 0xf; // laneRxdetStatusMask
+    want[24] = 3; // remoteLinkNumber
+    want[28..32].copy_from_slice(&0x2204_10deu32.to_le_bytes()); // remotePciDeviceId
+    want[32..36].copy_from_slice(&0x0102_0304u32.to_le_bytes()); // remoteDomain
+    want[36..40].copy_from_slice(&[0x41, 2, 3, 1]); // remoteBus, remoteDevice, remoteFunction, bConnected
+    assert_eq!(b, want);
+    let mut b = [0xa5u8; UPDATE_PEER_LINK_MASK_BYTES];
+    encode_peer_link_mask(5, 0xc, &mut b);
+    let mut want = [0u8; UPDATE_PEER_LINK_MASK_BYTES];
+    want[0] = 5; // gpuInst
+    want[8] = 0xc; // peerLinkMask
+    assert_eq!(b, want);
+}
+
+/// Two GA102s with an NV4 bridge, crossed, both layouts: a P2P-caps query (`p2p_caps.c` :170-260) from GPU 0 runs
+/// discovery, the activation RPCs of every link in stock's order, `UPDATE_CURRENT_CONFIG` on both GPUs, the
+/// connection check (no second discovery: GPU 1 counts four links back) and the training.
+#[test]
+fn nv4_crossed_pair_activation_golden() {
+    for layout in [Layout::R580, Layout::R620] {
+        let mut lib = library(2, 4);
+        let mut sim = Sim::new(2, 4);
+        sim.layout = layout;
+        for dev in lib.devices.iter_mut().take(2) {
+            dev.r620 = layout == Layout::R620;
+        }
+        for i in 0..4 {
+            sim.wire(0, i, 1, 3 - i);
+        }
+        let mut t = Routed::new(SimPorts::new(&mut sim), 0b11);
+        assert!(lib.p2p_caps_over_nvlink(&mut t, layout, &[Some(0), Some(1)]));
+        assert_eq!(t.transport_error, [None; MAX_DEVICES]);
+        let _ = t;
+        assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+        let ulc = |g: usize, link: usize, bus: u8, far: usize| {
+            std::format!(
+                "{g} UPDATE_LINK_CONNECTION link={link} connected remote={bus:02x}:{far} type=2 sid={:#x} pci=0x220410de lanes=0xf",
+                0x5100_0000_0000_0001u64 + u64::from(bus - 0x10)
+            )
+        };
+        let mut want = Vec::new();
+        // KT :226-257: each of GPU 0's links, in link order
+        for i in 0..4 {
+            want.push(ulc(0, i, 0x11, 3 - i));
+        }
+        // KT :1589-1643, :1735-1793: per link, the mask on GPU 0, the far end's record on GPU 1, its mask
+        for i in 0..4usize {
+            want.push(std::format!(
+                "0 UPDATE_PEER_LINK_MASK inst=1 mask={:#x}",
+                (1u64 << (i + 1)) - 1
+            ));
+            want.push(ulc(1, 3 - i, 0x10, i));
+            want.push(std::format!(
+                "1 UPDATE_PEER_LINK_MASK inst=0 mask={:#x}",
+                0xfu64 & !((1u64 << (3 - i)) - 1)
+            ));
+        }
+        for g in 0..2 {
+            want.push(std::format!(
+                "{g} SYNC discovered=0xf connected=0xf sensable=0xf bridged=0xf"
+            ));
+            want.push(std::format!("{g} UPDATE_CURRENT_CONFIG"));
+        }
+        // knvlinkTrainP2pLinksToActive (KT :681-787)
+        want.push(String::from("0 ARE_LINKS_TRAINED 0xf active_only=true"));
+        want.push(String::from("0 ARE_LINKS_TRAINED 0xf active_only=true"));
+        assert_eq!(rpcs(&sim.log), want, "{layout:?}");
+        assert_eq!(
+            (lib.links_to_peer(0, 1), lib.links_to_peer(1, 0)),
+            (0xf, 0xf)
+        );
+        for i in 0..4u8 {
+            assert!(lib.link(End { dev: 0, link: i }).master);
+            assert!(
+                !lib.link(End {
+                    dev: 1,
+                    link: 3 - i
+                })
+                .master
+            );
+        }
+    }
+}
+
+/// Four GA102s in one library, two bridged pairs (0-1, 2-3), each GPU with its own GSP-RM: the first discovery
+/// brings every registered link of all four GPUs up and pairs both connections; each pair is activated by its own
+/// query; a query between GPUs of different pairs finds no link, sends nothing more and trains nothing.
+#[test]
+fn four_gpus_share_one_library() {
+    let mut lib = library(4, 1);
+    let mut sim = Sim::new(4, 1);
+    sim.wire(0, 0, 1, 0);
+    sim.wire(2, 0, 3, 0);
+    let mut t = Routed::new(SimPorts::new(&mut sim), 0b1111);
+    assert!(lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(1)]));
+    assert!(t.sent.iter().all(|&n| n > 0), "{:?}", t.sent);
+    let log = t.ports.sim.log.clone();
+    for g in 0..4 {
+        assert!(
+            log.contains(&std::format!("{g}:0 SET_DL INITPHASE1 sync")),
+            "{g}"
+        );
+    }
+    assert!(!rpcs(&log)
+        .iter()
+        .any(|l| l.starts_with('2') || l.starts_with('3')));
+    assert_eq!(lib.conn_count, 2);
+    assert_eq!(lib.device(2).disconnected_links, 1);
+
+    t.ports.sim.log.clear();
+    assert!(lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(2), Some(3)]));
+    // nothing new registered: no core-library request before the activation (`bNewEndpoints`, :72)
+    assert_eq!(
+        rpcs(&t.ports.sim.log)[..4],
+        lines(&[
+            "2 UPDATE_LINK_CONNECTION link=0 connected remote=13:0 type=2 sid=0x5100000000000004 pci=0x220410de lanes=0xf",
+            "2 UPDATE_PEER_LINK_MASK inst=3 mask=0x1",
+            "3 UPDATE_LINK_CONNECTION link=0 connected remote=12:0 type=2 sid=0x5100000000000003 pci=0x220410de lanes=0xf",
+            "3 UPDATE_PEER_LINK_MASK inst=2 mask=0x1",
+        ])
+    );
+    assert_eq!(t.ports.sim.log[0], "2 UPDATE_LINK_CONNECTION link=0 connected remote=13:0 type=2 sid=0x5100000000000004 pci=0x220410de lanes=0xf");
+
+    t.ports.sim.log.clear();
+    assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(2)]));
+    assert!(t.ports.sim.log.is_empty(), "{:?}", t.ports.sim.log);
+    assert_eq!(
+        lib.p2p_connection_status(&mut t, 0, 2),
+        NV_ERR_NOT_SUPPORTED
+    );
+    // a GPU without KernelNvlink
+    assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), None]));
+    assert_eq!(t.transport_error, [None; MAX_DEVICES]);
+    let _ = t;
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// One GPU of a trained pair unloads: stock's StatePostUnload and purge (KS :973-1060) send only the peer's
+/// `UPDATE_PEER_LINK_MASK` 0 (KCL :540-552); the peer's link is disconnected again, the library keeps no trace of the
+/// GPU, and the peer's next discovery tells its GSP-RM the link is gone and sends nothing else. A GPU registered
+/// later takes the free slot.
+#[test]
+fn unloading_one_gpu_of_a_pair() {
+    let mut lib = library(2, 1);
+    let mut sim = Sim::new(2, 1);
+    sim.wire(0, 0, 1, 0);
+    assert!(lib.p2p_caps_over_nvlink(&mut sim, Layout::R580, &[Some(0), Some(1)]));
+    assert_eq!(
+        (
+            lib.registered_endpoints,
+            lib.connected_endpoints,
+            lib.not_connected_endpoints
+        ),
+        (2, 2, 0)
+    );
+
+    sim.log.clear();
+    assert_eq!(lib.remove_gpu(&mut sim, 1), 0);
+    assert_eq!(sim.log, lines(&["0 UPDATE_PEER_LINK_MASK inst=1 mask=0x0"]));
+    assert_eq!(lib.count, 1);
+    assert_eq!(lib.registered().collect::<Vec<_>>(), [0]);
+    assert!(!lib.device(1).registered && lib.device(1).count == 0);
+    assert_eq!(lib.device(1).peer_link_masks, [0; MAX_INSTANCES]);
+    assert_eq!(
+        (
+            lib.registered_endpoints,
+            lib.connected_endpoints,
+            lib.not_connected_endpoints
+        ),
+        (1, 0, 1)
+    );
+    assert_eq!((lib.conn_count, lib.device(0).disconnected_links), (0, 1));
+    assert_eq!(lib.device(0).peer_link_masks[1], 0);
+    let mut all = [End::default(); MAX_CONNS];
+    assert_eq!(lib.all_links(&mut all), 1);
+
+    sim.log.clear();
+    let r = lib.get_remote_device_info(&mut sim, 0);
+    assert_eq!(
+        r,
+        Discovery {
+            status: 0,
+            changed: [1, 0, 0, 0]
+        }
+    );
+    assert_eq!(
+        sim.log,
+        lines(&["0 UPDATE_LINK_CONNECTION link=0 disconnected lanes=0xf"])
+    );
+    assert!(!lib.link(End { dev: 0, link: 0 }).remote.connected);
+    sim.log.clear();
+    assert!(!lib.p2p_caps_over_nvlink(&mut sim, Layout::R580, &[Some(0), None]));
+    assert!(sim.log.is_empty(), "{:?}", sim.log);
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+
+    // removing it again, or a slot never used, does nothing
+    assert_eq!(lib.remove_gpu(&mut sim, 1), 0);
+    assert_eq!(lib.remove_gpu(&mut sim, 3), 0);
+    assert!(sim.log.is_empty());
+    assert_eq!(lib.add_device(&gpu(1, 0x11)), Ok(1));
+    assert_eq!(lib.registered().collect::<Vec<_>>(), [0, 1]);
+}
+
+/// A transport error on one GPU ends that GPU's conversation only: GPU 1's GSP-RM stops answering at its
+/// `UPDATE_LINK_CONNECTION` (its 26th request, after the 25 of discovery); the activation fails with it (KT
+/// :1779-1783), so no configuration update and no training follow, and GPU 0 is still reached afterwards.
+#[test]
+fn a_transport_error_on_one_gpu_only() {
+    let mut lib = library(2, 1);
+    let mut sim = Sim::new(2, 1);
+    sim.wire(0, 0, 1, 0);
+    let mut ports = SimPorts::new(&mut sim);
+    ports.error_from[1] = 25;
+    let mut t = Routed::new(ports, 0b11);
+    assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(1)]));
+    assert_eq!(t.transport_error, [None, Some(-110), None, None]);
+    assert_eq!(t.sent[1], 26);
+    assert_eq!(
+        rpcs(&t.ports.sim.log),
+        lines(&[
+            "0 UPDATE_LINK_CONNECTION link=0 connected remote=11:0 type=2 sid=0x5100000000000002 pci=0x220410de lanes=0xf",
+            "0 UPDATE_PEER_LINK_MASK inst=1 mask=0x1",
+            "1 (transport error) 0x20800a82",
+        ])
+    );
+    // GPU 1 is not reached again; GPU 0 is
+    t.ports.sim.log.clear();
+    let sent0 = t.sent[0];
+    assert_eq!(lib.update_current_config(&mut t, 1), NV_ERR_GENERIC);
+    assert_eq!(lib.update_current_config(&mut t, 0), 0);
+    assert_eq!(
+        t.ports.sim.log,
+        lines(&[
+            "0 SYNC discovered=0x1 connected=0x1 sensable=0x1 bridged=0x1",
+            "0 UPDATE_CURRENT_CONFIG",
+        ])
+    );
+    assert_eq!((t.sent[0], t.sent[1]), (sent0 + 2, 26));
+    let _ = t;
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// A GPU whose unanswered-request budget is spent is never sent a request; the other GPU's discovery runs alone
+/// (its link finds no far end), so the query reports no NVLink P2P and trains nothing.
+#[test]
+fn a_spent_budget_on_one_gpu_only() {
+    let mut lib = library(2, 1);
+    let mut sim = Sim::new(2, 1);
+    sim.wire(0, 0, 1, 0);
+    let mut ports = SimPorts::new(&mut sim);
+    ports.spent[1] = true;
+    let mut t = Routed::new(ports, 0b11);
+    assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(1)]));
+    assert_eq!(t.transport_error, [None, Some(0), None, None]);
+    assert_eq!((t.sent[1], t.ports.calls[1]), (0, 0));
+    assert!(t.sent[0] > 0);
+    assert!(
+        t.ports.sim.log.iter().all(|l| !l.starts_with('1')),
+        "{:?}",
+        t.ports.sim.log
+    );
+    assert!(rpcs(&t.ports.sim.log).is_empty(), "{:?}", t.ports.sim.log);
+    let _ = t;
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// One GA102 without a bridge through the per-node transport: a P2P-caps query for it alone (loopback, `p2p_caps.c`
+/// :204) runs the discovery, which sends the same 44 requests as before (4 failed, receiver detect), finds no link to
+/// itself and trains nothing: nothing is sent after the 44.
+#[test]
+fn a_single_gpu_sends_the_same_44_requests() {
+    let mut lib = Box::<CoreLib>::default();
+    let loaded = Loaded {
+        masks: SyncIn {
+            discovered: LinkMask([0xf, 0]),
+            bridge_sensable: LinkMask([0xf, 0]),
+            ..SyncIn::default()
+        },
+        initialized_links: 0,
+    };
+    let mut id = DeviceId::from_gpu_id(0x0001_4100, version::V3_1, 0x2204_10de);
+    id.uuid = [7; 16];
+    assert_eq!(
+        register_loaded(&mut lib, &kept_state(), &id, &loaded),
+        Ok(0)
+    );
+    assert_eq!(
+        (
+            lib.device(0).gpu_id,
+            lib.device(0).uuid,
+            lib.device(0).masks
+        ),
+        (0x0001_4100, [7; 16], loaded.masks)
+    );
+    assert!(lib.new_endpoints && lib.registered_endpoints == 4);
+    let mut sim = Sim::new(1, 4);
+    let mut t = Routed::new(SimPorts::new(&mut sim), 0b1);
+    assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0)]));
+    assert_eq!(
+        (t.sent[0], t.failed[0], t.transport_error[0]),
+        (44, 4, None)
+    );
+    assert!(rpcs(&t.ports.sim.log).is_empty(), "{:?}", t.ports.sim.log);
+    // a second query sends nothing
+    t.ports.sim.log.clear();
+    assert!(!lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0)]));
+    assert_eq!(t.sent[0], 44);
+    let _ = t;
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// Unregistering a device takes each of its links out (`nvlink_lib_unregister_device`): an unconnected link takes one
+/// from `notConnectedEndpoints`, wrapping as stock's `NvU32` does; the slot is free and clean for the next GPU.
+#[test]
+fn unregistering_a_device_leaves_a_clean_slot() {
+    let mut lib = library(2, 2);
+    lib.devices[1].peer_link_masks[0] = 3;
+    lib.devices[1].initialized_links = 3;
+    lib.unregister_device(1);
+    assert_eq!((lib.count, lib.registered_endpoints), (1, 2));
+    assert_eq!(lib.not_connected_endpoints, 0u32.wrapping_sub(2));
+    let d = lib.device(1);
+    assert!(!d.registered && d.count == 0 && d.enabled_links == 0 && d.initialized_links == 0);
+    assert_eq!(d.peer_link_masks, [0; MAX_INSTANCES]);
+    assert!(d.links.iter().all(|l| !l.registered && !l.remote.connected));
+    assert_eq!(lib.add_device(&gpu(4, 0x14)), Ok(1));
+    assert_eq!(lib.add_link(1, 0, 6).map(|e| lib.link(e).token), Ok(5));
 }

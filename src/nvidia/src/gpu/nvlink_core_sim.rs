@@ -583,6 +583,111 @@ impl Sim {
     }
 }
 
+impl Sim {
+    /// The activation RPCs (`UPDATE_LINK_CONNECTION`, `UPDATE_PEER_LINK_MASK`, `UPDATE_CURRENT_CONFIG`) on GPU `g`,
+    /// each logged with what it carries; a block of another size is a violation.
+    fn activation(&mut self, g: usize, cmd: u32, b: &mut [u8]) -> u32 {
+        let want = library_param_bytes(self.layout, cmd);
+        if b.len() != want {
+            self.violations
+                .push(format!("{g}: {cmd:#x} has {} B", b.len()));
+            return NV_ERR_GENERIC;
+        }
+        match cmd {
+            CMD_UPDATE_LINK_CONNECTION => {
+                let line = if b[39] != 0 {
+                    format!(
+                        "{g} UPDATE_LINK_CONNECTION link={} connected remote={:02x}:{} type={} sid={:#x} pci={:#x} lanes={:#x}",
+                        idx::u32(b, 16),
+                        b[36],
+                        idx::u32(b, 24),
+                        idx::u64(b, 0),
+                        idx::u64(b, 8),
+                        idx::u32(b, 28),
+                        idx::u32(b, 20)
+                    )
+                } else {
+                    format!(
+                        "{g} UPDATE_LINK_CONNECTION link={} disconnected lanes={:#x}",
+                        idx::u32(b, 16),
+                        idx::u32(b, 20)
+                    )
+                };
+                self.log.push(line);
+            }
+            CMD_UPDATE_PEER_LINK_MASK => {
+                if b[4..8].iter().any(|&x| x != 0) {
+                    self.violations.push(format!("{g}: peer link mask padding"));
+                }
+                self.log.push(format!(
+                    "{g} UPDATE_PEER_LINK_MASK inst={} mask={:#x}",
+                    idx::u32(b, 0),
+                    idx::u64(b, 8)
+                ));
+            }
+            _ => {
+                if b[0] != 0 {
+                    self.violations.push(format!("{g}: current config input"));
+                }
+                self.log.push(format!("{g} UPDATE_CURRENT_CONFIG"));
+            }
+        }
+        NV_OK
+    }
+}
+
+/// [`Sim`] as each GPU's GSP-RM for a [`Routed`] transport: device `d` is simulated GPU `gpu[d]`. Device `d`'s
+/// requests from its `error_from[d]`-th on (counted from 0) are transport errors (`-110`), and `spent[d]` says its
+/// unanswered-request budget is spent.
+pub struct SimPorts<'a> {
+    pub sim: &'a mut Sim,
+    pub gpu: [usize; MAX_DEVICES],
+    pub error_from: [usize; MAX_DEVICES],
+    pub calls: [usize; MAX_DEVICES],
+    pub spent: [bool; MAX_DEVICES],
+}
+
+impl<'a> SimPorts<'a> {
+    pub fn new(sim: &'a mut Sim) -> SimPorts<'a> {
+        SimPorts {
+            sim,
+            gpu: [0, 1, 2, 3],
+            error_from: [usize::MAX; MAX_DEVICES],
+            calls: [0; MAX_DEVICES],
+            spent: [false; MAX_DEVICES],
+        }
+    }
+}
+
+impl GpuPorts for SimPorts<'_> {
+    fn control(
+        &mut self,
+        dev: usize,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<Result<(u32, bool), i32>> {
+        let g = *self.gpu.get(dev)?;
+        if g >= self.sim.gpus.len() {
+            return None;
+        }
+        let n = self.calls[dev];
+        self.calls[dev] += 1;
+        if n >= self.error_from[dev] {
+            self.sim.log.push(format!("{g} (transport error) {cmd:#x}"));
+            return Some(Err(-110));
+        }
+        Some(Ok((self.sim.control(g, cmd, params), true)))
+    }
+
+    fn spent(&mut self, dev: usize) -> bool {
+        self.spent[dev]
+    }
+
+    fn sleep_ms(&mut self, ms: u32) {
+        self.sim.sleep_ms(ms);
+    }
+}
+
 /// [`Sim`]'s GPU 0 as one GPU's GSP-RM transport ([`gsp::ProbeTransport`]): every control from the `error_from`-th
 /// on (counted from 1 after the first `error_from`) is a transport error (`-110`).
 pub struct OneSim {
@@ -624,6 +729,9 @@ impl CoreTransport for Sim {
                 self.core_callback(dev, params)
             }
             gsp::CMD_ARE_LINKS_TRAINED => self.are_links_trained(dev, params),
+            CMD_UPDATE_LINK_CONNECTION | CMD_UPDATE_PEER_LINK_MASK | CMD_UPDATE_CURRENT_CONFIG => {
+                self.activation(dev, cmd, params)
+            }
             _ => match self.stateload_control(dev, cmd, params) {
                 Some(st) => st,
                 None => {

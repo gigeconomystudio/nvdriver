@@ -23,21 +23,28 @@
 //!    OFF to SWCFG (`nvlink_core_init_links_from_off_to_swcfg`, `nvlink_initialize.c` :38-281) and pairs them by the
 //!    system IDs (SIDs) MINION learnt in INITNEGOTIATE (`_nvlink_core_discover_topology`, `nvlink_discovery.c`
 //!    :133-267).
-//! 3. Activation of each new GPU connection (`_knvlinkActivateDiscoveredP2pConn`, KT :1707-1837): the CPU-side state
-//!    is ported ([`CoreLib::get_remote_device_info`]); its RPCs are not (S5, below).
+//! 3. Activation of each new GPU connection (`_knvlinkActivateDiscoveredConns` / `_knvlinkActivateDiscoveredP2pConn`,
+//!    KT :1565-1837, inside step 2): `UPDATE_LINK_CONNECTION` (`0x20800a82`) for each link whose connected state
+//!    changed, `UPDATE_PEER_LINK_MASK` (`0x20800a7d`) on both GPUs, then `knvlinkUpdateCurrentConfig` (KN :635-723:
+//!    the bridge filter's SYNC `0x20803039`, `UPDATE_CURRENT_CONFIG` `0x20800a78`) on this GPU and on every peer.
 //! 4. Training (`knvlinkTrainP2pLinksToActive_IMPL`, KT :588-818; [`CoreLib::train_p2p_links_to_active`]):
 //!    `ARE_LINKS_TRAINED` (`0x20800a90`), the core library's ALT sequence (`nvlink_core_train_intranode_conns_from_
-//!    swcfg_to_active_ALT`, `nvlink_training.c` :1004-1181), `ARE_LINKS_TRAINED` again.
+//!    swcfg_to_active_ALT`, `nvlink_training.c` :1004-1181), `ARE_LINKS_TRAINED` again; reached from a P2P-caps query
+//!    ([`CoreLib::p2p_caps_over_nvlink`], `p2p_caps.c` :170-260).
+//! 5. Unload (`knvlinkStatePostUnload_IMPL` and `_knvlinkPurgeState`, KS :850-1060; [`CoreLib::remove_gpu`]): the
+//!    peers' links back to disconnected, the links and the device unregistered, `UPDATE_PEER_LINK_MASK` 0 on each
+//!    peer.
 //!
 //! StateLoad's own controls (SYNC `0x20803039`, `0x2080303b`, `0x20800a8f`, ENABLE_LINKS `0x2080303a`, ...) are in
 //! `nvlink_stateload` (S3), which registers the GPU at stock's two points (`add_device`, [`add_enabled_links`]).
 //!
-//! Not here (stock divergence SD-272): the RPCs of step 3 (`UPDATE_LINK_CONNECTION` `0x20800a82`, `UPDATE_PEER_LINK_MASK`
-//! `0x20800a7d`, SYNC + `UPDATE_CURRENT_CONFIG` `0x20800a78` and the CE remap; S5); shutdown and L2 (S9); NVSwitch,
-//! sysmem links, ALI and NVLink 4.0+ (`add_device` refuses any IP version but 3.0 and 3.1).
+//! Not here: the CE remap `knvlinkUpdateCurrentConfig` ends with (stock divergence SD-274); shutdown and L2 (S9);
+//! NVSwitch, sysmem links, ALI and NVLink 4.0+ (`add_device` refuses any IP version but 3.0 and 3.1). The AN0 token
+//! is a counter (SD-272).
 
 use super::nvlink_gsp::{self as gsp, Layout, LinkMask};
 use super::nvlink_gsp_ctrl::version;
+use super::nvlink_stateload::{self as sl, SyncIn};
 use crate::le::idx;
 
 /// `NV2080_CTRL_CMD_INTERNAL_NVLINK_CORE_CALLBACK` (`ctrl2080internal.h` A :4595, B the same).
@@ -45,6 +52,52 @@ pub const CMD_CORE_CALLBACK: u32 = 0x2080_0a24;
 /// The controls the core library and its training glue send: `CORE_CALLBACK` and `ARE_LINKS_TRAINED`.
 pub fn is_core_command(cmd: u32) -> bool {
     cmd == CMD_CORE_CALLBACK || cmd == gsp::CMD_ARE_LINKS_TRAINED
+}
+
+/// `NV2080_CTRL_CMD_INTERNAL_NVLINK_UPDATE_CURRENT_CONFIG`: `NvBool bNvlinkSysmemEnabled` (out), 1 B (`ctrl2080internal.h`
+/// A :4803-4806, B :4873-4876).
+pub const CMD_UPDATE_CURRENT_CONFIG: u32 = 0x2080_0a78;
+pub const UPDATE_CURRENT_CONFIG_BYTES: usize = 1;
+/// `NV2080_CTRL_CMD_INTERNAL_NVLINK_UPDATE_PEER_LINK_MASK`: `NvU32 gpuInst`, `NvU64 peerLinkMask` at 8; 16 B (A
+/// :4820-4825, B :4890-4895).
+pub const CMD_UPDATE_PEER_LINK_MASK: u32 = 0x2080_0a7d;
+pub const UPDATE_PEER_LINK_MASK_BYTES: usize = 16;
+/// `NV2080_CTRL_CMD_INTERNAL_NVLINK_UPDATE_LINK_CONNECTION`: 40 B (A :4843-4857, B :4913-4927), offsets in
+/// [`encode_link_connection`].
+pub const CMD_UPDATE_LINK_CONNECTION: u32 = 0x2080_0a82;
+pub const UPDATE_LINK_CONNECTION_BYTES: usize = 40;
+
+/// The controls of the core library's operations after StateLoad (discovery, activation, training, unload), each
+/// with its size in A and B: the core-library ones, the activation RPCs and the bridge filter's SYNC.
+pub const LIBRARY_COMMANDS: [u32; 6] = [
+    CMD_CORE_CALLBACK,
+    gsp::CMD_ARE_LINKS_TRAINED,
+    CMD_UPDATE_LINK_CONNECTION,
+    CMD_UPDATE_PEER_LINK_MASK,
+    CMD_UPDATE_CURRENT_CONFIG,
+    sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO,
+];
+
+/// Whether `cmd` is one of [`LIBRARY_COMMANDS`].
+pub fn is_library_command(cmd: u32) -> bool {
+    LIBRARY_COMMANDS.contains(&cmd)
+}
+
+/// The size of each of [`LIBRARY_COMMANDS`] in `layout`.
+pub const fn library_param_bytes(layout: Layout, cmd: u32) -> usize {
+    match cmd {
+        CMD_CORE_CALLBACK => CORE_CALLBACK_BYTES,
+        CMD_UPDATE_LINK_CONNECTION => UPDATE_LINK_CONNECTION_BYTES,
+        CMD_UPDATE_PEER_LINK_MASK => UPDATE_PEER_LINK_MASK_BYTES,
+        CMD_UPDATE_CURRENT_CONFIG => UPDATE_CURRENT_CONFIG_BYTES,
+        _ => sl::param_bytes(layout, cmd),
+    }
+}
+
+/// The layout of the booted GSP-RM firmware when its export table gives every control of [`LIBRARY_COMMANDS`] that
+/// layout's size; else `None`, and the library sends nothing.
+pub fn for_firmware(gmc: bool) -> Option<Layout> {
+    Layout::for_firmware_of(gmc, &LIBRARY_COMMANDS, library_param_bytes)
 }
 
 /// `NV2080_CTRL_INTERNAL_NVLINK_CORE_CALLBACK_PARAMS`: 64 B in A and B (identical declarations, A :4336-4593).
@@ -145,6 +198,9 @@ pub const INITOPTIMIZE_MAX_POLLS: u32 =
 /// (KT :811), and `NV_ERR_GENERIC`.
 pub const NV_ERR_INVALID_STATE: u32 = 0x40;
 pub const NV_ERR_GENERIC: u32 = 0xffff;
+/// `NV_ERR_INVALID_ARGUMENT` and `NV_ERR_NOT_SUPPORTED` (`knvlinkGetP2pConnectionStatus_IMPL`, KN :470-628).
+pub const NV_ERR_INVALID_ARGUMENT: u32 = crate::rmapi::status::INVALID_ARGUMENT.0;
+pub const NV_ERR_NOT_SUPPORTED: u32 = crate::rmapi::status::NOT_SUPPORTED.0;
 
 /// Field offsets of `NV2080_CTRL_INTERNAL_NVLINK_CORE_CALLBACK_PARAMS`, from a C `offsetof` probe compiled from A's and
 /// B's `ctrl2080internal.h` (the same in both).
@@ -384,6 +440,8 @@ pub trait CoreTransport {
 /// Most devices and links per device this port keeps (GA10x has 4 links, GA100 12).
 pub const MAX_DEVICES: usize = 4;
 pub const MAX_LINKS: usize = 12;
+/// `NV_MAX_DEVICES`: the GPU instances `peerLinkMasks` is indexed by (`kernel_nvlink.h` A :331).
+pub const MAX_INSTANCES: usize = 32;
 const MAX_CONNS: usize = MAX_DEVICES * MAX_LINKS;
 
 /// One end of a link: device index and link number.
@@ -450,8 +508,11 @@ pub struct Link {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Device {
     pub registered: bool,
-    /// `gpuGetInstance`: orders the link masters (KT :1816-1829).
+    /// `gpuGetInstance`: orders the link masters (KT :1816-1829) and indexes `peerLinkMasks`; below
+    /// [`MAX_INSTANCES`].
     pub instance: u32,
+    /// The RM GPU ID: which GPU's GSP-RM a request for this device goes to (not stock's; its `OBJGPU`).
+    pub gpu_id: u32,
     /// `ipVerNvlink` (`link->version`, KCL :427).
     pub version: u32,
     pub domain: u32,
@@ -461,19 +522,53 @@ pub struct Device {
     pub uuid: [u8; 16],
     pub enabled_links: u64,
     pub disconnected_links: u64,
-    /// `initializedLinks` from GSP-RM's last SYNC in StateLoad (`nvlink_stateload`); 0 without it.
+    /// `initializedLinks` from GSP-RM's last SYNC answer (StateLoad's, then the bridge filter's); 0 without it.
     pub initialized_links: u64,
+    /// KernelNvlink's masks a SYNC sends (`discoveredLinks`, `connectedLinksMask`, `bridgeSensableLinks`,
+    /// `bridgedLinks`): StateLoad's, then the bridge filter's (`knvlinkFilterBridgeLinks_TU102`).
+    pub masks: SyncIn,
+    /// The booted GSP-RM has 620's layout of SYNC (A's otherwise).
+    pub r620: bool,
+    /// `PDB_PROP_GPU_NVLINK_SYSMEM` from `UPDATE_CURRENT_CONFIG`'s answer (KN :690).
+    pub nvlink_sysmem: bool,
+    /// `peerLinkMasks`: the links to the GPU of each instance (`knvlinkSetLinkMaskToPeer_IMPL`, KN :1029-1070).
+    pub peer_link_masks: [u64; MAX_INSTANCES],
     /// The links in registration order (`FOR_EACH_LINK_REGISTERED`).
     pub order: [u8; MAX_LINKS],
     pub count: u8,
     pub links: [Link; MAX_LINKS],
 }
 
+impl Device {
+    /// Back to "not registered", field by field: a whole-struct store of this size would be a `memset` call, which
+    /// the kernel object must not make. The link records were cleared by `remove_link`.
+    fn clear(&mut self) {
+        self.registered = false;
+        self.instance = 0;
+        self.gpu_id = 0;
+        self.version = 0;
+        self.enabled_links = 0;
+        self.disconnected_links = 0;
+        self.initialized_links = 0;
+        self.masks = SyncIn::default();
+        self.nvlink_sysmem = false;
+        // a zero the compiler cannot see, so the 256-byte array is not cleared with a `memset` call (kernel object)
+        let zero = core::hint::black_box(0u64);
+        for m in self.peer_link_masks.iter_mut() {
+            *m = zero;
+        }
+        self.count = 0;
+    }
+}
+
 /// `nvlinkLibCtx` and the registered devices. All-zero is an empty library (the kernel allocates it zeroed on the
 /// heap: it is several kilobytes, and every method takes it by reference).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreLib {
+    /// The device slots; a removed device's slot is free for the next one.
     pub devices: [Device; MAX_DEVICES],
+    /// The registered devices' slots in registration order (stock's device list), `count` of them.
+    pub order: [u8; MAX_DEVICES],
     pub count: u8,
     pub registered_endpoints: u32,
     pub connected_endpoints: u32,
@@ -485,12 +580,16 @@ pub struct CoreLib {
     pub conns: [(End, End); MAX_CONNS],
     pub conn_count: u8,
     tokens: u64,
+    /// The parameters of SYNC (up to 224 bytes) and `ARE_LINKS_TRAINED` (up to 160): kept here, on the heap, rather
+    /// than in a stack array, whose zeroing the compiler turns into a `memset` call the kernel object may not make.
+    params: [u8; SYNC_MAX_BYTES],
 }
 
 impl Default for CoreLib {
     fn default() -> Self {
         CoreLib {
             devices: [Device::default(); MAX_DEVICES],
+            order: [0; MAX_DEVICES],
             count: 0,
             registered_endpoints: 0,
             connected_endpoints: 0,
@@ -502,6 +601,7 @@ impl Default for CoreLib {
             conns: [(End { dev: 0, link: 0 }, End { dev: 0, link: 0 }); MAX_CONNS],
             conn_count: 0,
             tokens: 0,
+            params: [0; SYNC_MAX_BYTES],
         }
     }
 }
@@ -525,6 +625,7 @@ pub struct ConnInfo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceId {
     pub instance: u32,
+    pub gpu_id: u32,
     pub version: u32,
     pub domain: u32,
     pub bus: u8,
@@ -556,6 +657,66 @@ pub struct TrainReport {
     pub skipped: bool,
 }
 
+/// The outcome of [`CoreLib::get_remote_device_info`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Discovery {
+    /// `NV_OK` or the failing RPC's status (KT :252-256, :1631-1638).
+    pub status: u32,
+    /// The links whose connected state changed, on every device (bit `link` of entry `dev`): those
+    /// `UPDATE_LINK_CONNECTION` was sent for.
+    pub changed: [u64; MAX_DEVICES],
+}
+
+/// The largest SYNC block (B's).
+const SYNC_MAX_BYTES: usize = sl::param_bytes(Layout::R620, sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO);
+
+/// `NV2080_CTRL_INTERNAL_NVLINK_UPDATE_LINK_CONNECTION_PARAMS` as `knvlinkUpdateLinkConnectionStatus_IMPL` fills it
+/// from link `link_id`'s record (KN :1626-1641; zeroed first). Offsets from A's and B's declaration (identical):
+/// `remoteDeviceType` (`NvU64`) +0, `remoteChipSid` +8, `linkId` +16, `laneRxdetStatusMask` +20, `remoteLinkNumber`
+/// +24, `remotePciDeviceId` +28, `remoteDomain` +32, `remoteBus` +36, `remoteDevice` +37, `remoteFunction` +38,
+/// `bConnected` +39.
+pub fn encode_link_connection(
+    link_id: u32,
+    l: &Link,
+    out: &mut [u8; UPDATE_LINK_CONNECTION_BYTES],
+) {
+    let r = &l.remote;
+    idx::zero(out);
+    idx::put_u64(out, 0, u64::from(r.device_type));
+    idx::put_u64(out, 8, r.chip_sid);
+    idx::put_u32(out, 16, link_id);
+    idx::put_u32(out, 20, l.lane_rxdet_status_mask);
+    idx::put_u32(out, 24, r.link_number);
+    idx::put_u32(out, 28, r.pci_device_id);
+    idx::put_u32(out, 32, r.domain);
+    out[36] = r.bus;
+    out[37] = r.device;
+    out[38] = r.function;
+    out[39] = u8::from(r.connected);
+}
+
+/// `NV2080_CTRL_INTERNAL_NVLINK_UPDATE_PEER_LINK_MASK_PARAMS` (KN :1043-1047; zeroed first).
+pub fn encode_peer_link_mask(
+    gpu_inst: u32,
+    mask: u64,
+    out: &mut [u8; UPDATE_PEER_LINK_MASK_BYTES],
+) {
+    idx::zero(out);
+    idx::put_u32(out, 0, gpu_inst);
+    idx::put_u64(out, 8, mask);
+}
+
+impl Device {
+    /// The layout SYNC goes out in.
+    pub fn layout(&self) -> Layout {
+        if self.r620 {
+            Layout::R620
+        } else {
+            Layout::R580
+        }
+    }
+}
+
 impl CoreLib {
     pub fn device(&self, d: usize) -> &Device {
         &self.devices[d]
@@ -573,25 +734,70 @@ impl CoreLib {
         self.devices[usize::from(e.dev)].version
     }
 
+    /// Whether `d` is a registered device's slot.
+    pub fn is_device(&self, d: usize) -> bool {
+        d < MAX_DEVICES && self.devices[d].registered
+    }
+
+    /// The registered devices' slots, in registration order.
+    pub fn registered(&self) -> impl Iterator<Item = usize> + '_ {
+        self.order
+            .iter()
+            .take(usize::from(self.count))
+            .map(|&d| usize::from(d))
+    }
+
+    /// The registered device whose GPU has RM GPU ID `gpu_id`.
+    pub fn device_of_gpu(&self, gpu_id: u32) -> Option<usize> {
+        self.registered()
+            .find(|&d| self.devices[d].gpu_id == gpu_id)
+    }
+
+    /// The registered device of GPU instance `instance` (`gpumgrGetGpu`).
+    fn device_of_instance(&self, instance: usize) -> Option<usize> {
+        self.registered()
+            .find(|&d| self.devices[d].instance as usize == instance)
+    }
+
+    /// The registered devices in GPU-instance order (`gpumgrGetNextGpu`), `n` of them.
+    fn by_instance(&self) -> ([usize; MAX_DEVICES], usize) {
+        let mut out = [0usize; MAX_DEVICES];
+        let mut n = 0;
+        for d in self.registered() {
+            let mut i = n;
+            while i > 0 && self.devices[out[i - 1]].instance > self.devices[d].instance {
+                out[i] = out[i - 1];
+                i -= 1;
+            }
+            out[i] = d;
+            n += 1;
+        }
+        (out, n)
+    }
+
     /// `knvlinkCoreAddDevice_IMPL` (KCL :134-247) and `nvlink_lib_register_device` (`nvlink_kern_registration_entry.c`
-    /// A :43-86, appended to the device list): the device index.
+    /// A :43-86, appended to the device list): the device's slot. The instance must index `peerLinkMasks`.
     pub fn add_device(&mut self, id: &DeviceId) -> Result<usize, RegisterError> {
         if id.version != version::V3_0 && id.version != version::V3_1 {
             return Err(RegisterError::Version);
         }
-        let d = usize::from(self.count);
-        if d >= MAX_DEVICES {
-            return Err(RegisterError::Full);
+        if id.instance as usize >= MAX_INSTANCES {
+            return Err(RegisterError::Invalid);
         }
+        let Some(d) = (0..MAX_DEVICES).find(|&d| !self.devices[d].registered) else {
+            return Err(RegisterError::Full);
+        };
         let dev = &mut self.devices[d];
         dev.registered = true;
         dev.instance = id.instance;
+        dev.gpu_id = id.gpu_id;
         dev.version = id.version;
         dev.domain = id.domain;
         dev.bus = id.bus;
         dev.device = id.device;
         dev.pci_device_id = id.pci_device_id;
         dev.uuid = id.uuid;
+        self.order[usize::from(self.count)] = d as u8;
         self.count += 1;
         Ok(d)
     }
@@ -601,7 +807,7 @@ impl CoreLib {
     /// `nvlink_lib_register_link` (registration entry A :246-317: appended, a new token, `bNewEndpoints`).
     pub fn add_link(&mut self, d: usize, link: u8, ip_ver_dlpl: u32) -> Result<End, RegisterError> {
         let l = usize::from(link);
-        if d >= usize::from(self.count) || l >= MAX_LINKS || self.devices[d].links[l].registered {
+        if !self.is_device(d) || l >= MAX_LINKS || self.devices[d].links[l].registered {
             return Err(RegisterError::Invalid);
         }
         self.tokens += 1;
@@ -630,18 +836,79 @@ impl CoreLib {
     /// `FOR_EACH_LINK_REGISTERED`). Gives how many were written.
     pub fn all_links(&self, out: &mut [End; MAX_CONNS]) -> usize {
         let mut n = 0;
-        for (d, dev) in self
-            .devices
-            .iter()
-            .enumerate()
-            .take(usize::from(self.count))
-        {
+        for d in self.registered() {
+            let dev = &self.devices[d];
             for &link in dev.order.iter().take(usize::from(dev.count)) {
                 out[n] = End { dev: d as u8, link };
                 n += 1;
             }
         }
         n
+    }
+
+    /// `nvlink_lib_unregister_link` (registration entry A :347-460) as `knvlinkCoreRemoveLink_IMPL` calls it (KCL
+    /// :478-504): the link's connection removed (`nvlink_core_remove_intranode_conn`, `nvlink_conn_mgmt.c` A
+    /// :227-257), the counters as stock keeps them (`NvU32`: a link that was not connected takes one from
+    /// `notConnectedEndpoints`, which wraps as in stock), the link out of the device's list, and KernelNvlink's
+    /// `remoteEndInfo.bConnected` cleared (the record is dropped whole here).
+    pub fn remove_link(&mut self, e: End) {
+        let (d, l) = (usize::from(e.dev), usize::from(e.link));
+        if !self.is_device(d) || l >= MAX_LINKS || !self.devices[d].links[l].registered {
+            return;
+        }
+        let at = self
+            .conns
+            .iter()
+            .take(usize::from(self.conn_count))
+            .position(|c| c.0 == e || c.1 == e);
+        match at {
+            Some(i) => {
+                let (e0, e1) = self.conns[i];
+                for j in i + 1..usize::from(self.conn_count) {
+                    self.conns[j - 1] = self.conns[j];
+                }
+                self.conn_count -= 1;
+                if e0 == e1 {
+                    self.connected_endpoints = self.connected_endpoints.wrapping_sub(1);
+                } else {
+                    self.connected_endpoints = self.connected_endpoints.wrapping_sub(2);
+                    self.not_connected_endpoints = self.not_connected_endpoints.wrapping_add(1);
+                }
+            }
+            None => self.not_connected_endpoints = self.not_connected_endpoints.wrapping_sub(1),
+        }
+        self.registered_endpoints = self.registered_endpoints.wrapping_sub(1);
+        let dev = &mut self.devices[d];
+        let n = usize::from(dev.count);
+        if let Some(i) = dev.order.iter().take(n).position(|&x| x == e.link) {
+            for j in i + 1..n {
+                dev.order[j - 1] = dev.order[j];
+            }
+            dev.count -= 1;
+        }
+        // the record is rewritten whole when the link is registered again (`add_link`)
+        dev.links[l].registered = false;
+        dev.links[l].remote.connected = false;
+    }
+
+    /// `nvlink_lib_unregister_device` (registration entry A :114-230): each link still registered as
+    /// [`Self::remove_link`] does, then the device out of the list and its slot free.
+    fn unregister_device(&mut self, d: usize) {
+        if !self.is_device(d) {
+            return;
+        }
+        while self.devices[d].count > 0 {
+            let link = self.devices[d].order[0];
+            self.remove_link(End { dev: d as u8, link });
+        }
+        let n = usize::from(self.count);
+        if let Some(i) = self.order.iter().take(n).position(|&x| usize::from(x) == d) {
+            for j in i + 1..n {
+                self.order[j - 1] = self.order[j];
+            }
+            self.count -= 1;
+        }
+        self.devices[d].clear();
     }
 
     // --- KCB: each link handler, one `0x20800a24` ------------------------------------------------------------------
@@ -1433,19 +1700,16 @@ impl CoreLib {
 
     // --- KernelNvlink: discovery and activation (KT) --------------------------------------------------------------
 
-    /// `knvlinkCoreGetRemoteDeviceInfo_IMPL` (KT :72-285) on a GPU without NVSwitch or fabric manager: the core
-    /// library's answer for each still-disconnected link, kept as the link's far end, then the CPU-side state of
-    /// `_knvlinkActivateDiscoveredConns` / `_knvlinkActivateDiscoveredP2pConn` (KT :1565-1837) for each link that is
-    /// now connected to a GPU. Gives the links whose connected state changed, on every device (bit `link` of entry
-    /// `dev`): stock sends `UPDATE_LINK_CONNECTION` (`0x20800a82`) for each (KT :249-257, :1776-1784), which is S5's.
-    pub fn get_remote_device_info<T: CoreTransport>(
-        &mut self,
-        t: &mut T,
-        d: usize,
-    ) -> [u64; MAX_DEVICES] {
-        let mut changed = [0u64; MAX_DEVICES];
-        if d >= usize::from(self.count) {
-            return changed;
+    /// `knvlinkCoreGetRemoteDeviceInfo_IMPL` (KT :72-285) on a GPU without NVSwitch, fabric manager or ALI: the core
+    /// library's answer for each still-disconnected link, kept as the link's far end, with `UPDATE_LINK_CONNECTION`
+    /// for each link whose connected state changed (KT :226-257; its failure ends it), then
+    /// `_knvlinkActivateDiscoveredConns` ([`Self::activate_discovered_conns`]). The report's status is the
+    /// activation's, as stock returns it.
+    pub fn get_remote_device_info<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> Discovery {
+        let mut r = Discovery::default();
+        // no device registered: no `core_link`, nothing to discover (KT :136)
+        if !self.is_device(d) {
+            return r;
         }
         // IP 2.2 alone initialises asynchronously (KT :216-220)
         let flags = if self.devices[d].version == version::V2_2 {
@@ -1460,63 +1724,190 @@ impl CoreLib {
             }
             let e = End { dev: d as u8, link };
             let ci = self.discover_and_get_remote_conn_info(t, e, flags, false);
-            let r = &mut self.link_mut(e).remote;
-            if r.connected != ci.connected {
-                changed[d] |= 1 << link;
-            }
-            r.connected = ci.connected;
+            let remote = &mut self.link_mut(e).remote;
+            let update = remote.connected != ci.connected;
+            remote.connected = ci.connected;
             if ci.connected {
-                r.domain = ci.domain;
-                r.bus = ci.bus;
-                r.device = ci.device;
-                r.function = ci.function;
-                r.pci_device_id = ci.pci_device_id;
-                r.device_type = ci.device_type;
-                r.link_number = ci.link_number;
-                r.chip_sid = ci.chip_sid;
-                r.uuid = ci.uuid;
+                remote.domain = ci.domain;
+                remote.bus = ci.bus;
+                remote.device = ci.device;
+                remote.function = ci.function;
+                remote.pci_device_id = ci.pci_device_id;
+                remote.device_type = ci.device_type;
+                remote.link_number = ci.link_number;
+                remote.chip_sid = ci.chip_sid;
+                remote.uuid = ci.uuid;
+            }
+            if update {
+                r.changed[d] |= 1 << link;
+                let st = self.update_link_connection(t, e);
+                if st != 0 {
+                    r.status = st;
+                    return r;
+                }
             }
         }
-        // `_knvlinkActivateDiscoveredConns`: the links that were disconnected and are now connected (KT :1589-1643)
+        r.status = self.activate_discovered_conns(t, d, &mut r.changed);
+        r
+    }
+
+    /// `knvlinkUpdateLinkConnectionStatus_IMPL` (KN :1617-1660): the link's far end as KernelNvlink keeps it, to the
+    /// link's GPU.
+    fn update_link_connection<T: CoreTransport>(&self, t: &mut T, e: End) -> u32 {
+        let mut b = [0u8; UPDATE_LINK_CONNECTION_BYTES];
+        encode_link_connection(u32::from(e.link), self.link(e), &mut b);
+        t.control(usize::from(e.dev), CMD_UPDATE_LINK_CONNECTION, &mut b)
+    }
+
+    /// `knvlinkSetLinkMaskToPeer_IMPL` (KN :1029-1070, B :1151-1196): nothing when `d0`'s mask to `d1`'s instance is
+    /// `mask` already; else kept, and `UPDATE_PEER_LINK_MASK` to `d0`'s GSP-RM.
+    fn set_link_mask_to_peer<T: CoreTransport>(
+        &mut self,
+        t: &mut T,
+        d0: usize,
+        d1: usize,
+        mask: u64,
+    ) -> u32 {
+        let inst = self.devices[d1].instance;
+        let Some(slot) = self.devices[d0].peer_link_masks.get_mut(inst as usize) else {
+            return NV_ERR_GENERIC;
+        };
+        if *slot == mask {
+            return 0;
+        }
+        *slot = mask;
+        let mut b = [0u8; UPDATE_PEER_LINK_MASK_BYTES];
+        encode_peer_link_mask(inst, mask, &mut b);
+        t.control(d0, CMD_UPDATE_PEER_LINK_MASK, &mut b)
+    }
+
+    /// `knvlinkSyncLinkMasksAndVbiosInfo_IMPL` (KN :1552-1607) with the device's masks; the answer's
+    /// `initializedLinks` kept whatever the status (KN :1588-1604).
+    fn sync<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
+        let layout = self.devices[d].layout();
+        let b = &mut self.params;
+        let Some(n) = sl::encode_sync(layout, &self.devices[d].masks, b) else {
+            return NV_ERR_GENERIC;
+        };
+        let st = t.control(d, sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO, &mut b[..n]);
+        if let Some(a) = sl::decode_sync(layout, &b[..n]) {
+            self.devices[d].initialized_links = a.initialized.0[0];
+        }
+        st
+    }
+
+    /// `knvlinkFilterBridgeLinks_TU102` (`kernel_nvlink_tu102.c` A :41-104): the masks from each link's receiver
+    /// detect, then SYNC (its status).
+    pub fn filter_bridge_links<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
+        let dev = &self.devices[d];
+        let mut m = dev.masks;
+        sl::filter_bridge_links(dev.layout(), &mut m, |l| {
+            dev.links
+                .get(l)
+                .filter(|x| x.registered)
+                .map(|x| x.rx_detected)
+        });
+        self.devices[d].masks = m;
+        self.sync(t, d)
+    }
+
+    /// `knvlinkUpdateCurrentConfig_IMPL` (KN :635-723): the bridge filter (its status not looked at), then
+    /// `UPDATE_CURRENT_CONFIG`, whose answer sets `PDB_PROP_GPU_NVLINK_SYSMEM`. Stock then updates each CE's PCE-LCE
+    /// mapping (`kceTopLevelPceLceMappingsUpdate`, `CE_UPDATE_PCE_LCE_MAPPINGS_V2`), which is not sent here (stock
+    /// divergence SD-274).
+    pub fn update_current_config<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
+        let _ = self.filter_bridge_links(t, d);
+        let mut b = [0u8; UPDATE_CURRENT_CONFIG_BYTES];
+        let st = t.control(d, CMD_UPDATE_CURRENT_CONFIG, &mut b);
+        if st == 0 {
+            self.devices[d].nvlink_sysmem = b[0] != 0;
+        }
+        st
+    }
+
+    /// `_knvlinkActivateDiscoveredConns` (KT :1565-1665) with no NVSwitch: each link that was disconnected and is
+    /// now connected leaves the disconnected mask; one to a GPU is activated ([`Self::activate_p2p_conn`], whose
+    /// failure ends it). When any link changed: `knvlinkUpdateCurrentConfig` on this GPU and, after a P2P link, on
+    /// every GPU it has links to (`_knvlinkUpdatePeerConfigs`, KT :2475-2508); their statuses are not looked at.
+    /// The switch-mask updates send nothing without an NVSwitch (`knvlinkIsGpuConnectedToNvswitch`, KT :2327), and
+    /// the topology summary's RPC is debug-level only (KT :2528).
+    fn activate_discovered_conns<T: CoreTransport>(
+        &mut self,
+        t: &mut T,
+        d: usize,
+        changed: &mut [u64; MAX_DEVICES],
+    ) -> u32 {
+        let initial = self.devices[d].disconnected_links;
+        let mut peer_updated = false;
+        let mut status = 0;
         for link in 0..MAX_LINKS as u8 {
             let e = End { dev: d as u8, link };
             if initial & (1 << link) == 0 || !self.link(e).remote.connected {
                 continue;
             }
             self.devices[d].disconnected_links &= !(1u64 << link);
+            // a link to an NVSwitch or to system memory: not on a GA10x without NVSwitch (module comment)
             if self.link(e).remote.device_type == DEVICE_TYPE_GPU {
-                self.activate_p2p_conn(e, &mut changed);
+                peer_updated = true;
+                status = self.activate_p2p_conn(t, e, changed);
+            }
+            if status != 0 {
+                return status;
             }
         }
-        changed
+        if initial != self.devices[d].disconnected_links {
+            let _ = self.update_current_config(t, d);
+            if peer_updated {
+                for inst in 0..MAX_INSTANCES {
+                    if self.devices[d].peer_link_masks[inst] == 0 {
+                        continue;
+                    }
+                    if let Some(d1) = self.device_of_instance(inst) {
+                        let _ = self.update_current_config(t, d1);
+                    }
+                }
+            }
+        }
+        status
     }
 
     /// The registered device a far end's PCI identity names (KT :1723-1733: domain, bus, device, function 0).
     fn device_at(&self, r: &RemoteEndInfo) -> Option<usize> {
-        (0..usize::from(self.count)).find(|&i| {
+        self.registered().find(|&i| {
             let x = &self.devices[i];
             x.domain == r.domain && x.bus == r.bus && x.device == r.device && r.function == 0
         })
     }
 
-    /// The CPU-side state of `_knvlinkActivateDiscoveredP2pConn` (KT :1707-1837). Its RPCs are S5's
-    /// (stock divergence SD-272): `UPDATE_PEER_LINK_MASK` on this GPU (:1737) and on the peer (:1789),
-    /// `UPDATE_LINK_CONNECTION` on the peer when its end was disconnected (:1776-1784; flagged in `changed`), and
-    /// `knvlinkEnableLinksPostTopology_HAL`, a stub on GA10x.
-    fn activate_p2p_conn(&mut self, e: End, changed: &mut [u64; MAX_DEVICES]) {
+    /// `_knvlinkActivateDiscoveredP2pConn` (KT :1707-1837): `UPDATE_PEER_LINK_MASK` on this GPU (:1737), the far
+    /// end's record of this end, `UPDATE_LINK_CONNECTION` on the peer when its end was disconnected (:1776-1784;
+    /// flagged in `changed`), `UPDATE_PEER_LINK_MASK` on the peer (:1789), the UUID and the link master. Each RPC's
+    /// failure ends it. `knvlinkEnableLinksPostTopology_HAL` is a stub on GA10x.
+    fn activate_p2p_conn<T: CoreTransport>(
+        &mut self,
+        t: &mut T,
+        e: End,
+        changed: &mut [u64; MAX_DEVICES],
+    ) -> u32 {
         let r = self.link(e).remote;
         let Some(d1) = self.device_at(&r) else {
-            return;
+            return 0;
         };
+        let d0 = usize::from(e.dev);
+        let (i0, i1) = (self.devices[d0].instance, self.devices[d1].instance);
+        let to_peer = self.devices[d0].peer_link_masks[i1 as usize] | 1 << e.link;
+        let st = self.set_link_mask_to_peer(t, d0, d1, to_peer);
+        if st != 0 {
+            return st;
+        }
         let rl = r.link_number as usize;
         if rl >= MAX_LINKS || !self.devices[d1].links[rl].registered {
-            return;
+            return 0;
         }
-        let d0 = usize::from(e.dev);
         let (local_sid, local_dlpl) = (self.link(e).local_sid, self.link(e).ip_ver_dlpl);
         let peer_dlpl = self.devices[d1].links[rl].ip_ver_dlpl;
         let dev0 = &self.devices[d0];
-        // :1758-1770
+        // :1758-1770, with the DLPL revisions exchanged (:1772-1774)
         let near = RemoteEndInfo {
             connected: true,
             domain: dev0.domain,
@@ -1527,35 +1918,155 @@ impl CoreLib {
             device_type: DEVICE_TYPE_GPU,
             chip_sid: local_sid,
             link_number: u32::from(e.link),
-            // the DLPL revisions are exchanged (:1772-1774)
             ip_ver_dlpl: local_dlpl,
-            // :1805-1808
-            uuid: dev0.uuid,
+            uuid: self.devices[d1].links[rl].remote.uuid,
         };
-        let (i0, i1) = (dev0.instance, self.devices[d1].instance);
-        let far = &mut self.devices[d1].links[rl];
-        if !far.remote.connected {
-            changed[d1] |= 1 << rl;
-        }
-        far.remote = near;
-        self.link_mut(e).remote.ip_ver_dlpl = peer_dlpl;
-        self.devices[d1].disconnected_links &= !(1u64 << rl);
-        // the lower GPU instance (or link number on loopback) is the master (:1816-1829), unless the other end
-        // already is (`nvlink_lib_set_link_master`, `nvlink_kern_link_mgmt_entry.c` A :131-215)
+        let uuid0 = dev0.uuid;
         let far_end = End {
             dev: d1 as u8,
             link: rl as u8,
         };
+        let update = !self.link(far_end).remote.connected;
+        self.link_mut(far_end).remote = near;
+        self.link_mut(e).remote.ip_ver_dlpl = peer_dlpl;
+        if update {
+            changed[d1] |= 1 << rl;
+            let st = self.update_link_connection(t, far_end);
+            if st != 0 {
+                return st;
+            }
+        }
+        self.devices[d1].disconnected_links &= !(1u64 << rl);
+        let back = self.devices[d1].peer_link_masks[i0 as usize] | 1 << rl;
+        let st = self.set_link_mask_to_peer(t, d1, d0, back);
+        if st != 0 {
+            return st;
+        }
+        // :1805-1808
+        self.link_mut(far_end).remote.uuid = uuid0;
+        // the lower GPU instance (or link number on loopback) is the master (:1816-1829), unless the other end
+        // already is (`nvlink_lib_set_link_master`, `nvlink_kern_link_mgmt_entry.c` A :131-215)
         let (master, other) = if i0 < i1 || (i0 == i1 && usize::from(e.link) < rl) {
             (e, far_end)
         } else if i1 < i0 || (i1 == i0 && rl < usize::from(e.link)) {
             (far_end, e)
         } else {
-            return;
+            return 0;
         };
         if !self.link(other).master {
             self.link_mut(master).master = true;
         }
+        0
+    }
+
+    /// `knvlinkGetNumLinksToPeer_IMPL` / `knvlinkGetLinkMaskToPeer_IMPL` (KN :947-1016): the cached mask, not
+    /// forced.
+    pub fn links_to_peer(&self, d0: usize, d1: usize) -> u64 {
+        self.devices[d0].peer_link_masks[self.devices[d1].instance as usize]
+    }
+
+    /// `knvlinkGetP2pConnectionStatus_IMPL` (KN :460-630) without NVSwitch, forced configuration, degraded GPUs,
+    /// RBM or loopback regkey (bandwidth modes equal, `gpuFabricProbeIsSupported` false: no NVSwitch,
+    /// `gpu.c` A :206-242): discovery on `d0`; with links to `d1`, discovery on `d1` too when it does not count as
+    /// many back; `NV_OK` when both count the same. `d1` not registered is a GPU without KernelNvlink.
+    pub fn p2p_connection_status<T: CoreTransport>(
+        &mut self,
+        t: &mut T,
+        d0: usize,
+        d1: usize,
+    ) -> u32 {
+        if !self.is_device(d0) || !self.is_device(d1) {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+        let st = self.get_remote_device_info(t, d0).status;
+        if st != 0 {
+            return st;
+        }
+        let n = self.links_to_peer(d0, d1).count_ones();
+        if n == 0 {
+            return NV_ERR_NOT_SUPPORTED;
+        }
+        if self.links_to_peer(d1, d0).count_ones() != n {
+            let st = self.get_remote_device_info(t, d1).status;
+            if st != 0 {
+                return st;
+            }
+        }
+        if self.links_to_peer(d1, d0).count_ones() != n {
+            return NV_ERR_INVALID_STATE;
+        }
+        0
+    }
+
+    /// `_gpumgrGetP2PCapsStatusOverNvLink` (`p2p_caps.c` A :170-260) for GPUs without ALI (`knvlinkDiscoverPostRx
+    /// DetLinks` is a stub before GH100) and `forceP2PType` default: `gpus` are the queried GPUs in instance order,
+    /// each one's device or `None` for a GPU without KernelNvlink. The first is checked against each other one (or
+    /// against itself when alone, for loopback): `knvlinkIsNvlinkP2pSupported` ([`Self::p2p_connection_status`]),
+    /// then `knvlinkTrainP2pLinksToActive`. Whether NVLink P2P reads and writes are supported (`STATUS_OK`).
+    pub fn p2p_caps_over_nvlink<T: CoreTransport>(
+        &mut self,
+        t: &mut T,
+        layout: Layout,
+        gpus: &[Option<usize>],
+    ) -> bool {
+        let Some(&first) = gpus.first() else {
+            return false;
+        };
+        let others = if gpus.len() > 1 { &gpus[1..] } else { gpus };
+        for &g in others {
+            let (Some(d0), Some(d1)) = (first, g) else {
+                return false;
+            };
+            if self.p2p_connection_status(t, d0, d1) != 0 {
+                return false;
+            }
+            if self.train_p2p_links_to_active(t, layout, d0, d1).status != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `knvlinkStatePostUnload_IMPL` (KS :850-990) and `_knvlinkPurgeState` (KS :1005-1060) for a GA10x without
+    /// NVSwitch, lane shutdown or L2, which send nothing to the unloading GPU: each peer's link to it is disconnected
+    /// again (KS :973-986, by the far end's PCI identity, connected or not), each enabled link unregistered
+    /// (`knvlinkCoreRemoveLink`), then `knvlinkCoreRemoveDevice` (KCL :515-568): every other GPU's mask to this one
+    /// set to 0 in instance order (`UPDATE_PEER_LINK_MASK` to the peers whose mask was not 0), and the device
+    /// unregistered. Gives the first failed status. Stock returns at a failed mask update and leaves the device
+    /// registered; here the device is unregistered whatever the status, so no GPU that is gone stays in the library
+    /// (stock divergence SD-274).
+    pub fn remove_gpu<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
+        if !self.is_device(d) {
+            return 0;
+        }
+        let enabled = self.devices[d].enabled_links & 0xffff_ffff;
+        for link in 0..MAX_LINKS as u8 {
+            if enabled & (1 << link) == 0 {
+                continue;
+            }
+            let r = self.link(End { dev: d as u8, link }).remote;
+            if let Some(d1) = self.device_at(&r) {
+                self.devices[d1].disconnected_links |= 1u64.checked_shl(r.link_number).unwrap_or(0);
+            }
+        }
+        for link in 0..MAX_LINKS as u8 {
+            if enabled & (1 << link) != 0 {
+                self.remove_link(End { dev: d as u8, link });
+            }
+        }
+        let mut status = 0;
+        let (peers, n) = self.by_instance();
+        for &d1 in &peers[..n] {
+            if d1 == d {
+                continue;
+            }
+            let st = self.set_link_mask_to_peer(t, d1, d, 0);
+            if status == 0 {
+                status = st;
+            }
+        }
+        self.unregister_device(d);
+        status
     }
 
     /// `KNVLINK_IS_LINK_CONNECTED_TO_GPU` (`generated/g_kernel_nvlink_nvoc.h` A :2363-2369).
@@ -1630,7 +2141,8 @@ impl CoreLib {
         if links.iter().any(|&e| self.conn_of(e).is_none()) {
             return NV_ERR_GENERIC;
         }
-        let mut conns = [(End::default(), End::default()); MAX_CONNS];
+        // a value the compiler cannot see is zero, so the array is not filled with a `memset` call (kernel object)
+        let mut conns = [core::hint::black_box((End::default(), End::default())); MAX_CONNS];
         let mut n = 0;
         // one status, as stock's `status`: each state check overwrites it, and with no connection left to train it
         // is what the function returns (:281-299, :315-359): success when the last checked connection is already
@@ -1724,14 +2236,14 @@ impl CoreLib {
     /// `ARE_LINKS_TRAINED` (`0x20800a90`) with `bActiveOnly` for the enabled links of `d`, as KT sends it
     /// (:681-702, :768-787): the active links, or the failing status.
     fn links_active<T: CoreTransport>(
-        &self,
+        &mut self,
         t: &mut T,
         layout: Layout,
         d: usize,
     ) -> Result<u64, u32> {
-        let mut b = [0u8; 160];
         let mask = LinkMask([self.devices[d].enabled_links, 0]);
-        let Some((n, sent)) = gsp::encode_are_links_trained(layout, mask, true, &mut b) else {
+        let b = &mut self.params;
+        let Some((n, sent)) = gsp::encode_are_links_trained(layout, mask, true, b) else {
             return Err(NV_ERR_GENERIC);
         };
         let st = t.control(d, gsp::CMD_ARE_LINKS_TRAINED, &mut b[..n]);
@@ -1752,7 +2264,7 @@ impl CoreLib {
         d1: usize,
     ) -> TrainReport {
         let mut r = TrainReport::default();
-        if d0 >= usize::from(self.count) || d1 >= usize::from(self.count) {
+        if !self.is_device(d0) || !self.is_device(d1) {
             r.status = NV_ERR_GENERIC;
             return r;
         }
@@ -1836,66 +2348,157 @@ impl CoreLib {
     }
 }
 
-/// One GPU's GSP-RM as the core library's transport, for a library with that GPU alone registered (device 0): the
-/// controls go through a [`gsp::ProbeTransport`] (GSP-RM's internal client and subdevice), and the first transport
-/// error (a request left unanswered, a refused send) ends the conversation: every later request fails without being
-/// sent and the sleeps are skipped, so the library runs out its loops without reaching GSP-RM again.
-pub struct OneGpu<'a, T: gsp::ProbeTransport, S: FnMut(u32)> {
-    t: &'a mut T,
-    sleep: S,
-    /// The first transport error (an errno).
-    pub transport_error: Option<i32>,
-    /// Controls sent, and those answered with a status other than `NV_OK` (or not copied back whole).
-    pub sent: u32,
-    pub failed: u32,
+/// The GPUs a [`Routed`] transport reaches: each library device's GSP-RM.
+pub trait GpuPorts {
+    /// Sends `cmd` to device `dev`'s GSP-RM: the RM status and whether the block came back whole, or a transport
+    /// error (an errno); `None` when the device has no GPU to send to (nothing sent).
+    fn control(
+        &mut self,
+        dev: usize,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<Result<(u32, bool), i32>>;
+    /// Whether device `dev`'s GPU may take no more requests (its unanswered-request budget is spent).
+    fn spent(&mut self, _dev: usize) -> bool {
+        false
+    }
+    fn sleep_ms(&mut self, ms: u32);
 }
 
-impl<'a, T: gsp::ProbeTransport, S: FnMut(u32)> OneGpu<'a, T, S> {
-    pub fn new(t: &'a mut T, sleep: S) -> Self {
-        OneGpu {
-            t,
-            sleep,
-            transport_error: None,
-            sent: 0,
-            failed: 0,
+/// The core library's transport over several GPUs' GSP-RMs, as stock's `knvlinkExecGspRmRpc` reaches each GPU's
+/// own (KN :2635): every request goes to its device's GPU. A GPU's first transport error (a request left unanswered,
+/// a refused send), or its budget found spent before a send, ends that GPU's conversation: every later request to it
+/// fails without being sent, the others go on. The sleeps are skipped once no GPU is left to talk to.
+pub struct Routed<P: GpuPorts> {
+    pub ports: P,
+    /// The devices that may be addressed (bit `dev`).
+    pub devices: u8,
+    /// Each device's first transport error (an errno), or `Some(0)` for a budget found spent.
+    pub transport_error: [Option<i32>; MAX_DEVICES],
+    /// Controls sent to each device, and those answered with a status other than `NV_OK` (or not copied back whole).
+    pub sent: [u32; MAX_DEVICES],
+    pub failed: [u32; MAX_DEVICES],
+}
+
+impl<P: GpuPorts> Routed<P> {
+    pub fn new(ports: P, devices: u8) -> Self {
+        Routed {
+            ports,
+            devices,
+            transport_error: [None; MAX_DEVICES],
+            sent: [0; MAX_DEVICES],
+            failed: [0; MAX_DEVICES],
         }
+    }
+
+    /// Every device that may be addressed has ended its conversation.
+    fn all_ended(&self) -> bool {
+        (0..MAX_DEVICES).all(|d| self.devices & (1 << d) == 0 || self.transport_error[d].is_some())
     }
 }
 
-impl<T: gsp::ProbeTransport, S: FnMut(u32)> CoreTransport for OneGpu<'_, T, S> {
+impl<P: GpuPorts> CoreTransport for Routed<P> {
     fn control(&mut self, dev: usize, cmd: u32, params: &mut [u8]) -> u32 {
-        if dev != 0 || self.transport_error.is_some() {
+        if dev >= MAX_DEVICES
+            || self.devices & (1 << dev) == 0
+            || self.transport_error[dev].is_some()
+        {
             return NV_ERR_GENERIC;
         }
-        self.sent += 1;
-        let st = match self.t.control(cmd, params) {
+        if self.ports.spent(dev) {
+            self.transport_error[dev] = Some(0);
+            return NV_ERR_GENERIC;
+        }
+        let Some(answer) = self.ports.control(dev, cmd, params) else {
+            return NV_ERR_GENERIC;
+        };
+        self.sent[dev] += 1;
+        let st = match answer {
             Ok((0, true)) => 0,
             Ok((0, false)) => NV_ERR_GENERIC,
             Ok((st, _)) => st,
             Err(e) => {
-                self.transport_error = Some(e);
+                self.transport_error[dev] = Some(e);
                 NV_ERR_GENERIC
             }
         };
         if st != 0 {
-            self.failed += 1;
+            self.failed[dev] += 1;
         }
         st
     }
 
     fn sleep_ms(&mut self, ms: u32) {
-        if self.transport_error.is_none() {
-            (self.sleep)(ms);
+        if !self.all_ended() {
+            self.ports.sleep_ms(ms);
         }
+    }
+}
+
+/// One GPU's [`gsp::ProbeTransport`] as device 0, and its sleep.
+pub struct One<'a, T: gsp::ProbeTransport, S: FnMut(u32)> {
+    t: &'a mut T,
+    sleep: S,
+}
+
+impl<T: gsp::ProbeTransport, S: FnMut(u32)> GpuPorts for One<'_, T, S> {
+    fn control(
+        &mut self,
+        dev: usize,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<Result<(u32, bool), i32>> {
+        (dev == 0).then(|| self.t.control(cmd, params))
+    }
+
+    fn sleep_ms(&mut self, ms: u32) {
+        (self.sleep)(ms);
+    }
+}
+
+/// One GPU's GSP-RM as the core library's transport, for a library with that GPU alone registered (device 0): a
+/// [`Routed`] transport over that GPU alone, so its first transport error ends the conversation and the sleeps.
+pub struct OneGpu<'a, T: gsp::ProbeTransport, S: FnMut(u32)>(Routed<One<'a, T, S>>);
+
+impl<'a, T: gsp::ProbeTransport, S: FnMut(u32)> OneGpu<'a, T, S> {
+    pub fn new(t: &'a mut T, sleep: S) -> Self {
+        OneGpu(Routed::new(One { t, sleep }, 1))
+    }
+
+    /// The first transport error (an errno).
+    pub fn transport_error(&self) -> Option<i32> {
+        self.0.transport_error[0]
+    }
+
+    /// Controls sent.
+    pub fn sent(&self) -> u32 {
+        self.0.sent[0]
+    }
+
+    /// Controls answered with a status other than `NV_OK` (or not copied back whole).
+    pub fn failed(&self) -> u32 {
+        self.0.failed[0]
+    }
+}
+
+impl<T: gsp::ProbeTransport, S: FnMut(u32)> CoreTransport for OneGpu<'_, T, S> {
+    fn control(&mut self, dev: usize, cmd: u32, params: &mut [u8]) -> u32 {
+        self.0.control(dev, cmd, params)
+    }
+
+    fn sleep_ms(&mut self, ms: u32) {
+        self.0.sleep_ms(ms);
     }
 }
 
 impl DeviceId {
     /// The identity of a GPU from its RM GPU ID (`domain << 16 | bus << 8 | device`), `ipVerNvlink` and
-    /// `PCIDeviceID`. The UUID stays zero until stock's `knvlinkCoreUpdateDeviceUUID` would set it (S5).
+    /// `PCIDeviceID`, instance 0. The UUID stays zero until `knvlinkCoreUpdateDeviceUUID` sets it at StatePostLoad
+    /// (KS :731; [`register_loaded`]).
     pub const fn from_gpu_id(gpu_id: u32, version: u32, pci_device_id: u32) -> DeviceId {
         DeviceId {
             instance: 0,
+            gpu_id,
             version,
             domain: gpu_id >> 16,
             bus: (gpu_id >> 8) as u8,
@@ -1915,6 +2518,35 @@ pub fn register_gpu(
 ) -> Result<usize, RegisterError> {
     let d = lib.add_device(id)?;
     add_enabled_links(lib, d, state)?;
+    Ok(d)
+}
+
+/// What StateLoad left of one GPU for the per-node library (`nvlink_stateload::run`'s report): the masks SYNC sends
+/// and the last SYNC answer's `initializedLinks`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub masks: SyncIn,
+    pub initialized_links: u64,
+}
+
+/// A GPU whose StateLoad completed joins a library: registered as StateLoad registers it ([`register_gpu`]), with
+/// its instance, its UUID (`knvlinkCoreUpdateDeviceUUID`, KCL :258-318, at StatePostLoad, KS :731), and
+/// KernelNvlink's masks as StateLoad left them.
+pub fn register_loaded(
+    lib: &mut CoreLib,
+    state: &super::nvlink_gsp_ctrl::KernelNvlinkLite,
+    id: &DeviceId,
+    loaded: &Loaded,
+) -> Result<usize, RegisterError> {
+    let d = lib.add_device(id)?;
+    if let Err(e) = add_enabled_links(lib, d, state) {
+        lib.unregister_device(d);
+        return Err(e);
+    }
+    let dev = &mut lib.devices[d];
+    dev.masks = loaded.masks;
+    dev.initialized_links = loaded.initialized_links;
+    dev.r620 = state.layout == Layout::R620;
     Ok(d)
 }
 
