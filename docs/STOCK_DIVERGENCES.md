@@ -4527,12 +4527,19 @@ Existing entries keep their original numbers.
   later GSP-RM gets the zeroed R620 parameters, as from stock; GSP-RM 615 is not asked (its 4-byte layout is not in a
   public header) and its GPUs keep the zeroed statuses. The read and write statuses decide the P2P caps of a GPU with
   itself (0x13a self entry, 0x127 and 0x12b for one GPU).
+  On an RTX 3090 [HW] 580 GSP-RM answers read and write status 1 (`CHIPSET_NOT_SUPPORTED`) with the flag set and
+  with it clear alike; stock 620.85.02's own GSP-RM answers 2 (`GPU_NOT_SUPPORTED`; its KernelBif disables P2P only
+  on a VF, a Tegra or by `RmForceP2P`, so the 2 is GSP-RM's). So the GPU with itself now has caps 0 as on stock (it
+  had `0x67`), and its `p2pCapsStatus` is `[1, 1, 5, 5, 5, 5, 5, 5, 5]` where stock's is `[2, 2, 5, ...]`: 580's own
+  status is passed on, not rewritten.
 - **Why:** 580 GSP-RM takes only its own layout. With the switch flag set it answers about the GPU alone (the brand,
   fuse and passthrough entries of its table come before the switch entry), which is what R620's kernel side reconciles
   for one GPU, for which it skips the chipset check; with the flag clear R580 would apply its chipset table to a
-  single GPU, which neither stock release does.
+  single GPU, which neither stock release does. The 1 for 2 is 580 GSP-RM's own wording for the same GeForce gate; no
+  mapping between the two releases' statuses is known, so it is not translated.
 - **Stock's likely reason:** 620 moved the chipset check to the kernel side, which reads the PCIe topology itself.
-- **Suspect it when:** on 580 GSP-RM, a non-GeForce GPU with itself gets P2P caps that stock 620.85.02 does not give
+- **Suspect it when:** a tool reports `CHIPSET_NOT_SUPPORTED` for a GeForce GPU's P2P with itself where stock reports
+  `GPU_NOT_SUPPORTED`; on 580 GSP-RM, a non-GeForce GPU with itself gets P2P caps that stock 620.85.02 does not give
   (or the reverse), or a GPU whose R620 GSP-RM would report the P2P fuse or the chipset skip behaves differently.
 - **Code:** `src/nvidia/kernel/ga10x.rs` (`init_pcie_p2p_caps`), `src/nvidia/src/rmapi/client.rs` (`PcieP2pLayout`,
   `PcieP2pCaps::request`, comment `stock divergence SD-PRNUM`).
