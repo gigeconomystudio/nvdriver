@@ -513,3 +513,15 @@ fn pce_config_sizes_match_the_export_tables() {
     );
     assert!(pce_config_bytes(Layout::R620) <= MAX_PARAM_BYTES);
 }
+
+/// `copy_from` gives an equal mapping (the kernel side's copy without `memcpy`).
+#[test]
+fn copy_from_copies_every_field() {
+    let mut t = Gsp::ga102();
+    let mut src = Mapping::default();
+    let mut buf = vec![0u8; MAX_PARAM_BYTES];
+    let _ = state_load(&mut t, 1, Layout::R580, &mut src, &mut buf);
+    let mut dst = Mapping::invalid();
+    dst.copy_from(&src);
+    assert_eq!(dst, src);
+}

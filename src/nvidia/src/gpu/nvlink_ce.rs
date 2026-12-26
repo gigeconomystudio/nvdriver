@@ -297,6 +297,18 @@ impl Mapping {
         self.expose = local.expose;
     }
 
+    /// `o`'s values, element by element through a value the compiler cannot see (no `memcpy` in the kernel object).
+    pub fn copy_from(&mut self, o: &Mapping) {
+        let z = core::hint::black_box(0u32);
+        for (d, s) in self.pce_lce.iter_mut().zip(o.pce_lce.iter()) {
+            *d = *s | z;
+        }
+        for (d, s) in self.grce.iter_mut().zip(o.grce.iter()) {
+            *d = *s | z;
+        }
+        self.expose = o.expose | z;
+    }
+
     /// Back to a fresh cache entry, element by element (no `memset` in the kernel object).
     pub fn clear(&mut self) {
         let zero = core::hint::black_box(0u32);

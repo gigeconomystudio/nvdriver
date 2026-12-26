@@ -4656,14 +4656,16 @@ impl Ga10xGpu {
             ga10x_gsp::error(self.pci, b"ga10x_ce_remap: no memory for its parameters; skipped\0", 0, 0, 0, 0);
             return;
         };
-        let mut cache = nvlink_ce::Mapping::default();
+        // a fresh cache entry; `invalid` then `clear`, as a zeroed `default` would be a `memset` call
+        let mut cache = nvlink_ce::Mapping::invalid();
+        cache.clear();
         let (r, transport) = {
             let mut gsp = NvlinkGsp(self, nvlink_ce::is_state_load_command);
             let mut t = nvlink_core::OneGpu::new(&mut gsp, |ms| ga10x_gsp::sleep_us(ms.saturating_mul(1000)));
             let r = nvlink_ce::state_load(&mut t, 0, layout, &mut cache, pb.get());
             (r, t.transport_error())
         };
-        self.ce_max = cache;
+        self.ce_max.copy_from(&cache);
         ga10x_gsp::note(
             self.pci,
             b"CE StateLoad remap (DECOMP query status | decomp PCE mask << 32, remap status | sent << 32 | -errno << 40, stubbed CE mask | expose << 32, PCE 0-15)\0",
@@ -6965,7 +6967,7 @@ fn nvlink_library_sync(lib: &mut nvlink_core::CoreLib, instance_of: &dyn Fn(u32)
         let joined = nvlink_core::register_loaded(lib, &g.nvlink, &id, &g.nvlink_load);
         // the boot's CE StateLoad map (`ga10x_ce_remap`) is where stock's largest-topology cache starts
         if let Ok(d) = joined {
-            lib.devices[d].ce_max = g.ce_max;
+            lib.devices[d].ce_max.copy_from(&g.ce_max);
         }
         ga10x_gsp::note(
             g.pci,
