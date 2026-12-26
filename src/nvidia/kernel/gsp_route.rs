@@ -23513,11 +23513,11 @@ mod tests {
             (r, sent, gsp.rpc_timeouts())
         });
         drop(param);
-        // the refused CORE_CALLBACK, then an unanswered one that ends the library's requests to the GPU (no SYNC);
-        // the status query's own link and clock info, unanswered here too, is its answer; the P2P caps query then
-        // finds the GPU's budget spent and sends nothing
-        assert_eq!(sent, [(0x2080_0a24, 64), (0x2080_0a24, 64), (0x2080_0a93, 3616)]);
-        assert_eq!(timeouts, 2);
+        // the refused CORE_CALLBACK, then an unanswered one that ends the library's requests to the GPU (no SYNC, and
+        // no link and clock info: the status query answers as for a lost reply); the P2P caps query then finds the
+        // GPU's budget spent and sends nothing
+        assert_eq!(sent, [(0x2080_0a24, 64), (0x2080_0a24, 64)]);
+        assert_eq!(timeouts, 1);
         assert_eq!(status_st, nv_rs_core::rmapi::status::INVALID_STATE.0);
     }
 

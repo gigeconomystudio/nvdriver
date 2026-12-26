@@ -628,8 +628,7 @@ pub struct ProbeReport {
     pub sysmem: u64,
 }
 
-const FAILED: &[u8] =
-    b"nvlink probe: control failed, probe goes on (command, RM status, no copy-back, 0)\0";
+const FAILED: &[u8] = b"nvlink probe: control failed (command, RM status, no copy-back, 0)\0";
 
 enum Sent {
     Answered,
@@ -638,7 +637,8 @@ enum Sent {
 }
 
 /// Sends one control and logs a failure. A transport error stops the probe; an RM error, or an answer not copied
-/// back in full (an RM error also leaves the parameters uncopied), is logged and the probe goes on where it can.
+/// back in full (an RM error also leaves the parameters uncopied), is logged as [`Sent::Failed`], and the caller
+/// decides: a refused discovery query ends the probe, a refused later query does not ([`run_probe`]).
 fn send<T: ProbeTransport, L: ProbeLog>(
     t: &mut T,
     log: &mut L,
