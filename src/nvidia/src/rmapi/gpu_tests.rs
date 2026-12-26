@@ -9717,6 +9717,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_3002, 27_704),
         (0x2080_3083, 40),
         (0x2080_852e, 1_432),
+        (0x2080_853a, 17_392),
         (0x2080_a612, 54_352),
         (0x2080_a618, 20_512),
         (0x2081_0108, 1_376),
@@ -11335,6 +11336,17 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
             "size {size} of {cmd:#x} must be refused on the native path"
         );
     }
+    // R620's THERMAL_CHANNEL_GET_INFO size is admitted by the plan for the GSP route's own answer (SD-284), and keeps
+    // the size refusal it had before on the native path.
+    assert!(crate::rmapi::server::resized_control_matches(
+        0x2080_853a,
+        17_392
+    ));
+    let mut p853a = std::vec![0xffu8; 17_392];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_853a, &mut p853a),
+        status::INVALID_ARGUMENT.0
+    );
 
     // The 580 table sizes still reach their native bodies and succeed (not refused as
     // R610-only, not rejected by the plan).

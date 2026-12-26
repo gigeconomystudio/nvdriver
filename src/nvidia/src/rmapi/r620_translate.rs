@@ -303,6 +303,10 @@ pub const SIZE_620_PERF_A0F1: usize = 9_216;
 pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
 pub const SIZE_580_THERMAL_CHANNEL_INFO: usize = 1_456;
 pub const SIZE_610_THERMAL_CHANNEL_INFO: usize = 15_352;
+/// 620.85.02: a `0x34` header and 255 entries of `0x44` B, `0x34 + 255*0x44 = 17,392` (`libnvidia-ml.so.620.85.02`
+/// clears and sends `0x43f0` B, 0xc1f7f..0xc1fa9 and 0xeaf60/0xeb063). Not a plain extension of the 580 entries:
+/// see [`thermal_channel_info_r620_status`].
+pub const SIZE_620_THERMAL_CHANNEL_INFO: usize = 17_392;
 const THERMAL_CHANNEL_HDR_580: usize = 0x30;
 const THERMAL_CHANNEL_HDR_610: usize = 0x34;
 const THERMAL_CHANNEL_COUNT: usize = 32;
@@ -443,6 +447,31 @@ pub fn zbc_table_size_reply_r620(params: &mut [u8]) {
 pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool {
     (cmd == CMD_FB_GET_REMAPPED_BANKS && caller_size == SIZE_620_FB_REMAPPED_BANKS)
         || (cmd == CMD_PERF_A0F1 && caller_size == SIZE_620_PERF_A0F1)
+}
+
+/// The status an R620-sized `NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO` (`0x2080_853a`, 17,392 B) is answered with,
+/// without a GSP-RM control; `None` for any other control or size. `ampere_on_580` is an Ampere GPU booted on the 580
+/// firmware.
+///
+/// - Ampere on the 580 firmware: NOT_SUPPORTED (stock divergence SD-284). Stock 620.85.02 answers OK on an RTX 3090,
+///   with a channel table whose GPU channel (`+0x25`) lacks the readable bit (`0x40` of entry `+0x21`) and no channel
+///   both readable and of the memory type (3). `libnvidia-ml.so.620.85.02` then reports NOT_SUPPORTED for the GPU and
+///   memory maximum temperatures without sending `0x2080_853b` (0xc20e0..0xc210a; 0xeb135..0xeb162). Its two readers of
+///   this control map an RM status through the same table, NOT_SUPPORTED to NVML_ERROR_NOT_SUPPORTED
+///   (`0x1cc400`/`0x1ef400`, called at 0xc2037 and 0xeb393), so nvidia-smi shows the same N/A. 580 GSP-RM's reply on
+///   the same card is not a prefix of 620's: entry `+0x22` moves to `+0x21`, the fields from `+0x24` one byte later,
+///   seven channels' type turns 0xff and the header gains a byte at `+0x29` (1 where 580 has 0).
+/// - any other GPU: INVALID_ARGUMENT, the 580 table's size refusal this request had before the size was accepted;
+///   620's answer there is not recorded.
+pub fn thermal_channel_info_r620_status(cmd: u32, len: usize, ampere_on_580: bool) -> Option<u32> {
+    if cmd != CMD_THERMAL_CHANNEL_GET_INFO || len != SIZE_620_THERMAL_CHANNEL_INFO {
+        return None;
+    }
+    Some(if ampere_on_580 {
+        status::NOT_SUPPORTED.0
+    } else {
+        status::INVALID_ARGUMENT.0
+    })
 }
 
 pub const SIZE_580_NVLINK_STATUS: usize = 13_344;
@@ -1175,7 +1204,6 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[0x00..0x10], &v580_in[0x00..0x10]);
             copy(&mut r620_out[0x2c..0x30], &v580_in[0x10..0x14]);
             copy(&mut r620_out[0x78..0x7c], &v580_in[0x24..0x28]);
-            copy(&mut r620_out[0x98..0xbc], &v580_in[0x28..0x4c]);
             let mut i = 0usize;
             while i < PWR_POLICY_COUNT_580 {
                 let s = 0x004c + i * PWR_POLICY_ENTRY_580;
@@ -1191,6 +1219,17 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 );
                 i += 1;
             }
+            // The header's policy-role index bytes, written after the loop because policy 0's chunk above
+            // starts 12 bytes before that policy, inside the header. 580 has 47 of them (+0x28..+0x57, 0xff for
+            // a role without a policy) and 620 50 (+0x98..+0xca), each 580 one 0x70 bytes later:
+            // `libnvidia-ml.so.580.178.04` reads the GPU scope's index at +0x28, +0x2a, +0x47 and the module
+            // scope's at +0x4f (0xfef00..0xfef22, 0xfe876), `libnvidia-ml.so.620.85.02` at +0x98, +0x9a, +0xb7
+            // and +0xbf (0x114400..0x114422, 0x114028), and a third scope's at +0xc7 (0x114430), which 580 has
+            // not. The three roles 620 adds name no policy (0xff) and 620 pads to the first policy at +0xcc.
+            // Stock 620.85.02 on an RTX 3090 answers this header byte for byte (580 GSP-RM's reply on the same
+            // card, mapped this way).
+            copy(&mut r620_out[0x98..0xc7], &v580_in[0x28..0x57]);
+            copy(&mut r620_out[0xc7..0xcc], &[0xff, 0xff, 0xff, 0, 0]);
             copy(&mut r620_out[0x41c0..0x41d0], &v580_in[0x1ccc..0x1cdc]);
             let mut i = 0usize;
             while i < PWR_POLICY_REL_COUNT_580 {
@@ -2951,6 +2990,78 @@ mod tests {
         assert_eq!(rd32(&r620, 0x4f70), 0x7fff_ffff);
         assert_eq!(rd32(&r620, 0x4fa0), 0x3ffff);
         assert_eq!(rd32(&r620, 0x5000), 0x7bff);
+    }
+
+    /// The policy-role header of 580 GSP-RM's reply on an RTX 3090 becomes stock 620.85.02's on the same card: the
+    /// module scope's index (620 `+0xbf`) stays 0xff, so NVML reports the module limits NOT_SUPPORTED instead of reading
+    /// policy 0, and the roles 620 adds (`+0xc7..+0xca`) name no policy.
+    #[test]
+    fn pmgr_pwr_policy_info_r620_header_follows_stock_on_ga102() {
+        const HDR_580: [u8; 0x30] = [
+            0x02, 0xff, 0xff, 0x00, 0x14, 0x00, 0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x32, 0x00,
+            0x00, 0x00, //
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02,
+            0xff, 0xff, //
+            0x0f, 0x0e, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0x00,
+        ];
+        const HDR_620: [u8; 0x34] = [
+            0x02, 0xff, 0xff, 0x00, 0x14, 0x00, 0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x32, 0x00,
+            0x00, 0x00, //
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02,
+            0xff, 0xff, //
+            0x0f, 0x0e, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, //
+            0xff, 0xff, 0x00, 0x00,
+        ];
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        v580[0x28..0x58].copy_from_slice(&HDR_580);
+        // policy 0, the VBIOS's unlimited one: a valid type and limits NVML would show if the module index read 0
+        v580[0x58] = 0x30;
+        wr32(&mut v580, 0x58 + 0x08, 20_000);
+        wr32(&mut v580, 0x58 + 0x0c, 5_001_000);
+        let mut r620 = vec![0xa5u8; SIZE_620_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(&r620[0x98..0xcc], &HDR_620[..]);
+        assert_eq!(r620[0xbf], 0xff, "module scope");
+        assert_eq!(r620[0xc7], 0xff, "the third scope 620 adds");
+        // policy 0 itself is still where 620 puts it
+        assert_eq!(r620[0xcc], 0x30);
+        assert_eq!(rd32(&r620, 0xcc + 0x08), 20_000);
+        assert_eq!(rd32(&r620, 0xcc + 0x0c), 5_001_000);
+    }
+
+    /// R620's THERMAL_CHANNEL_GET_INFO size is answered without GSP-RM: NOT_SUPPORTED on Ampere (SD-284), the old
+    /// INVALID_ARGUMENT elsewhere; other sizes and commands are not this rule's.
+    #[test]
+    fn thermal_channel_info_r620_status_by_arch() {
+        let info = CMD_THERMAL_CHANNEL_GET_INFO;
+        assert_eq!(SIZE_620_THERMAL_CHANNEL_INFO, 0x34 + 255 * 0x44);
+        assert_eq!(
+            thermal_channel_info_r620_status(info, SIZE_620_THERMAL_CHANNEL_INFO, true),
+            Some(status::NOT_SUPPORTED.0)
+        );
+        assert_eq!(
+            thermal_channel_info_r620_status(info, SIZE_620_THERMAL_CHANNEL_INFO, false),
+            Some(status::INVALID_ARGUMENT.0)
+        );
+        for len in [
+            SIZE_580_THERMAL_CHANNEL_INFO,
+            SIZE_610_THERMAL_CHANNEL_INFO,
+            17_391,
+        ] {
+            assert_eq!(
+                thermal_channel_info_r620_status(info, len, true),
+                None,
+                "{len}"
+            );
+        }
+        assert_eq!(
+            thermal_channel_info_r620_status(0x2080_853b, SIZE_620_THERMAL_CHANNEL_INFO, true),
+            None
+        );
+        // not forwarded: no 580 size for it
+        assert_eq!(target_580_size(info, SIZE_620_THERMAL_CHANNEL_INFO), None);
     }
 
     #[test]

@@ -497,6 +497,8 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_852f => Some(844),
         // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
         0x2080_8536 => Some(24_532),
+        // THERMAL_CHANNEL_GET_INFO: answered by `r620_translate::thermal_channel_info_r620_status`, not forwarded
+        0x2080_853a => Some(17_392),
         0x2080_a0f1 => Some(9_216),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
@@ -3431,6 +3433,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
         {
             return Err(status::NOT_SUPPORTED);
+        }
+        // R620's THERMAL_CHANNEL_GET_INFO size has no translation (stock divergence SD-284): the native path keeps the
+        // size refusal it had before the GSP route answered it
+        if active == abi::Abi::R580
+            && let Some(st) = r620_translate::thermal_channel_info_r620_status(
+                request.cmd,
+                request.params_size as usize,
+                false,
+            )
+        {
+            return Err(NvStatus(st));
         }
         // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
         // privilege flags, and access_right of the exported method. The deprecated v1
