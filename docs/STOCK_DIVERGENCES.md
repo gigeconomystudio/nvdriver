@@ -4537,7 +4537,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`bif_get_data_r620_on_580`).
 - **Status:** open.
 
-### SD-PRNUM: the PCIe P2P statuses of a GPU on 580 GSP-RM are asked for with R580's parameters and a common switch
+### SD-3353: the PCIe P2P statuses of a GPU on 580 GSP-RM are asked for with R580's parameters and a common switch
 - **Stock:** 620.85.02 `_gpuInitPcieP2PCapability` (`gpu.c:2577-2612`, the last step of `gpuStateLoad`, `gpu.c:2911`)
   sends `NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS` (`0x20800ab8`) to its own GSP-RM with the zeroed 5-byte R620
   parameters and keeps `p2pReadCapsStatus`, `p2pWriteCapsStatus`, `bSkipChipsetCheck` and `bPcieP2PFuseDisabled`.
@@ -4566,7 +4566,7 @@ Existing entries keep their original numbers.
   `GPU_NOT_SUPPORTED`; on 580 GSP-RM, a non-GeForce GPU with itself gets P2P caps that stock 620.85.02 does not give
   (or the reverse), or a GPU whose R620 GSP-RM would report the P2P fuse or the chipset skip behaves differently.
 - **Code:** `src/nvidia/kernel/ga10x.rs` (`init_pcie_p2p_caps`), `src/nvidia/src/rmapi/client.rs` (`PcieP2pLayout`,
-  `PcieP2pCaps::request`, comment `stock divergence SD-PRNUM`).
+  `PcieP2pCaps::request`, comment `stock divergence SD-3353`).
 - **Status:** open.
 
 ### SD-194: `MSENC_GET_CAPS_V2` of a GV100 is refused while one of its inputs is not read

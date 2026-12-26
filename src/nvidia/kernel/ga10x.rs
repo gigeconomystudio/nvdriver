@@ -5095,7 +5095,7 @@ impl Ga10xGpu {
     /// `_gpuInitPcieP2PCapability` (620.85.02 `gpu.c:2577-2612`), the last step of `gpuStateLoad` (`gpu.c:2911`): asks
     /// GSP-RM's internal subdevice for the GPU's own PCIe P2P statuses (`NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS`,
     /// 0x20800ab8) in the layout of the GSP-RM release that runs ([`PcieP2pLayout`]: R580's 3 bytes on the 580
-    /// firmware, stock divergence SD-PRNUM; R620's 5 bytes on a GMCAPI 620 or later). As in stock, the fuse flag is
+    /// firmware, stock divergence SD-3353; R620's 5 bytes on a GMCAPI 620 or later). As in stock, the fuse flag is
     /// cleared first, a zero-FB GPU does not ask, and a failure keeps the earlier values (`NV_ASSERT_OR_RETURN_VOID`),
     /// which are the zeroed GPU's at the first bring-up. GSP-RM 615 is not asked: its 4-byte layout is not known, so its
     /// GPUs keep the zeroed values.

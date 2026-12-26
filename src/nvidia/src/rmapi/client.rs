@@ -63,7 +63,7 @@ impl PcieP2pCaps {
     pub fn request(layout: PcieP2pLayout) -> [u8; PcieP2pLayout::MAX_BYTES] {
         let mut params = [0; PcieP2pLayout::MAX_BYTES];
         if layout == PcieP2pLayout::R580 {
-            // `bCommonPciSwitchFound` (stock divergence SD-PRNUM)
+            // `bCommonPciSwitchFound` (stock divergence SD-3353)
             params[0] = 1;
         }
         params
@@ -108,7 +108,7 @@ pub enum PcieP2pLayout {
     /// and only a second GPU can clear it), and its handler (the same code is `_nv058012rm` in 580.178.04
     /// `nv-kernel.o`, 0x76d90) ORs that byte into the flags it matches its table with (0x76e0a, 0x76e73). The R580
     /// request sets it, to ask for the answer about the GPU on its own, the one R620's kernel side reconciles (stock
-    /// divergence SD-PRNUM).
+    /// divergence SD-3353).
     R580,
     /// 620.85.02 `ctrl2080internal.h:2610-2616` (5 bytes, the same in 620.73.04 and 621.73.03): R580's three, then
     /// `bSkipChipsetCheck` (+3) and `bPcieP2PFuseDisabled` (+4). Sent zeroed, as stock sends it.
