@@ -621,6 +621,26 @@ fn no_discovered_link_stops_after_the_ioctrls() {
     assert_eq!(log.find(b"nvlink probe: no link discovered").len(), 1);
 }
 
+/// A refused IOCTRL query is a failed discovery (`knvlinkIsPresent_IMPL`): the probe ends there.
+#[test]
+fn an_ioctrl_refusal_ends_the_probe() {
+    let l = Layout::R580;
+    let (r, m, log) = run(
+        l,
+        vec![
+            Reply::Ok(device_reply(l, LinkMask([0xf, 0]), 0b101, 4)),
+            Reply::Status(0x1f),
+        ],
+    );
+    assert_eq!(
+        cmds(&m),
+        vec![CMD_GET_NVLINK_DEVICE_INFO, CMD_GET_IOCTRL_DEVICE_INFO]
+    );
+    assert_eq!((r.sent, r.failed, r.transport_error), (2, 1, false));
+    assert!(!r.trained_answered);
+    assert_eq!(log.find(b"nvlink probe: done"), vec![[2, 1, 0, 0]]);
+}
+
 /// An RM error after discovery is logged and the next read is still sent.
 #[test]
 fn later_failures_are_logged_and_the_probe_goes_on() {
@@ -629,7 +649,7 @@ fn later_failures_are_logged_and_the_probe_goes_on() {
         l,
         vec![
             Reply::Ok(device_reply(l, LinkMask([0xf, 0]), 0b101, 4)),
-            Reply::Status(0x1f),
+            Reply::Ok(ioctrl_reply(0)),
             Reply::Ok(ioctrl_reply(2)),
             Reply::Status(0x1f),
             Reply::Status(0x1f),
@@ -646,10 +666,10 @@ fn later_failures_are_logged_and_the_probe_goes_on() {
         ]
     );
     assert_eq!(ioctrl_info_request(&m.sent[2].1), Some(2));
-    assert_eq!((r.sent, r.failed, r.transport_error), (5, 3, false));
+    assert_eq!((r.sent, r.failed, r.transport_error), (5, 2, false));
     assert!(!r.trained_answered);
-    assert_eq!(log.find(b"nvlink probe: control failed").len(), 3);
-    assert_eq!(log.find(b"nvlink probe: done"), vec![[5, 3, 0, 0]]);
+    assert_eq!(log.find(b"nvlink probe: control failed").len(), 2);
+    assert_eq!(log.find(b"nvlink probe: done"), vec![[5, 2, 0, 0]]);
 }
 
 #[test]
