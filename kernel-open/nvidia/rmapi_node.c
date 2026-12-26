@@ -149,7 +149,7 @@ extern int nv_rs_rmapi_prepare(void *node, u64 owner, u64 file_owner, bool admin
                                u64 *address, size_t *length, int *result);
 extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t top_length,
                                      u64 *address, size_t *length);
-extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
+extern int nv_rs_rmapi_nested_plan(u32 escape, const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
 extern bool nv_rs_rmapi_os_desc_request(u32 escape, const u8 *top, size_t len,
                                         struct nv_rs_os_desc_pin *out);
@@ -12852,8 +12852,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             length = 0;
             goto copy_top;
         }
-        if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in, &nested_out,
-                                    &nested_len) == 1 && nested_len) {
+        if (nv_rs_rmapi_nested_plan(request.command, top, request.size, params, length, &nested_in,
+                                    &nested_out, &nested_len) == 1 && nested_len) {
             nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
                 if (request.command == 0x2a) {

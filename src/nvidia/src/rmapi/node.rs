@@ -1280,6 +1280,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`
     /// (`embedded_param_copy.c`). The adapter copies `len` bytes in, passes them to
     /// [`Self::execute_full`] and copies them out when the status is OK.
+    /// [`Self::nested_plan`] for a request of `escape`: only a control (`NV_ESC_RM_CONTROL`, NVOS54) has nested
+    /// buffers. A legacy `NV_ESC_RM_ALLOC` (NVOS21) has the same 0x20-byte size, with `hObjectNew` where a control has
+    /// its command, so it must never get a control's plan (stock's `embeddedParamCopyIn` runs for controls only).
+    pub fn nested_plan_for(escape: u32, top: &[u8], params: &[u8]) -> Option<Nested> {
+        if escape != escape::RM_CONTROL {
+            return None;
+        }
+        Self::nested_plan(top, params)
+    }
+
     pub fn nested_plan(top: &[u8], params: &[u8]) -> Option<Nested> {
         if top.len() != 0x20 {
             return None;

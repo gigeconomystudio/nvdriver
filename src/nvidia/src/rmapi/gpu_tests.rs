@@ -36526,6 +36526,10 @@ fn nvenc_sessions_are_listed_per_gpu_like_stock() {
     let mut serialized = top;
     serialized[12..16].copy_from_slice(&super::server::CONTROL_FLAG_SERIALIZED.to_le_bytes());
     assert!(Node::nested_plan(&serialized, &info).is_none());
+    // only a control has nested buffers: a legacy NVOS21 alloc whose hObjectNew reads as the command gets none
+    let plan_for = |esc| Node::nested_plan_for(esc, &top, &info).map(|plan| plan.len);
+    assert_eq!(plan_for(escape::RM_CONTROL), Some(512 * 32));
+    assert_eq!(plan_for(escape::RM_ALLOC), None);
     let mut table = std::vec![0xa5u8; plan.len];
     let st = nvenc_control(
         &mut node,
