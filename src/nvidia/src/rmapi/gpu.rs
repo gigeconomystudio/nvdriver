@@ -9586,7 +9586,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// buffer, as `_gpuNvEncSessionProcessBuffer` copies them into its own (:276-286), through
     /// the kernel mapping of the pages (`OsMemory::kernel_read`) rather than a mapping the session
     /// keeps; a buffer in video memory, or one that is no longer the memory the session was made
-    /// with, is not read and keeps its statistics (stock divergence SD-281). Without the local
+    /// with, is not read and keeps its statistics (stock divergence SD-287). Without the local
     /// buffer the run changes nothing, as stock's does when its allocation fails (:276-281).
     /// Returns whether a callback is still registered; the caller runs again a second later
     /// while one is.
@@ -14250,7 +14250,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// list with the client's process id and becomes a dependant of the memory
     /// (`refAddDependant`, :121-123; [`Objects::depends_on`]). nvdriver reads the buffer on each
     /// 1 Hz pass instead of mapping it here, and cannot read video memory there (stock divergence
-    /// SD-281).
+    /// SD-287).
     #[inline(never)]
     fn construct_nvenc_session(
         &mut self,
@@ -16296,6 +16296,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
+            ctrl_ext4::CMD_CLK_9029 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_info(params)
+            }
+            ctrl_ext4::CMD_CLK_9030 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_control(params)
+            }
             // GP100 (recorded board): NVIDIA's clock units (`gp100_clock_domains::units_info`),
             // which NVML reads on the way to `-ac` and for the supported clocks; nothing is
             // sampled from them.

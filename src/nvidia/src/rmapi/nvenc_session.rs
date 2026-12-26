@@ -21,7 +21,7 @@
 //!   the GPUs whose callback runs ([`Table::pass_armed`]), [`process_stats_buffer`] per session.
 //!   The kernel node runs it once a second from a delayed work item while any GPU's callback runs
 //!   (`nv_rs_nvenc_stats_pass`); it reads `hMem` on each pass rather than through a mapping kept
-//!   for the session's life (stock divergence SD-281).
+//!   for the session's life (stock divergence SD-287).
 
 use super::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
 use super::status;
