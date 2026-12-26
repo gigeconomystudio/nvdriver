@@ -38,10 +38,10 @@
 //! StateLoad's own controls (SYNC `0x20803039`, `0x2080303b`, `0x20800a8f`, ENABLE_LINKS `0x2080303a`, ...) are in
 //! `nvlink_stateload` (S3), which registers the GPU at stock's two points (`add_device`, [`add_enabled_links`]).
 //!
-//! `knvlinkUpdateCurrentConfig` ends with the CE remap (`nvlink_ce`, S8b; stock divergence SD-274). Not here:
+//! `knvlinkUpdateCurrentConfig` ends with the CE remap (`nvlink_ce`, S8b; stock divergence SD-304). Not here:
 //! shutdown and L2 (S9);
 //! NVSwitch, sysmem links, ALI and NVLink 4.0+ (`add_device` refuses any IP version but 3.0 and 3.1). The AN0 token
-//! is a counter (SD-272).
+//! is a counter (SD-302).
 
 use super::nvlink_ce as ce;
 use super::nvlink_gsp::{self as gsp, Layout, LinkMask};
@@ -198,7 +198,7 @@ pub const MAX_NUM_PACKET_INJECTION_RETRIES: u32 = 4;
 /// (`generated/g_kernel_nvlink_nvoc.h` A :111/:113).
 pub const INITOPTIMIZE_POLL_DELAY_MS: u32 = 1000;
 pub const INITOPTIMIZE_POLL_TIMEOUT_US: u32 = 10_000_000;
-/// The `POST_INITOPTIMIZE` requests sent at most (stock divergence SD-272): stock polls until GSP-RM says done or a
+/// The `POST_INITOPTIMIZE` requests sent at most (stock divergence SD-302): stock polls until GSP-RM says done or a
 /// request fails, the 10 s thread-state timeout it sets before the loop (KCB :616-624) being what ends a poll that is
 /// never done; the requests that fit 10 s at one per second.
 pub const INITOPTIMIZE_MAX_POLLS: u32 =
@@ -327,7 +327,7 @@ impl Callback {
 pub fn encode_callback(link_id: u32, cb: &Callback, out: &mut [u8]) -> Option<usize> {
     let b = out.get_mut(..CORE_CALLBACK_BYTES)?;
     // `knvlinkCoreSetRxSublinkModeCallback` alone has no `portMemSet` (KCB :989-1029), so stock sends stack bytes around
-    // the fields it sets; zeroes here (stock divergence SD-272).
+    // the fields it sets; zeroes here (stock divergence SD-302).
     idx::zero(b);
     idx::put_u32(b, off::LINK_ID, link_id);
     b[off::TYPE] = cb.kind();
@@ -503,7 +503,7 @@ pub struct Link {
     pub remote_sid: u64,
     pub remote_link_id: u32,
     pub remote_device_type: u32,
-    /// The AN0 discovery token (stock divergence SD-272: stock's is the link's kernel address,
+    /// The AN0 discovery token (stock divergence SD-302: stock's is the link's kernel address,
     /// `nvlink_kern_registration_entry.c` A :303; any value unique among registered links and not 0 matches the same
     /// way).
     pub token: u64,
@@ -544,7 +544,7 @@ pub struct Device {
     /// `peerLinkMasks`: the links to the GPU of each instance (`knvlinkSetLinkMaskToPeer_IMPL`, KN :1029-1070).
     pub peer_link_masks: [u64; MAX_INSTANCES],
     /// The largest PCE-LCE map sent so far (stock's per-GPU `nvlinkTopologyInfo` cache, kept here while the device
-    /// is registered: stock divergence SD-274), and what the last CE remap did.
+    /// is registered: stock divergence SD-304), and what the last CE remap did.
     pub ce_max: ce::Mapping,
     pub ce: ce::CeReport,
     /// The links in registration order (`FOR_EACH_LINK_REGISTERED`).
@@ -2095,7 +2095,7 @@ impl CoreLib {
     /// set to 0 in instance order (`UPDATE_PEER_LINK_MASK` to the peers whose mask was not 0), and the device
     /// unregistered. Gives the first failed status. Stock returns at a failed mask update and leaves the device
     /// registered; here the device is unregistered whatever the status, so no GPU that is gone stays in the library
-    /// (stock divergence SD-274).
+    /// (stock divergence SD-304).
     pub fn remove_gpu<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
         if !self.is_device(d) {
             return 0;
