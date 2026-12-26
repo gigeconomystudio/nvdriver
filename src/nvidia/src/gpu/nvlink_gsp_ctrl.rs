@@ -25,7 +25,7 @@
 //! - `PDB_PROP_KNVLINK_ENABLED` on: GA102's default (`g_kernel_nvlink_nvoc.c` A :234-237).
 //! - No uncontained-error recovery, no NVLE, no MIG partitioning (GA10x GeForce).
 //!
-//! What stock does besides, and this does not (stock divergence SD-271): the SYNC of link masks and VBIOS info
+//! What stock does besides, and this does not (stock divergence SD-301): the SYNC of link masks and VBIOS info
 //! (`0x20803039`) and the rest of StateLoad, so links the VBIOS or the hypervisor disables are not removed; the core
 //! library's discovery that `GET_NVLINK_STATUS` runs first (A :818-838), which can bring bridged links to SAFE and
 //! fill each link's remote end; the bridge filter's SYNC on every query.
@@ -508,7 +508,7 @@ const fn status_version(ip: u32, layout: &StatusLayout) -> u8 {
 ///
 /// Where the firmware's `GET_LINK_AND_CLOCK_INFO` has no `nvlpwIdx` (A) and the caller's block does (595, 620), each
 /// link's `nvlpwIdx` is its index and `enabledNvlpwMask` the enabled links, as 620.85.02 GSP-RM answered on a GA102
-/// (stock divergence SD-271).
+/// (stock divergence SD-301).
 pub fn encode_status(
     state: &KernelNvlinkLite,
     gpu_id: u32,

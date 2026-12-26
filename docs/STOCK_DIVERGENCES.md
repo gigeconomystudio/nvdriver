@@ -1501,7 +1501,7 @@ a new entry starts at SD-26.
 - **Status:** open. Not measured: nvdriver's power beside stock's at the same clocks, nvdriver's power with two GV100s
   open, and a V100 PCIe or SXM2 on stock.
 
-### SD-270: `ga10x_nvlink=probe` asks GSP-RM about NVLink without KernelNvlink's StateLoad
+### SD-300: `ga10x_nvlink=probe` asks GSP-RM about NVLink without KernelNvlink's StateLoad
 
 - **Stock:** CPU-RM sends the four read-only internal controls as parts of KernelNvlink, on GSP-RM's internal client
   (`knvlinkExecGspRmRpc`, `kernel_nvlink.c` 580.178.04 :2635). `GET_NVLINK_DEVICE_INFO` (`0x20800a87`) and
@@ -1524,11 +1524,11 @@ a new entry starts at SD-26.
   after the `nvlink probe:` lines (the GSP-RM handlers are closed; that they only read is inferred from their stock
   use and their headers, not read from the firmware), or a link's state differs between two boots with and without
   the probe.
-- **Code:** `src/nvidia/src/gpu/nvlink_gsp.rs` (`run_probe`, comment `stock divergence SD-270`),
+- **Code:** `src/nvidia/src/gpu/nvlink_gsp.rs` (`run_probe`, comment `stock divergence SD-300`),
   `src/nvidia/kernel/ga10x.rs` (`nvlink_probe`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-271: `ga10x_nvlink=status` answers NVLink CAPS and STATUS from discovery alone
+### SD-301: `ga10x_nvlink=status` answers NVLink CAPS and STATUS from discovery alone
 
 - **Stock:** CPU-RM answers `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) and `_GET_NVLINK_STATUS`
   (`0x20803002`) itself, from KernelNvlink (`common_nvlinkapi.c` 580.178.04 :234-347 and :726-985, 620.85.02 :739-998;
@@ -1556,7 +1556,7 @@ a new entry starts at SD-26.
   connected or INIT where stock reports SAFE or ACTIVE with a far end; or CUDA peer setup on such a GPU differs.
 - **Code:** `src/nvidia/src/gpu/nvlink_gsp_ctrl.rs` (`discover`, `encode_caps`, `encode_status`),
   `src/nvidia/kernel/ga10x.rs` (`nvlink_discover`, `nvlink_status`), `src/nvidia/kernel/gsp_route.rs` (the
-  `0x20803001`/`0x20803002` arms), comments `stock divergence SD-271`.
+  `0x20803001`/`0x20803002` arms), comments `stock divergence SD-301`.
 - **Status:** open (opt-in, default off). Not run on hardware.
 
 ## Channel preemption
