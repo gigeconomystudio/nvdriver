@@ -232,8 +232,8 @@
   "note": "INTERNAL_NVLINK_ARE_LINKS_TRAINED grew 72 -> 160 B (link arrays 64 -> 128 and a two-word link mask, ctrl2080internal.h 580.178.04 :5049, 620.85.02 :5135). nvdriver sends it only to GSP-RM from the kernel (ga10x_nvlink StateLoad, NVSwitch proxy detection), in the layout of the booted GSP-RM firmware (nvlink_gsp.rs Layout)."
  },
  "control:0x4b01b3:0x20803039": {
-  "evidence": "599c57f305e2739b",
-  "note": "NVLINK_SYNC_LINK_MASKS_AND_VBIOS_INFO grew 176 -> 224 B (two-word link masks, ctrl2080nvlink.h 580.178.04 :2305, 620.85.02 :2370). nvdriver sends it only to GSP-RM from the kernel during the opt-in NVLink StateLoad, in the booted firmware's layout (nvlink_stateload.rs SYNC_R580 / SYNC_R620)."
+  "evidence": "bfe780b2a0613521",
+  "note": "NVLINK_SYNC_LINK_MASKS_AND_VBIOS_INFO grew 176 -> 224 B (two-word link masks, ctrl2080nvlink.h 580.178.04 :2305, 620.85.02 :2370). nvdriver sends it only to GSP-RM from the kernel during the opt-in NVLink StateLoad, in the booted firmware's layout (nvlink_stateload.rs SYNC_R580 / SYNC_R620). Re-reviewed when gsp_route.rs started naming it: with ga10x_nvlink=train, a GET_NVLINK_CAPS query now runs the bridge filter, which sends this SYNC to GSP-RM from the kernel as stock's knvlinkFilterBridgeLinks does (common_nvlinkapi.c 580.178.04 :271), in the booted firmware's layout; gsp_route.rs names it in the kernel-unit test of that path. No userspace caller's block is involved."
  },
  "control:0x4b01b3:0x2080303b": {
   "evidence": "6356b7c57bf5ec89",

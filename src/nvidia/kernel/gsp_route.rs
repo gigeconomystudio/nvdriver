@@ -23786,7 +23786,7 @@ mod tests {
         use nv_rs_core::gpu::nvlink_stateload as sl;
         let (gpu, owner, client, subdev) = (0x0000_0d00u32, 0x7794u64, 0xc1e0_0f05u32, 0x2080_0f05u32);
         let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
-        let sync = control_reply(sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO, 0, &[0u8; 176]);
+        let sync = control_reply(0x2080_3039, 0, &[0u8; 176]);
         let replies = [
             (fw::function::GSP_RM_CONTROL, &sync[..]),
             (fw::function::GSP_RM_CONTROL, &sync[..]),
@@ -23822,7 +23822,7 @@ mod tests {
             (r.0, r.1, sent)
         });
         drop(param);
-        let s = sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO;
+        let s = 0x2080_3039;
         assert_eq!(sent, [(s, 176, Some(0)), (s, 176, Some(0xf))]);
         // SUPPORTED, SYSMEM_ACCESS, P2P_SUPPORTED, P2P_ATOMICS, SLI_BRIDGE_SENSABLE (0x9f) and SLI_BRIDGE (0x40)
         assert_eq!(&caps[0][..2], &[0x9f, 0x15]);
