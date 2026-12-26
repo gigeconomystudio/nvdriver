@@ -32,7 +32,7 @@
 //! StateLoad's own controls (SYNC `0x20803039`, `0x2080303b`, `0x20800a8f`, ENABLE_LINKS `0x2080303a`, ...) are in
 //! `nvlink_stateload` (S3), which registers the GPU at stock's two points (`add_device`, [`add_enabled_links`]).
 //!
-//! Not here (stock divergence SD-272): the RPCs of step 3 (`UPDATE_LINK_CONNECTION` `0x20800a82`, `UPDATE_PEER_LINK_MASK`
+//! Not here (stock divergence SD-302): the RPCs of step 3 (`UPDATE_LINK_CONNECTION` `0x20800a82`, `UPDATE_PEER_LINK_MASK`
 //! `0x20800a7d`, SYNC + `UPDATE_CURRENT_CONFIG` `0x20800a78` and the CE remap; S5); shutdown and L2 (S9); NVSwitch,
 //! sysmem links, ALI and NVLink 4.0+ (`add_device` refuses any IP version but 3.0 and 3.1).
 
@@ -135,7 +135,7 @@ pub const MAX_NUM_PACKET_INJECTION_RETRIES: u32 = 4;
 /// (`generated/g_kernel_nvlink_nvoc.h` A :111/:113).
 pub const INITOPTIMIZE_POLL_DELAY_MS: u32 = 1000;
 pub const INITOPTIMIZE_POLL_TIMEOUT_US: u32 = 10_000_000;
-/// The `POST_INITOPTIMIZE` requests sent at most (stock divergence SD-272): stock polls until GSP-RM says done or a
+/// The `POST_INITOPTIMIZE` requests sent at most (stock divergence SD-302): stock polls until GSP-RM says done or a
 /// request fails, the 10 s thread-state timeout it sets before the loop (KCB :616-624) being what ends a poll that is
 /// never done; the requests that fit 10 s at one per second.
 pub const INITOPTIMIZE_MAX_POLLS: u32 =
@@ -261,7 +261,7 @@ impl Callback {
 pub fn encode_callback(link_id: u32, cb: &Callback, out: &mut [u8]) -> Option<usize> {
     let b = out.get_mut(..CORE_CALLBACK_BYTES)?;
     // `knvlinkCoreSetRxSublinkModeCallback` alone has no `portMemSet` (KCB :989-1029), so stock sends stack bytes around
-    // the fields it sets; zeroes here (stock divergence SD-272).
+    // the fields it sets; zeroes here (stock divergence SD-302).
     idx::zero(b);
     idx::put_u32(b, off::LINK_ID, link_id);
     b[off::TYPE] = cb.kind();
@@ -435,7 +435,7 @@ pub struct Link {
     pub remote_sid: u64,
     pub remote_link_id: u32,
     pub remote_device_type: u32,
-    /// The AN0 discovery token (stock divergence SD-272: stock's is the link's kernel address,
+    /// The AN0 discovery token (stock divergence SD-302: stock's is the link's kernel address,
     /// `nvlink_kern_registration_entry.c` A :303; any value unique among registered links and not 0 matches the same
     /// way).
     pub token: u64,
@@ -1500,7 +1500,7 @@ impl CoreLib {
     }
 
     /// The CPU-side state of `_knvlinkActivateDiscoveredP2pConn` (KT :1707-1837). Its RPCs are S5's
-    /// (stock divergence SD-272): `UPDATE_PEER_LINK_MASK` on this GPU (:1737) and on the peer (:1789),
+    /// (stock divergence SD-302): `UPDATE_PEER_LINK_MASK` on this GPU (:1737) and on the peer (:1789),
     /// `UPDATE_LINK_CONNECTION` on the peer when its end was disconnected (:1776-1784; flagged in `changed`), and
     /// `knvlinkEnableLinksPostTopology_HAL`, a stub on GA10x.
     fn activate_p2p_conn(&mut self, e: End, changed: &mut [u64; MAX_DEVICES]) {

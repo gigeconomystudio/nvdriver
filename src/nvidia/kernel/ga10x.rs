@@ -4647,12 +4647,12 @@ impl Ga10xGpu {
     /// nothing; no failure of either value fails the boot.
     /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
     ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
-    ///   logged, nothing kept (stock divergence SD-288).
+    ///   logged, nothing kept (stock divergence SD-300).
     /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
-    ///   (stock divergence SD-271).
-    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-273).
+    ///   (stock divergence SD-301).
+    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-303).
     /// - `train`: `stateload`, then the core library's discovery on the library StateLoad registered the GPU in
-    ///   ([`Self::nvlink_core_discovery`]; SD-272).
+    ///   ([`Self::nvlink_core_discovery`]; SD-302).
     /// Each step runs only while [`Self::nvlink_boot_budget_spent`] says no.
     #[inline(never)]
     pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
@@ -4712,7 +4712,7 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=status` on a GA10x other than GA100: stock's `knvlinkIsPresent_IMPL` (`GET_NVLINK_DEVICE_INFO`,
     /// then `GET_IOCTRL_DEVICE_INFO` per IOCTRL; [`nvlink_gsp_ctrl::discover`]) on GSP-RM's internal client, and the
     /// state stock's StateLoad would leave kept in [`Self::nvlink`]. Nothing else of StateLoad is sent (no SYNC, no
-    /// ENABLE_LINKS, no training; stock divergence SD-271). A failed query leaves NVLink absent, as in stock.
+    /// ENABLE_LINKS, no training; stock divergence SD-301). A failed query leaves NVLink absent, as in stock.
     fn nvlink_discover(&mut self) {
         let ga10x = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl != 0
@@ -4759,10 +4759,10 @@ impl Ga10xGpu {
     /// `PROGRAM_BUFFERREADY`) on GSP-RM's internal client, registering it in an NVLink core library of its own at
     /// stock's points; every answer is logged. [`Self::nvlink`] then holds StateLoad's masks. A failure that ends
     /// StateLoad (not the bridge-filter SYNC, `ARE_LINKS_TRAINED` or `0x20800aae`, whose RM errors stock ignores), or
-    /// one that keeps it from starting, leaves NVLink absent and the boot goes on (stock divergence SD-273: stock fails
+    /// one that keeps it from starting, leaves NVLink absent and the boot goes on (stock divergence SD-303: stock fails
     /// the GPU's load); the first transport error ends it. The library, when StateLoad completed.
     fn nvlink_state_load(&mut self) -> Option<Heap<nvlink_core::CoreLib>> {
-        // NVLink stays absent unless StateLoad completes, also when it cannot start (SD-273).
+        // NVLink stays absent unless StateLoad completes, also when it cannot start (SD-303).
         let mut state = core::mem::replace(&mut self.nvlink, nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT);
         let Some(layout) = nvlink_stateload::for_firmware(self.gmc()) else {
             ga10x_gsp::note(self.pci, b"nvlink stateload: no verified layout for this GSP-RM; nothing sent\0", 0, 0, 0, 0);
@@ -4804,7 +4804,7 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=train` after StateLoad: stock's `knvlinkCoreGetRemoteDeviceInfo` for this GPU on the library
     /// StateLoad registered it in, which brings its links from OFF to SWCFG over `CORE_CALLBACK` and pairs them
     /// ([`nvlink_core`]). The library is not kept, and a second GPU is never paired with this one: that is S5's
-    /// per-node library (stock divergence SD-272). The first transport error ends it.
+    /// per-node library (stock divergence SD-302). The first transport error ends it.
     fn nvlink_core_discovery(&mut self, mut lib: Heap<nvlink_core::CoreLib>) {
         let pci = self.pci;
         let mut gsp = NvlinkGsp(self, nvlink_core::is_core_command);
@@ -4861,7 +4861,7 @@ impl Ga10xGpu {
             _ => return Err(nv_rs_core::rmapi::status::INVALID_STATE.0),
         };
         let lc = nvlink_gsp_ctrl::LinkAndClock { layout: state.layout, reply };
-        // no core library: no link has a known far end (stock divergence SD-271)
+        // no core library: no link has a known far end (stock divergence SD-301)
         nvlink_gsp_ctrl::encode_status(&state, gpu_id, Some(lc), |_| None, params)
             .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0)
     }
