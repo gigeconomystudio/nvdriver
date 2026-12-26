@@ -4579,7 +4579,7 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
     /// ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]), on GSP-RM's internal client, each
     /// answer logged. Off (the default) sends nothing. An unknown value is logged and sends nothing. Nothing it
-    /// finds is kept and no failure of it fails the boot (stock divergence SD-270).
+    /// finds is kept and no failure of it fails the boot (stock divergence SD-288).
     #[inline(never)]
     pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
         // SAFETY: no arguments; reads a module parameter that is a NUL-terminated string for the module's life.

@@ -645,7 +645,7 @@ fn send<T: ProbeTransport, L: ProbeLog>(
 /// query is still sent; a transport error stops it. It never fails:
 /// the caller's boot goes on whatever it finds. `scratch` must hold [`Layout::max_param_bytes`].
 ///
-/// stock divergence SD-270: stock sends `0x20800a90` and `0x20800a93` for the links its StateLoad enabled and after
+/// stock divergence SD-288: stock sends `0x20800a90` and `0x20800a93` for the links its StateLoad enabled and after
 /// its own discovery and bridge filter; this sends them for every discovered link, with nothing before them.
 pub fn run_probe<T: ProbeTransport, L: ProbeLog>(
     layout: Option<Layout>,
