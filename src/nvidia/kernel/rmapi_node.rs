@@ -13766,7 +13766,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
                 ptr::write(input, plan.input);
                 ptr::write(output, plan.output);
                 ptr::write(length, plan.len);
-                1
+                if Node::nested_zero_in(top_slice) { 2 } else { 1 }
             }
             None => 0,
         }

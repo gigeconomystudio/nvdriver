@@ -36530,6 +36530,11 @@ fn nvenc_sessions_are_listed_per_gpu_like_stock() {
     let plan_for = |esc| Node::nested_plan_for(esc, &top, &info).map(|plan| plan.len);
     assert_eq!(plan_for(escape::RM_CONTROL), Some(512 * 32));
     assert_eq!(plan_for(escape::RM_ALLOC), None);
+    // stock zeroes this table instead of reading the caller's (SKIP_COPYIN | ZERO_BUFFER); other plans read theirs
+    assert!(Node::nested_zero_in(&top));
+    let mut gr_info = top;
+    gr_info[8..12].copy_from_slice(&super::gpu::CMD_GR_INFO.to_le_bytes());
+    assert!(!Node::nested_zero_in(&gr_info));
     let mut table = std::vec![0xa5u8; plan.len];
     let st = nvenc_control(
         &mut node,
