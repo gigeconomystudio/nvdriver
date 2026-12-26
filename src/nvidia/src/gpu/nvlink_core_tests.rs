@@ -621,6 +621,30 @@ fn a_link_that_stays_in_safe_fails_training() {
     assert_eq!(polls, 1 + 1 + 1 + 6999);
 }
 
+/// With no connection left to train, `nvlink_lib_train_links_from_swcfg_to_active` returns the last state check's
+/// status (`nvlink_kern_training_entry.c` A :281-299, :315-359): `NV_ERR_INVALID_STATE` for an HS/SAFE pair, success
+/// once both ends are HS.
+#[test]
+fn nothing_left_to_train_returns_the_last_state_check() {
+    let mut lib = library(2, 1);
+    let mut sim = Sim::new(2, 1);
+    sim.wire(0, 0, 1, 0);
+    lib.get_remote_device_info(&mut sim, 0);
+    sim.hs_delay = u32::MAX;
+    lib.train_p2p_links_to_active(&mut sim, Layout::R580, 0, 1);
+    let links = [End { dev: 0, link: 0 }];
+    assert_eq!((sim.gpus[0][0].dl, sim.gpus[1][0].dl), (dl::HS, dl::SAFE));
+    assert_eq!(
+        lib.train_links_from_swcfg_to_active(&mut sim, &links, ASYNC),
+        NV_ERR_INVALID_STATE
+    );
+    sim.gpus[1][0].dl = dl::HS;
+    assert_eq!(
+        lib.train_links_from_swcfg_to_active(&mut sim, &links, ASYNC),
+        0
+    );
+}
+
 /// POST_INITOPTIMIZE that never says done is sent INITOPTIMIZE_MAX_POLLS times (stock divergence SD-272).
 #[test]
 fn post_initoptimize_poll_is_bounded() {
