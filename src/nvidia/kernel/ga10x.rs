@@ -6963,8 +6963,8 @@ pub(crate) fn nvlink_discovery(gpu_id: u32, instance_of: &dyn Fn(u32) -> Option<
 /// `common_nvlinkapi.c` A :862-985): discovery, then `knvlinkFilterBridgeLinks_HAL` (its SYNC) unless discovery
 /// failed, and the caller's block answered ([`Ga10xGpu::nvlink_status`]) from the library: the filtered bridge masks,
 /// each link's receiver-detect lanes, SID and far end, and no link while the library is not ready
-/// (`NV_ERR_NOT_READY`). A discovery that failed otherwise is the answer. `None` when nothing ran (not `train`, or
-/// the GPU is not in the library). The caller holds no reference to the GPU across the call.
+/// (`NV_ERR_NOT_READY`). A discovery that failed otherwise is the answer, and `INVALID_STATE` (a lost reply) when the
+/// GPU's transport failed during it. `None` when nothing ran (not `train`, or the GPU is not in the library). The caller holds no reference to the GPU across the call.
 pub(crate) fn nvlink_status_train(
     gpu_id: u32,
     instance_of: &dyn Fn(u32) -> Option<u32>,
@@ -6978,6 +6978,11 @@ pub(crate) fn nvlink_status_train(
             return Some(Err(st));
         }
         let _ = lib.filter_bridge_links(t, d);
+        // a GPU whose transport failed during discovery is sent nothing more, the link and clock info included,
+        // which goes past `Routed`'s guard: the answer is that of a lost reply
+        if t.transport_error[d].is_some() {
+            return Some(Err(nv_rs_core::rmapi::status::INVALID_STATE.0));
+        }
         // the library's requests are done: this is the only reference to the GPU from here on
         let g = get(gpu_id)?;
         let mut state = g.nvlink;
