@@ -4201,8 +4201,13 @@ pub(crate) fn pre_for_file(
                 && g.nvlink.present
                 && nv_rs_core::gpu::nvlink_gsp_ctrl::CapsLayout::for_len(params.len()).is_some() =>
         {
-            let state = g.nvlink;
-            let _ = nv_rs_core::gpu::nvlink_gsp_ctrl::encode_caps(&state, params);
+            // `ga10x_nvlink=train`: stock's bridge filter first (`common_nvlinkapi.c` 580.178.04 :271), whose masks
+            // the library keeps for STATUS too, and the answer from them; otherwise StateLoad's or discovery's state,
+            // none bridged. The library reaches the GPU itself: `g` is not used again.
+            if ga10x::nvlink_caps_train(m.gpu, &|id| node.gpus.instance_of(id), params).is_none() {
+                let state = ga10x::get(m.gpu)?.nvlink;
+                let _ = nv_rs_core::gpu::nvlink_gsp_ctrl::encode_caps(&state, params);
+            }
             wr(top, 28, 0);
             return Some(0);
         }
@@ -23689,22 +23694,16 @@ mod tests {
         assert_eq!(absent_caps, [0u8; 64]);
     }
 
-    /// `ga10x_nvlink=train`: GET_NVLINK_STATUS runs stock's discovery first (`common_nvlinkapi.c` 580.178.04
-    /// :862-890), which joins the attached GPU (GPU instance 0) to the per-node library and sends `CORE_CALLBACK` to
-    /// its GSP-RM; the first transport error ends the library's requests to that GPU. Off `train` the same query sends
-    /// no library control. A P2P caps query of the GPU alone (its loopback) sends nothing once its budget is spent;
-    /// detaching the GPU (last close) takes it out of the library.
-    #[test]
-    fn nvlink_train_status_and_p2p_caps_run_the_core_library() {
+    /// Test GPU `gpu` as `ga10x_nvlink=train` leaves a GA102 with 580 GSP-RM, no bridge (links 0-3, NVLink 3.1):
+    /// StateLoad completed; its client `client` (owner `owner`) and subdevice `subdev` mirrored; a node where the
+    /// client is the caller's own (as the P2P caps hook requires) and the GPU attached at instance 0. Run inside the
+    /// test GPU's closure.
+    fn nvlink_train_node(gpu: u32, owner: u64, client: u32, subdev: u32) -> Node {
+        use nv_rs_abi::{CardInfo, PciInfo};
         use nv_rs_core::gpu::nvlink_gsp::{DeviceInfo, Layout, LinkMask};
         use nv_rs_core::gpu::nvlink_gsp_ctrl::KernelNvlinkLite;
-        use nv_rs_abi::{CardInfo, PciInfo};
         use nv_rs_core::rmapi::gpu::GpuFacts;
         use nv_rs_core::rmapi::system::Gpu;
-        let (gpu, owner, client, subdev) = (0x0000_0c00u32, 0x7793u64, 0xc1e0_0f04u32, 0x2080_0f04u32);
-        let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
-        let refused = control_reply(0x2080_0a24, 0x56, &[0u8; 64]);
-        let replies = [(fw::function::GSP_RM_CONTROL, &refused[..])];
         let dev = DeviceInfo {
             ioctrl_mask: 1,
             discovered: LinkMask([0xf, 0]),
@@ -23712,71 +23711,146 @@ mod tests {
             max_supported_links: 12,
             ..DeviceInfo::default()
         };
+        let g = ga10x::get(gpu).unwrap();
+        g.test_set_ga102();
+        g.nvlink = KernelNvlinkLite::after_discovery(Layout::R580, &dev, 0x2204_10de);
+        g.nvlink.ip_ver_dlpl = [6; nv_rs_core::gpu::nvlink_core::MAX_LINKS];
+        g.nvlink_load.masks.discovered = g.nvlink.discovered;
+        g.nvlink_load.masks.bridge_sensable = g.nvlink.discovered;
+        g.nvlink_loaded = true;
+        assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+        assert!(add(Mirror {
+            gpu,
+            owner,
+            client,
+            parent: client,
+            object: subdev,
+            class: 0x2080,
+            ..EMPTY
+        }));
+        let mut node = Node::new();
+        // the client is the caller's own in nvdriver's server, as the P2P caps hook requires
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let mut root =
+            nv_rs_core::rmapi::server::Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+        let no = &mut nv_rs_core::rmapi::server::NoObjects;
+        assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], no).0, 0);
+        let pci_id = (0x2204u32 << 16) | 0x10de;
+        let card = Gpu {
+            card: CardInfo {
+                valid: 0,
+                pci_info: PciInfo {
+                    domain: 0,
+                    bus: 0x0c,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2204,
+                },
+                gpu_id: gpu,
+                interrupt_line: 0,
+                reg_address: 0,
+                reg_size: 0,
+                fb_address: 0,
+                fb_size: 0,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(GpuFacts::new(0x1720_00a1, pci_id, pci_id, 0xa1)),
+            opens: 0,
+        };
+        node.gpus.add(card).unwrap();
+        node.gpu_open(0).unwrap();
+        assert_eq!(node.gpus.instance_of(gpu), Some(0));
+        node
+    }
+
+    /// `ga10x_nvlink=train`: GET_NVLINK_CAPS runs stock's bridge filter (`common_nvlinkapi.c` 580.178.04 :271), so
+    /// once the library's discovery has detected the bridge's receivers CAPS reports `SLI_BRIDGE` (:116-118), where the
+    /// boot's state has no bridged link: the first query joins the GPU and sends one SYNC with no bridged link, the
+    /// next one after receiver detect a SYNC with links 0-3 bridged. The filtered masks stay in the library (STATUS
+    /// reads the same ones); the GPU's boot state is not changed. `ga10x_nvlink=status` keeps answering from that
+    /// state without a control.
+    #[test]
+    fn nvlink_train_caps_report_the_bridge_after_receiver_detect() {
+        use nv_rs_core::gpu::nvlink_gsp::Layout;
+        use nv_rs_core::gpu::nvlink_stateload as sl;
+        let (gpu, owner, client, subdev) = (0x0000_0d00u32, 0x7794u64, 0xc1e0_0f05u32, 0x2080_0f05u32);
+        let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let sync = control_reply(0x2080_3039, 0, &[0u8; 176]);
+        let replies = [
+            (fw::function::GSP_RM_CONTROL, &sync[..]),
+            (fw::function::GSP_RM_CONTROL, &sync[..]),
+        ];
+        let param = crate::ga10x::tests::NvlinkParam::set(c"train");
+        let (caps, boot_bridged, sent) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let r = ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = nvlink_train_node(gpu, owner, client, subdev);
+                let mut caps = |node: &mut Node| {
+                    let mut c = [0u8; 48];
+                    let r = control_through_pre(node, (client, owner), subdev, 0x2080_3001, &mut c, &mut []);
+                    assert_eq!(r, (Some(0), 0));
+                    c
+                };
+                let before = caps(&mut node);
+                crate::ga10x::tests::nvlink_set_rx_detected(gpu, 0xf);
+                let after = caps(&mut node);
+                param.to(c"status");
+                let status_mode = caps(&mut node);
+                let boot_bridged = ga10x::get(gpu).unwrap().nvlink.bridged;
+                drop_client(gpu, client);
+                let _ = node.gpu_release(0);
+                ga10x::nvlink_leave(gpu, core::ptr::null_mut());
+                ([before, after, status_mode], boot_bridged)
+            });
+            let sent: std::vec::Vec<(u32, u32, Option<u32>)> = (0..gsp.test_cmdq_writes())
+                .map(|i| {
+                    let q = gsp.test_cmdq_payload(i, h + 176);
+                    let bridged = sl::sync_request(Layout::R580, &q[h..]).map(|m| m.bridged);
+                    (rd(&q, 8), rd(&q, 16), bridged)
+                })
+                .collect();
+            (r.0, r.1, sent)
+        });
+        drop(param);
+        let s = 0x2080_3039;
+        assert_eq!(sent, [(s, 176, Some(0)), (s, 176, Some(0xf))]);
+        // SUPPORTED, SYSMEM_ACCESS, P2P_SUPPORTED, P2P_ATOMICS, SLI_BRIDGE_SENSABLE (0x9f) and SLI_BRIDGE (0x40)
+        assert_eq!(&caps[0][..2], &[0x9f, 0x15]);
+        assert_eq!(&caps[1][..2], &[0xdf, 0x15]);
+        assert_eq!(&caps[2][..2], &[0x9f, 0x15]);
+        assert_eq!(boot_bridged, 0);
+        for c in caps {
+            assert_eq!((c[8], c[12], c[0x10], c[0x18], c[0x20], c[0x28]), (0xf, 0xf, 1, 0xf, 1, 0xf));
+        }
+    }
+
+    /// `ga10x_nvlink=train`: GET_NVLINK_STATUS runs stock's discovery first (`common_nvlinkapi.c` 580.178.04
+    /// :862-890), which joins the attached GPU (GPU instance 0) to the per-node library and sends `CORE_CALLBACK` to
+    /// its GSP-RM; the first transport error ends the library's requests to that GPU. Off `train` the same query sends
+    /// no library control. A P2P caps query of the GPU alone (its loopback) sends nothing once its budget is spent;
+    /// detaching the GPU (last close) takes it out of the library.
+    #[test]
+    fn nvlink_train_status_and_p2p_caps_run_the_core_library() {
+        let (gpu, owner, client, subdev) = (0x0000_0c00u32, 0x7793u64, 0xc1e0_0f04u32, 0x2080_0f04u32);
+        let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let refused = control_reply(0x2080_0a24, 0x56, &[0u8; 64]);
+        let replies = [(fw::function::GSP_RM_CONTROL, &refused[..])];
         let param = crate::ga10x::tests::NvlinkParam::set(c"stateload");
         // a timed-out request reads GSP's registers for its log line
         let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
         let (status_st, sent, timeouts) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
             let r = ga10x::with_test_control_gpu(gpu, gsp, || {
-                let g = ga10x::get(gpu).unwrap();
-                g.test_set_ga102();
-                g.nvlink = KernelNvlinkLite::after_discovery(Layout::R580, &dev, 0x2204_10de);
-                g.nvlink.ip_ver_dlpl = [6; nv_rs_core::gpu::nvlink_core::MAX_LINKS];
-                g.nvlink_load.masks.discovered = g.nvlink.discovered;
-                g.nvlink_load.masks.bridge_sensable = g.nvlink.discovered;
-                g.nvlink_loaded = true;
-                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
-                assert!(add(Mirror {
-                    gpu,
-                    owner,
-                    client,
-                    parent: client,
-                    object: subdev,
-                    class: 0x2080,
-                    ..EMPTY
-                }));
-                let mut node = Node::new();
-                // the client is the caller's own in nvdriver's server, as the P2P caps hook requires
-                let caller = nv_rs_core::rmapi::server::Caller {
-                    owner,
-                    pid: 0,
-                    admin: false,
-                    gpu_access: 1,
-                    pinned: false,
-                };
-                let mut root =
-                    nv_rs_core::rmapi::server::Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
-                let no = &mut nv_rs_core::rmapi::server::NoObjects;
-                assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], no).0, 0);
-                let pci_id = (0x2204u32 << 16) | 0x10de;
-                let card = Gpu {
-                    card: CardInfo {
-                        valid: 0,
-                        pci_info: PciInfo {
-                            domain: 0,
-                            bus: 0x0c,
-                            slot: 0,
-                            function: 0,
-                            vendor_id: 0x10de,
-                            device_id: 0x2204,
-                        },
-                        gpu_id: gpu,
-                        interrupt_line: 0,
-                        reg_address: 0,
-                        reg_size: 0,
-                        fb_address: 0,
-                        fb_size: 0,
-                        minor_number: 0,
-                        dev_name: [0; 10],
-                    },
-                    extra: 0,
-                    excluded: false,
-                    attached: None,
-                    facts: Some(GpuFacts::new(0x1720_00a1, pci_id, pci_id, 0xa1)),
-                    opens: 0,
-                };
-                node.gpus.add(card).unwrap();
-                node.gpu_open(0).unwrap();
-                assert_eq!(node.gpus.instance_of(gpu), Some(0));
+                let mut node = nvlink_train_node(gpu, owner, client, subdev);
                 // stateload: the status query sends no library control
                 assert_eq!(ga10x::nvlink_status_train(gpu, &|id| node.gpus.instance_of(id), &mut []), None);
                 param.to(c"train");

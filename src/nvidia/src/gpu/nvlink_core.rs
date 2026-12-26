@@ -1861,6 +1861,35 @@ impl CoreLib {
         self.sync(t, d)
     }
 
+    /// Device `d`'s KernelNvlink as CAPS and STATUS read it: `state` (what StateLoad kept) with the bridge-sensable
+    /// and bridged links the bridge filter last left in the device's masks, which persist in stock's KernelNvlink
+    /// (`bridgeSensableLinks`, `bridgedLinks`; `kernel_nvlink_tu102.c` A :52-83).
+    pub fn kernel_nvlink(
+        &self,
+        d: usize,
+        mut state: ctrl::KernelNvlinkLite,
+    ) -> ctrl::KernelNvlinkLite {
+        let m = self.devices[d].masks;
+        (state.bridge_sensable, state.bridged) = (m.bridge_sensable, m.bridged);
+        state
+    }
+
+    /// `nvlinkCtrlCmdBusGetNvlinkCaps` (`common_nvlinkapi.c` A :234-347) for device `d`, whose StateLoad kept
+    /// `state`: the bridge filter (`knvlinkFilterBridgeLinks_HAL`, A :271, its SYNC's status not looked at) from each
+    /// link's receiver detect as discovery last left it, then the caps (`SLI_BRIDGE` from the filtered bridged links,
+    /// A :116-118) into `out` ([`ctrl::encode_caps`]). `None` for a block of another size, before anything is sent.
+    pub fn get_nvlink_caps<T: CoreTransport>(
+        &mut self,
+        t: &mut T,
+        d: usize,
+        state: ctrl::KernelNvlinkLite,
+        out: &mut [u8],
+    ) -> Option<()> {
+        ctrl::CapsLayout::for_len(out.len())?;
+        let _ = self.filter_bridge_links(t, d);
+        ctrl::encode_caps(&self.kernel_nvlink(d, state), out)
+    }
+
     /// `knvlinkUpdateCurrentConfig_IMPL` (KN :635-723): the bridge filter (its status not looked at), then
     /// `UPDATE_CURRENT_CONFIG`, whose answer sets `PDB_PROP_GPU_NVLINK_SYSMEM`; its failure ends it (KN :692-696).
     /// Then the CE remap of the GPU's one shim-owning KernelCE (KN :700-714, [`ce::top_level_update`]: GA10x has one
