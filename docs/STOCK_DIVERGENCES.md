@@ -1513,8 +1513,9 @@ a new entry starts at SD-26.
 - **nvdriver:** the GA10x path has no KernelNvlink and sends no NVLink control at all (the default). With
   `ga10x_nvlink=probe` it sends the four once after GSP-RM is up, `0x20800a90` and `0x20800a93` for every link
   `0x20800a87` discovered (580 layout: `0x20800a90` for the links below 32, as stock's `KNVLINK_GET_MASK(..., 32)`),
-  with nothing before them, logs the answers and keeps nothing. A failed discovery ends it, as stock then treats
-  KernelNvlink as absent; any other refusal is logged and the next query is still sent.
+  with nothing before them, logs the answers and keeps nothing. A failed discovery (`0x20800a87` or any
+  `0x20800a8e`) ends it, as stock then treats KernelNvlink as absent; a refused `0x20800a90` or `0x20800a93` is
+  logged and the next query is still sent.
 - **Why:** to see what GSP-RM reports on a GSP-route GPU when the CPU side has sent it nothing, before any of the
   StateLoad, training and peer setup steps are written. The probe needs only controls whose stock use is a query.
 - **Stock's likely reason:** guess: stock asks for the state of links it has set up itself, and has no use for a view
