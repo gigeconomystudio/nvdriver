@@ -36708,6 +36708,7 @@ fn nvenc_session_version_1_needs_a_mappable_stats_buffer() {
     for (h_mem, want) in [
         (0xbad, status::OBJECT_NOT_FOUND),
         (device, status::INVALID_OBJECT_HANDLE),
+        (client, status::INVALID_OBJECT_HANDLE),
         (small, status::INVALID_ARGUMENT),
         (virtual_memory, status::GENERIC),
         (buffer, status::OK),

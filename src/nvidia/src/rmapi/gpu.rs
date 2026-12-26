@@ -14262,7 +14262,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut memory_id = 0;
         if alloc.has_stats_buffer() {
             let Some(memory) = self.classes.memory.find(object.client, alloc.h_mem) else {
-                return if self.classes.find(object.client, alloc.h_mem).is_some() {
+                // the client root exists too, but only `Server` holds it
+                return if alloc.h_mem == object.client
+                    || self.classes.find(object.client, alloc.h_mem).is_some()
+                {
                     status::INVALID_OBJECT_HANDLE
                 } else {
                     status::OBJECT_NOT_FOUND
