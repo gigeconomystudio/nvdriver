@@ -13,6 +13,7 @@
 //! - ACTIVE is asked on one end; the other end reads HS after [`Sim::hs_delay`] more `GET_DL_LINK_MODE` reads.
 
 extern crate std;
+use std::boxed::Box;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -91,6 +92,39 @@ pub struct Sim {
 }
 
 const NV_OK: u32 = 0;
+
+/// A GA102 of GPU instance `instance` on bus `bus`.
+pub fn gpu(instance: u32, bus: u8) -> DeviceId {
+    DeviceId {
+        instance,
+        gpu_id: u32::from(bus) << 8,
+        version: version::V3_1,
+        domain: 0,
+        bus,
+        device: 0,
+        pci_device_id: 0x2204_10de,
+        uuid: [instance as u8 + 1; 16],
+    }
+}
+
+/// Registers `gpus` GA102s with links `0..links` each, as StateLoad does, with the masks StateLoad leaves
+/// (`nvlink_stateload` step 11: every link discovered and bridge-sensable, none connected or bridged).
+pub fn library(gpus: usize, links: u8) -> Box<CoreLib> {
+    let mut lib = Box::<CoreLib>::default();
+    for g in 0..gpus {
+        let d = lib.add_device(&gpu(g as u32, 0x10 + g as u8)).unwrap();
+        for l in 0..links {
+            lib.add_link(d, l, version::V3_1).unwrap();
+        }
+        let all = LinkMask([(1u64 << links) - 1, 0]);
+        lib.devices[d].masks = SyncIn {
+            discovered: all,
+            bridge_sensable: all,
+            ..SyncIn::default()
+        };
+    }
+    lib
+}
 
 impl Sim {
     /// `gpus` GPUs with links `0..links` each, every link's DL in RESET with its TL and sublinks OFF, IP DLPL 6

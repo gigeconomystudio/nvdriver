@@ -205,6 +205,7 @@ pub mod nvlink_core;
 pub mod nvlink_gsp;
 pub mod nvlink_gsp_ctrl;
 pub mod nvlink_gv100;
+pub mod nvlink_peer;
 pub mod nvlink_stateload;
 pub mod nvlink_telemetry;
 pub mod nvls_multicast;

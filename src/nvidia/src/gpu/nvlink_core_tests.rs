@@ -1,6 +1,6 @@
 extern crate std;
 use super::super::nvlink_gsp as gsp;
-use super::sim::{OneSim, Sim};
+use super::sim::{gpu, library, OneSim, Sim};
 use super::*;
 use std::{boxed::Box, string::String, vec::Vec};
 
@@ -187,38 +187,6 @@ fn post_initnegotiate_answer_decodes() {
 #[test]
 fn the_initoptimize_bound_is_ten_seconds_of_polls() {
     assert_eq!(INITOPTIMIZE_MAX_POLLS, 11);
-}
-
-fn gpu(instance: u32, bus: u8) -> DeviceId {
-    DeviceId {
-        instance,
-        gpu_id: u32::from(bus) << 8,
-        version: version::V3_1,
-        domain: 0,
-        bus,
-        device: 0,
-        pci_device_id: 0x2204_10de,
-        uuid: [instance as u8 + 1; 16],
-    }
-}
-
-/// Registers `gpus` GA102s with links `0..links` each, as StateLoad does, with the masks StateLoad leaves
-/// (`nvlink_stateload` step 11: every link discovered and bridge-sensable, none connected or bridged).
-fn library(gpus: usize, links: u8) -> Box<CoreLib> {
-    let mut lib = Box::<CoreLib>::default();
-    for g in 0..gpus {
-        let d = lib.add_device(&gpu(g as u32, 0x10 + g as u8)).unwrap();
-        for l in 0..links {
-            lib.add_link(d, l, version::V3_1).unwrap();
-        }
-        let all = LinkMask([(1u64 << links) - 1, 0]);
-        lib.devices[d].masks = SyncIn {
-            discovered: all,
-            bridge_sensable: all,
-            ..SyncIn::default()
-        };
-    }
-    lib
 }
 
 fn lines(v: &[&str]) -> Vec<String> {

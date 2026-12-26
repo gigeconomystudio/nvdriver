@@ -1833,7 +1833,7 @@ impl CoreLib {
 
     /// `knvlinkSyncLinkMasksAndVbiosInfo_IMPL` (KN :1552-1607) with the device's masks; the answer's
     /// `initializedLinks` kept whatever the status (KN :1588-1604).
-    fn sync<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
+    pub(super) fn sync<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
         let layout = self.devices[d].layout();
         let b = &mut self.params;
         let Some(n) = sl::encode_sync(layout, &self.devices[d].masks, b) else {
