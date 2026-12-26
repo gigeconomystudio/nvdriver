@@ -14195,7 +14195,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// object, `INVALID_OBJECT_HANDLE` for one that is not memory), then the session joins its
     /// GPU's list with the client's process id. Stock maps the first `NVENC_SESSION_INFO_SIZE_V1`
     /// bytes of `hMem`, makes the session a dependant of it and starts a 1 Hz pass over it; nvdriver
-    /// does none of that yet (stock divergence SD-281).
+    /// does none of that yet (stock divergence SD-287).
     #[inline(never)]
     fn construct_nvenc_session(
         &mut self,

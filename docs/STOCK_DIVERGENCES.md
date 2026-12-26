@@ -2549,7 +2549,7 @@ a new entry starts at SD-26.
   `stock divergence SD-253`.
 - **Status:** open.
 
-### SD-281: an NVENC session's stats buffer is not mapped, and no 1 Hz pass reads it
+### SD-287: an NVENC session's stats buffer is not mapped, and no 1 Hz pass reads it
 
 - **Stock:** `nvencsessionConstruct_IMPL` (580.178.04 and 620.85.02 `nvencsession.c:93-135`) looks up a
   `NVA0BC_ALLOC_PARAMS_VER_1` session's `hMem`, maps its first `NVENC_SESSION_INFO_SIZE_V1` (0x3000) bytes into the
@@ -2570,7 +2570,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** `nvidia-smi encodersessions` or `nvidia-smi -q -d ENCODER_STATS` lists a session with an average
   FPS and latency of 0 while it encodes; or a session stays listed after its process freed the stats memory but kept the
   session object.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`construct_nvenc_session`, comment `stock divergence SD-281`),
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`construct_nvenc_session`, comment `stock divergence SD-287`),
   `src/nvidia/src/rmapi/nvenc_session.rs`.
 - **Status:** open.
 

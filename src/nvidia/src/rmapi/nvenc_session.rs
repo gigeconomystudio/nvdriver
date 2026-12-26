@@ -17,7 +17,7 @@
 //!   B :32-193; 620 only adds an assert to the vGPU RPC branch).
 //! - The 1 Hz stats-buffer pass of `NVA0BC_ALLOC_PARAMS_VER_1` sessions
 //!   (`_gpuNvEncSessionProcessBuffer`, `nvencsession.c` A/B :250-398): [`process_stats_buffer`].
-//!   nvdriver does not map the session's `hMem` or run the timer yet (stock divergence SD-281), so
+//!   nvdriver does not map the session's `hMem` or run the timer yet (stock divergence SD-287), so
 //!   those sessions keep FPS and latency 0.
 
 use super::slab::{DefaultAlloc, RmAlloc, Slab};
