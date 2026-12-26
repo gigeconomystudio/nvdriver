@@ -161,7 +161,9 @@ fn encoder_stats_average_over_the_gpus_sessions() {
     update[12..16].copy_from_slice(&29u32.to_le_bytes());
     // the caller's averages, without timestamps
     assert_eq!(table.update_info(1, 0x10, &update, &[]), status::OK);
+    // three timestamps behind the legacy control's pointer, as the adapter copied them
     update[16..20].copy_from_slice(&3u32.to_le_bytes());
+    update[24..32].copy_from_slice(&0x7000_0000u64.to_le_bytes());
     assert_eq!(table.update_info(1, 0x11, &update, &ts), status::OK);
     assert_eq!(table.encoder_stats(GPU, &mut params), status::OK);
     // (29 + 3e6/76) / 2 and (999 + 10) / 2
@@ -250,11 +252,31 @@ fn update_info_refuses_more_than_60_and_keeps_version_1_statistics() {
         table.update_info(1, 0x10, &update[..31], &[]),
         status::INVALID_PARAM_STRUCT
     );
-    // a version-0 session with fewer timestamps than its count (no copy): statistics stay
+    // a version-0 session with a null timestampBuffer takes the caller's averages, whatever the count
     let mut table = table_with(&[(1, 0x10, GPU, 1)]);
     update[16..20].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(table.update_info(1, 0x10, &update, &[]), status::OK);
+    let record = table.record(1, 0x10).unwrap();
+    assert_eq!(
+        (record.average_encode_latency, record.average_encode_fps),
+        (7, 30)
+    );
+    // fewer timestamps than its count behind a non-null pointer (a kernel caller's, not copied): statistics stay
+    let mut table = table_with(&[(1, 0x10, GPU, 1)]);
+    update[24..32].copy_from_slice(&0xffff_8000_0000_1000u64.to_le_bytes());
     assert_eq!(table.update_info(1, 0x10, &update, &[0; 16]), status::OK);
     assert_eq!(table.record(1, 0x10).unwrap().average_encode_fps, 0);
+    // V2 carries its entries inline from +24: a zero first entry is no null pointer
+    let mut v2 = [0u8; 984];
+    v2[..24].copy_from_slice(&update[..24]);
+    v2[16..20].copy_from_slice(&1u32.to_le_bytes());
+    v2[32..40].copy_from_slice(&10u64.to_le_bytes());
+    assert_eq!(table.update_info(1, 0x10, &v2, &v2[24..]), status::OK);
+    let record = table.record(1, 0x10).unwrap();
+    assert_eq!(
+        (record.average_encode_latency, record.average_encode_fps),
+        (10, 100_000)
+    );
 }
 
 #[test]

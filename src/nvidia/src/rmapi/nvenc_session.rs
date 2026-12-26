@@ -474,9 +474,11 @@ impl<A: RmAlloc> Table<A> {
     /// `NVA0BC_CTRL_NVENC_TIMESTAMP` entries (the legacy control's nested copy, V2's inline array).
     /// More than [`MAX_TIMESTAMPS`] is `INVALID_ARGUMENT`. The resolution is taken in every case;
     /// a `_VER_0` session also takes FPS and latency, from the timestamps when there are any and
-    /// from the caller's values when there are none (`nvencsessionctrl.c` :50-91). A `_VER_1`
-    /// session's statistics come from its stats buffer only. When `timestamps` is shorter than
-    /// its count (a kernel caller's buffer, which nvdriver does not copy) the statistics stay.
+    /// from the caller's values when there are none: a count of 0, or the legacy control's null
+    /// `timestampBuffer` (+24; V2 has the entries inline) (`nvencsessionctrl.c` :50-91, :139-150).
+    /// A `_VER_1` session's statistics come from its stats buffer only. When `timestamps` is
+    /// shorter than its count (a kernel caller's non-null buffer, which nvdriver does not copy) the
+    /// statistics stay.
     pub fn update_info(
         &mut self,
         client: u32,
@@ -498,7 +500,8 @@ impl<A: RmAlloc> Table<A> {
         record.h_resolution = le::idx::u32(params, 0);
         record.v_resolution = le::idx::u32(params, 4);
         if session.version != ALLOC_PARAMS_VER_1 {
-            if count == 0 {
+            let null_buffer = params.len() == 32 && le::idx::u64(params, 24) == 0;
+            if count == 0 || null_buffer {
                 record.average_encode_latency = le::idx::u32(params, 8);
                 record.average_encode_fps = le::idx::u32(params, 12);
             } else if let Some(timestamps) = timestamps.get(..count as usize * TIMESTAMP_BYTES) {
