@@ -4602,13 +4602,6 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
-    /// `ga10x_nvlink`, once GSP-RM is up. Off (the default) sends nothing; an unknown value is logged and sends
-    /// nothing; no failure of either value fails the boot.
-    /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
-    ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
-    ///   logged, nothing kept (stock divergence SD-270).
-    /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
-    ///   (stock divergence SD-271).
     /// Whether GSP-RM has left any request unanswered (or there is no transport): an opt-in NVLink request is then
     /// not sent ([`Self::nvlink_boot_budget_spent`], [`Self::nvlink_status`]).
     fn nvlink_query_budget_spent(&self) -> bool {
@@ -4617,7 +4610,6 @@ impl Ga10xGpu {
         self.gsp.is_null() || unsafe { (*self.gsp).rpc_timeouts() } != 0
     }
 
-    #[inline(never)]
     /// Whether the opt-in NVLink boot step (`ga10x_nvlink=probe` or `status`) must be skipped. It shares boot's GSP-RM
     /// transport, whose third unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first
     /// transport error, so it can add at most one; it runs only while none has been counted, so an optional NVLink
@@ -4642,6 +4634,14 @@ impl Ga10xGpu {
         timeouts != 0
     }
 
+    /// `ga10x_nvlink`, once GSP-RM is up. Off (the default) sends nothing; an unknown value is logged and sends
+    /// nothing; no failure of either value fails the boot.
+    /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
+    ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
+    ///   logged, nothing kept (stock divergence SD-270).
+    /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
+    ///   (stock divergence SD-271).
+    #[inline(never)]
     pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
         self.nvlink = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
         // SAFETY: no arguments; reads a module parameter that is a NUL-terminated string for the module's life.
