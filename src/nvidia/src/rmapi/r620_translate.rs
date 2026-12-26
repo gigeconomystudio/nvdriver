@@ -3006,7 +3006,6 @@ mod tests {
         assert_eq!(rd32(&r620, 0xcc + 0x0c), 5_001_000);
     }
 
-
     #[test]
     fn pmgr_pwr_monitor_info_translates_between_r580_and_r620() {
         assert_eq!(
