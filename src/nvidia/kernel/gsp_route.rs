@@ -23498,7 +23498,7 @@ mod tests {
                 let _ = node.gpu_release(0);
                 assert_eq!(node.gpus.instance_of(gpu), None);
                 assert_eq!(ga10x::nvlink_discovery(gpu, &|id| node.gpus.instance_of(id)), None);
-                ga10x::nvlink_leave(gpu);
+                ga10x::nvlink_leave(gpu, core::ptr::null_mut());
                 r.1
             });
             let sent: std::vec::Vec<(u32, u32)> = (0..gsp.test_cmdq_writes())

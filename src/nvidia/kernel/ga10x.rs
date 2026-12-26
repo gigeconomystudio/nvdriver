@@ -6516,7 +6516,7 @@ impl Ga10xGpu {
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
         // `knvlinkStatePostUnload` before GSP-RM goes: the peers forget this GPU (`ga10x_nvlink=train`)
-        nvlink_leave(self.gpu_id);
+        nvlink_leave(self.gpu_id, self.pci);
         // no fault service pass from here on (already so for a retirement, which closed it at the ENDING mark): RPCs
         // follow, the channels fail and the firmware clients go below
         crate::uvm_r620::close(self.gpu_id);
@@ -6999,23 +6999,22 @@ pub(crate) fn nvlink_p2p_caps(gpu_ids: &[u32], instance_of: &dyn Fn(u32) -> Opti
 
 /// GPU `gpu_id` leaves the per-node library at teardown (`knvlinkStatePostUnload`, KS A :850-1060;
 /// [`nvlink_core::CoreLib::remove_gpu`]): its peers' links disconnected again and their masks to it cleared on their
-/// GSP-RMs; the library freed when it was the last. Under the RM API node lock. Nothing is sent to this GPU.
-pub(crate) fn nvlink_leave(gpu_id: u32) {
+/// GSP-RMs; the library freed when it was the last. Under the RM API node lock. Nothing is sent to this GPU, and it is
+/// not looked up again: `pci` is its handle for the log line, from the caller that holds it (teardown holds `&mut`).
+pub(crate) fn nvlink_leave(gpu_id: u32, pci: *mut c_void) {
     let mut guard = NvlinkLibGuard::acquire();
     if let Some(lib) = guard.lib(false)
         && let Some(d) = lib.device_of_gpu(gpu_id)
     {
         let st = lib.remove_gpu(&mut nvlink_ports(lib, Some(d)), d);
-        if let Some(g) = get(gpu_id) {
-            ga10x_gsp::note(
-                g.pci,
-                b"nvlink library: left (RM status of a peer that refused its mask update or 0, GPUs still in it)\0",
-                u64::from(st),
-                u64::from(lib.count),
-                0,
-                0,
-            );
-        }
+        ga10x_gsp::note(
+            pci,
+            b"nvlink library: left (RM status of a peer that refused its mask update or 0, GPUs still in it)\0",
+            u64::from(st),
+            u64::from(lib.count),
+            0,
+            0,
+        );
     }
     guard.free_if_empty();
 }
@@ -9288,7 +9287,7 @@ pub(crate) mod tests {
                 assert_eq!(nvlink_members(), [(gpu_id, 2)]);
                 // nothing more goes to it
                 assert_eq!(nvlink_discovery(gpu_id, &|_| Some(2)), Some(0));
-                nvlink_leave(gpu_id);
+                nvlink_leave(gpu_id, core::ptr::null_mut());
                 assert!(nvlink_members().is_empty());
                 assert!(NVLINK_LIB.load(Ordering::Relaxed).is_null());
             });
@@ -9327,7 +9326,7 @@ pub(crate) mod tests {
                 unsafe { (*g.gsp).set_rpc_timeouts_for_test(1) };
                 assert_eq!(nvlink_p2p_caps(&[gpu_id, gpu_id], &|_| Some(0)), Some(false));
                 assert_eq!(nvlink_members(), [(gpu_id, 0)]);
-                nvlink_leave(gpu_id);
+                nvlink_leave(gpu_id, core::ptr::null_mut());
                 assert!(nvlink_members().is_empty());
             });
             gsp.test_cmdq_writes()
