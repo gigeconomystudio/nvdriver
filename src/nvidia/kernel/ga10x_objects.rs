@@ -187,6 +187,12 @@ struct Chan {
     /// Parent TSG handle (`0xa06c`), or `0` for standalone Device-parented channels
     /// (used by NVENC/NVDEC/NVJPG/OFA and non-TSG Vulkan/CUDA clients).
     tsg: u32,
+    /// The group `tsg` named when the channel was made, by the handle it is known by everywhere
+    /// (`Objects::group_key`), and kept current when the group moves to a duplicate's handle: a duplicate's subtree is
+    /// freed from the top, so its handle is gone before its channels are, and they still belong to the group
+    /// (`Objects::chan_group`). `(0, 0)` without a group.
+    group_client: u32,
+    group_tsg: u32,
     /// Non-zero (`slot + 1`) when a standalone Device-parented GR channel created a local TSG tracking slot.
     internal_tsg_slot: u16,
     /// `NV2080_ENGINE_TYPE_*` for this channel (standalone or TSG).
@@ -523,6 +529,16 @@ impl Objects {
         }
     }
 
+    /// The group channel `m` belongs to, by the handle it is known by everywhere: the one kept when it was made
+    /// ([`Chan::group_client`]), else (a channel set up without it) its own `tsg` resolved now.
+    fn chan_group(&self, m: &Chan) -> (u32, u32) {
+        if m.group_tsg != 0 {
+            (m.group_client, m.group_tsg)
+        } else {
+            self.group_key(m.client, m.tsg)
+        }
+    }
+
     /// Whether `client`'s `tsg` and `other_client`'s `other_tsg` name one group (through duplicates too).
     fn same_group(&self, client: u32, tsg: u32, other_client: u32, other_tsg: u32) -> bool {
         tsg != 0
@@ -604,8 +620,16 @@ impl Objects {
                 (d.src_client, d.src_handle) = (to.client, to.handle);
             }
         }
+        for i in 0..self.chan_end {
+            let m = &mut self.chan[i];
+            if m.handle != 0 && m.group_tsg != 0 && (m.group_client, m.group_tsg) == (client, handle) {
+                (m.group_client, m.group_tsg) = (to.client, to.handle);
+            }
+        }
         self.tsg[t].client = to.client;
         self.tsg[t].handle = to.handle;
+        // the duplicate's own group object has no error context (`tsg_error_context`)
+        self.tsg[t].h_error = 0;
         true
     }
 
@@ -613,8 +637,12 @@ impl Objects {
     /// `hObjectError` when `parent` is one of the client's TSGs, else 0. Stock `kchannelConstruct_IMPL`
     /// (kernel_channel.c:511-517 of 580.178.04) takes `pKernelChannelGroupApi->hErrorContext` for a NULL
     /// `hObjectError`.
+    /// A duplicate's group object starts without one (`kchangrpapiCopyConstruct_IMPL` copies only the shared group,
+    /// 620.85.02 `kernel_channel_group_api.c:722-727`), so a channel made under a duplicate inherits none, and a group
+    /// that moves to a duplicate's handle ([`Self::tsg_hand_over`]) leaves its error context behind with the freed
+    /// handle.
     pub(crate) fn tsg_error_context(&mut self, client: u32, parent: u32) -> u32 {
-        self.tsg(client, parent).map_or(0, |t| self.tsg[t].h_error)
+        self.tsg_record(client, parent).map_or(0, |t| self.tsg[t].h_error)
     }
 
     fn chan_tsg(&mut self, c: usize) -> Option<usize> {
@@ -665,7 +693,9 @@ impl Objects {
             let m = &self.chan[i];
             if m.handle != 0
                 && !m.host_retired
-                && self.same_group(m.client, m.tsg, client, tsg)
+                && m.tsg != 0
+                && tsg != 0
+                && self.chan_group(m) == self.group_key(client, tsg)
                 && m.alloc_seq > prev_seq
                 && m.alloc_seq <= limit
                 && next.is_none_or(|(best, _)| m.alloc_seq < best)
@@ -1838,7 +1868,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         g.objs.chan[i].host_retired = true;
         // No lookup finds the channel from here on: the queued RCs lose it now, as at a release that is not deferred
         let c = g.objs.chan[i];
-        queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+        queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
         // The Falcon context goes now: the VA space it is mapped in can be freed before UVM's last release.
         let falcon = chan_take_falcon(g, i);
         g.mem.retire_channel_pages(&[falcon]);
@@ -1857,7 +1887,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     );
     g.xid_channel_freed(c.chid, c.process);
     // an RC still queued for this channel keeps what its handler needs of it and names no channel any more
-    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -1871,6 +1901,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.client = 0;
     c.parent = 0;
     c.tsg = 0;
+    (c.group_client, c.group_tsg) = (0, 0);
     c.internal_tsg_slot = 0;
     c.engine = 0;
     c.vas = 0;
@@ -2396,11 +2427,13 @@ pub(crate) fn channel_alloc(
         };
         g.objs.next_chan_seq += 1;
         let alloc_seq = g.objs.next_chan_seq;
+        let group = if tsg_idx.is_some() { g.objs.group_key(client, parent) } else { (0, 0) };
         let c = &mut g.objs.chan[slot];
         c.client = client;
         c.handle = object;
         c.parent = parent;
         c.tsg = if tsg_idx.is_some() { parent } else { 0 };
+        (c.group_client, c.group_tsg) = group;
         c.internal_tsg_slot = 0;
         c.engine = chan_engine;
         c.vas = chan_vas;
@@ -3054,6 +3087,8 @@ pub(crate) fn gr_object_alloc(
         lt.h_error = 0;
         g.objs.note_tsg_used(ts);
         g.objs.chan[c].tsg = implicit_tsg;
+        let own = g.objs.chan[c].client;
+        (g.objs.chan[c].group_client, g.objs.chan[c].group_tsg) = (own, implicit_tsg);
         g.objs.chan[c].internal_tsg_slot = (ts + 1) as u16;
         ts
     } else if g.objs.chan[c].internal_tsg_slot != 0 {
@@ -3628,7 +3663,7 @@ pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option
         // the fields read in place: no copy of the slot
         let c = &g.objs.chan[i];
         if c.handle != 0 && !c.host_retired && c.client == client && object.is_none_or(|h| c.handle == h) {
-            let (chid, inst, seq, gone) = (c.chid, c.inst, c.alloc_seq, gone_channel(c));
+            let (chid, inst, seq, gone) = (c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, c));
             queued_rcs_lose_channel(g, chid, inst, seq, gone);
             g.objs.chan[i].host_retired = true;
         }
@@ -3636,10 +3671,13 @@ pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option
 }
 
 /// What a queued RC's handler needs of channel `c` once it is freed or retired ([`crate::ga10x_gsp::GoneChannel`]).
-fn gone_channel(c: &Chan) -> crate::ga10x_gsp::GoneChannel {
+fn gone_channel(objs: &Objects, c: &Chan) -> crate::ga10x_gsp::GoneChannel {
+    let (group_client, group_tsg) = if c.tsg != 0 { objs.chan_group(c) } else { (0, 0) };
     crate::ga10x_gsp::GoneChannel {
         client: c.client,
         tsg: c.tsg,
+        group_client,
+        group_tsg,
         backed: slot0_notifier_backed(c),
         err_ctxdma: c.err_ctxdma,
         err_ctxdma_id: c.err_ctxdma_id,
@@ -3662,8 +3700,8 @@ fn queued_rcs_lose_channel(g: &mut Ga10xGpu, chid: u32, inst: u64, seq: u64, gon
     // released first: a record naming the channel that no lookup finds any more (queued after it was retired on the
     // host) then reaches its TSG through what the release kept, and is gated as well
     g.release_rc_notify(chid, inst, gone);
-    if gone.tsg != 0 && !gone.backed {
-        g.gate_rc_notify(gone.client, gone.tsg, seq);
+    if gone.group_tsg != 0 && !gone.backed {
+        g.gate_rc_notify(gone.group_client, gone.group_tsg, seq);
     }
 }
 
@@ -3673,10 +3711,12 @@ pub(crate) fn rc_reaches_tsg(objs: &Objects, rc: &crate::ga10x_gsp::RcNotify, cl
     if !rc.handler_615 || rc.gfid != 0 || rc.scope != RC_NOTIFIER_SCOPE_TSG {
         false
     } else if rc.channel_gone {
-        objs.same_group(rc.gone.client, rc.gone.tsg, client, tsg)
+        objs.same_group(rc.gone.group_client, rc.gone.group_tsg, client, tsg)
     } else {
-        objs.rc_channel(rc)
-            .is_some_and(|i| objs.same_group(objs.chan[i].client, objs.chan[i].tsg, client, tsg))
+        objs.rc_channel(rc).is_some_and(|i| {
+            let m = &objs.chan[i];
+            m.tsg != 0 && tsg != 0 && objs.chan_group(m) == objs.group_key(client, tsg)
+        })
     }
 }
 
@@ -4166,7 +4206,8 @@ pub(crate) fn rc_triggered(
         Some(c) => (g.objs.chan[c].client, g.objs.chan[c].tsg),
         // freed while the record waited (`Ga10xGsp::release_rc_notify`): stock handled the record with the channel
         // still there, so everything but that channel's own write and wakes is made
-        None if rc.channel_gone => (rc.gone.client, rc.gone.tsg),
+        // the group by the handle it is known by now; the freed channel's own wake below keeps its own client
+        None if rc.channel_gone => (rc.gone.group_client, rc.gone.group_tsg),
         None => return RcOutcome::Stopped(ST_INVALID_CHANNEL),
     };
     let each_in_tsg = rc.scope == RC_NOTIFIER_SCOPE_TSG;
@@ -4227,7 +4268,7 @@ pub(crate) fn rc_triggered(
     // still there and woke its error context DMA too. A DMA that outlives the channel is still woken (`wake_ctxdma`
     // checks the object id); the channel's own RC event went with it.
     if found.is_none() && rc.gone.err_ctxdma != 0 {
-        let _ = wake_ctxdma(g, client, rc.gone.err_ctxdma, rc.gone.err_ctxdma_id);
+        let _ = wake_ctxdma(g, rc.gone.client, rc.gone.err_ctxdma, rc.gone.err_ctxdma_id);
     }
     // krcErrorSendEventNotificationsCtxDma_FWCLIENT: the scope's channels in list order
     let mut notify = |g: &Ga10xGpu, i: usize| {
@@ -4708,12 +4749,23 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     }
     if !g.objs.tsg_dup_drop(client, object) {
         if let Some(t) = g.objs.tsg_record(client, object) {
-            if !g.objs.tsg_hand_over(t) {
+            if !tsg_hand_over(g, t) {
                 tsg_release(g, t);
             }
         }
     }
     release_kernel_vas(g, client, object);
+}
+
+/// [`Objects::tsg_hand_over`] of group `t`, with the queued RCs of its freed channels following it to its new handle.
+fn tsg_hand_over(g: &mut Ga10xGpu, t: usize) -> bool {
+    let from = (g.objs.tsg[t].client, g.objs.tsg[t].handle);
+    if !g.objs.tsg_hand_over(t) {
+        return false;
+    }
+    let to = (g.objs.tsg[t].client, g.objs.tsg[t].handle);
+    g.regroup_rc_notify(from, to);
+    true
 }
 
 /// A client went away in GSP-RM (with everything below it).
@@ -4737,7 +4789,7 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     }
     for i in 0..g.objs.tsg_end {
         // a group another client still holds a duplicate of moves to that client's handle
-        while g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client && g.objs.tsg_hand_over(i) {}
+        while g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client && tsg_hand_over(g, i) {}
         if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
             tsg_release(g, i);
         }
@@ -6145,12 +6197,84 @@ pub(crate) mod tests {
                 assert!(slot0_notifier_backed(&ch));
                 ch.err_size = fw::NV_NOTIFICATION_BYTES as u64 - 1;
                 assert!(!slot0_notifier_backed(&ch));
-                let gone = gone_channel(&g.objs.chan[2]);
+                let gone = gone_channel(&g.objs, &g.objs.chan[2]);
                 assert_eq!((gone.client, gone.tsg, gone.backed), (client, tsg, false));
                 g.objs.chan[2].err_ctxdma_id = 0x77;
-                let gone = gone_channel(&g.objs.chan[2]);
+                let gone = gone_channel(&g.objs, &g.objs.chan[2]);
                 assert_eq!((gone.err_ctxdma, gone.err_ctxdma_id), (0x2003, 0x77));
             });
+        });
+    }
+
+    /// A queued TSG-scope record of a channel made under a duplicate of a group still reaches the group after the
+    /// channel and the duplicate are freed, and after the group moves to another duplicate's handle; the freed
+    /// channel's own client is kept for its own wakes.
+    #[test]
+    fn a_queued_record_follows_its_group_when_the_handle_it_was_made_under_goes() {
+        use crate::ga10x_gsp::RcNotify;
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        let tsg_rc = |chid: u32| RcNotify {
+            chid,
+            info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+            scope: RC_NOTIFIER_SCOPE_TSG,
+            handler_615: true,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.test_push_rc_notify(tsg_rc(11)); // names the channel under the duplicate (2, 0x30)
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                // group (1, 3), duplicated as (2, 0x30) and (4, 0x40); members under (1, 3) and (2, 0x30)
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+                assert_eq!(tsg_dup(g, 1, 3, 4, 0x40), Ok(()));
+                for (slot, client, tsg, chid, seq) in [(0usize, 1u32, 3u32, 10u32, 1u64), (1, 2, 0x30, 11, 2)] {
+                    g.objs.test_seed_chan(slot, client, tsg, 0xc36f_0000 + chid, chid);
+                    g.objs.chan[slot].tsg = tsg;
+                    g.objs.chan[slot].alloc_seq = seq;
+                    // as the allocation keeps it
+                    (g.objs.chan[slot].group_client, g.objs.chan[slot].group_tsg) = g.objs.group_key(client, tsg);
+                }
+                assert_eq!((g.objs.chan[1].group_client, g.objs.chan[1].group_tsg), (1, 3));
+                // the duplicate's subtree goes from the top: the handle, then its channel
+                obj_free(g, 2, 0x30);
+                let c = g.objs.chan[1];
+                queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
+                g.objs.chan[1].handle = 0;
+                let rc = g.peek_rc_notify().unwrap();
+                assert!(rc.channel_gone);
+                assert_eq!((rc.gone.client, rc.gone.tsg), (2, 0x30), "its own client and handle");
+                assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (1, 3));
+                assert!(rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                assert!(rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                // the source handle goes too: the group is (4, 0x40)'s now, and the record follows it
+                g.objs.chan[0].handle = 0;
+                obj_free(g, 1, 3);
+                assert_eq!(g.objs.tsg_record(4, 0x40), Some(0));
+                let rc = g.peek_rc_notify().unwrap();
+                assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (4, 0x40));
+                assert!(rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                g.pop_rc_notify();
+            });
+        });
+    }
+
+    /// A group's error context belongs to the handle it was made with: a channel made under a duplicate of the group
+    /// inherits none, and the group keeps none when it moves to a duplicate's handle (stock's duplicate group object
+    /// starts without one, `kchangrpapiCopyConstruct_IMPL`).
+    #[test]
+    fn a_duplicate_group_handle_has_no_error_context_to_inherit() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.objs.tsg[0].h_error = 0xe000_0003;
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(g.objs.tsg_error_context(1, 3), 0xe000_0003);
+            assert_eq!(g.objs.tsg_error_context(2, 0x30), 0);
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg_error_context(2, 0x30), 0);
         });
     }
 
@@ -6212,7 +6336,7 @@ pub(crate) mod tests {
                     if slot == 2 {
                         c.err_mem = 0;
                     }
-                    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+                    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
                     g.objs.chan[slot].handle = 0;
                 }
                 let mut got = std::vec::Vec::new();
