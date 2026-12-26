@@ -2,6 +2,7 @@
 //! (`NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2`). Layout, units and the rules of the ring are those of
 //! `ctrl2080perf.h` and `ctrl2080gpumon.h` in NVIDIA's open-gpu-kernel-modules. The header words and the words of an
 //! engine without a process are those of a Tesla P100 under stock 580.178.04 (observed on 2026-12-25).
+use crate::gpu::pmu_pmgr::VideoUtil;
 use crate::le::idx::{put_u32, put_u64, u32 as get_u32, u64 as get_u64, zero};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -14,6 +15,8 @@ const HEADER_BYTES: usize = 16;
 const ENGINES: usize = 6;
 const FB: usize = 0;
 const GR: usize = 1;
+const NVENC: usize = 2;
+const NVDEC: usize = 3;
 const ENGINE_BYTES: usize = 128;
 /// In an engine block (`NV2080_CTRL_PERF_GPUMON_ENGINE_UTIL_SAMPLE`): `procId`, `subProcessID`,
 /// `subProcessName[NV_SUBPROC_NAME_MAX_LENGTH]` and the 8-aligned `pOsPidInfo`.
@@ -39,6 +42,7 @@ pub struct UtilLog {
     times_ns: [u64; SAMPLES],
     fb_pct: [u8; SAMPLES],
     gr_pct: [u8; SAMPLES],
+    video_pct: [[u8; 2]; SAMPLES],
     /// Where the next sample goes.
     place: usize,
     /// How many samples are in the ring; they are the first ones.
@@ -50,6 +54,7 @@ impl UtilLog {
         times_ns: [0; SAMPLES],
         fb_pct: [0; SAMPLES],
         gr_pct: [0; SAMPLES],
+        video_pct: [[0; 2]; SAMPLES],
         place: 0,
         used: 0,
     };
@@ -60,7 +65,7 @@ impl UtilLog {
     }
 
     /// Adds a reading, unless the last sample is too fresh.
-    pub fn note(&mut self, fb_pct: u32, gr_pct: u32, time_ns: u64) {
+    pub fn note(&mut self, fb_pct: u32, gr_pct: u32, video: VideoUtil, time_ns: u64) {
         if self.used != 0 {
             let last = self.times_ns[(self.place + SAMPLES - 1) % SAMPLES];
             match time_ns.checked_sub(last) {
@@ -73,6 +78,8 @@ impl UtilLog {
         self.times_ns[self.place] = time_ns;
         self.fb_pct[self.place] = fb_pct.min(100) as u8;
         self.gr_pct[self.place] = gr_pct.min(100) as u8;
+        self.video_pct[self.place] =
+            [video.encoder, video.decoder].map(|pct| pct.unwrap_or(0).min(100) as u8);
         self.place = (self.place + 1) % SAMPLES;
         self.used = (self.used + 1).min(SAMPLES);
     }
@@ -96,6 +103,8 @@ impl UtilLog {
                 let pct = match engine {
                     FB => self.fb_pct[i],
                     GR => self.gr_pct[i],
+                    NVENC => self.video_pct[i][0],
+                    NVDEC => self.video_pct[i][1],
                     _ => 0,
                 };
                 put_u32(params, block, u32::from(pct) * 100);
