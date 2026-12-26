@@ -328,8 +328,8 @@ pub fn clk_client_domains_info_set_client_path(block: &mut [u8], client_path: bo
 ///   type `0x10` (`0x33525`, `0x33857`), and of 620 GSP-RM's per-domain control exporters only one writes them, from
 ///   its object's `+0x352`/`+0x353` (VA `0x10c6d90`; its importer reads them back at `0x10c7202`), while the other
 ///   stops at `+0x3b` (`0x10c6bd0`) as both 580 ones do (`0x1101dc0`, `0x1102500`). 580 GSP-RM has no field for
-///   them: a reply has them zero and a SET does not apply them (stock divergence SD-3315). The GA102's domains are of
-///   types `0x0b` and `0x03` (stock `0x2080_9019` answer on an RTX 3090).
+///   them: a reply has them zero and a SET that sets them is refused (stock divergence SD-3315). The GA102's domains
+///   are of types `0x0b` and `0x03` (stock `0x2080_9019` answer on an RTX 3090).
 pub const CMD_CLK_DOMAINS_GET_CONTROL: u32 = crate::rmapi::ctrl_ext2::CMD_CLK_901B;
 pub const CMD_CLK_DOMAINS_SET_CONTROL: u32 = crate::rmapi::ctrl_ext2::CMD_CLK_D0_D01C;
 pub const SIZE_580_CLK_DOMAINS_CONTROL: usize = 1_980;
@@ -1032,7 +1032,20 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         }
         _ if clk_domains_control_sizes(cmd, r620_in.len(), v580_out.len()) => {
             // GET takes the domain mask at +0x04, SET the whole block; the 620-only record bytes have no 580 field
-            // (stock divergence SD-3315).
+            // (stock divergence SD-3315). A SET that gives them a value is refused rather than half applied, as a
+            // power-policy mask without a 580 place is above.
+            if cmd == CMD_CLK_DOMAINS_SET_CONTROL {
+                let r = CLK_DOMAIN_CONTROL_620;
+                let mut i = 0usize;
+                while i < RECORDS_580 {
+                    let tail =
+                        &r620_in[r.start + i * r.stride + CLK_DOMAIN_CONTROL_580_BYTES..][..4];
+                    if tail.iter().any(|&b| b != 0) {
+                        return Err(status::NOT_SUPPORTED.0);
+                    }
+                    i += 1;
+                }
+            }
             clk_domains_control_copy(
                 r620_in,
                 CLK_DOMAIN_CONTROL_620,
@@ -3306,9 +3319,28 @@ mod tests {
         // 620 -> 580: the header (GET's domain mask at +0x04) and the first 0x3c bytes of each 0x40 record land on
         // the 0x3c stride (580 `libnvidia-api.so.1` 0x2c854, 620 0x33494); the 620-only bytes are dropped.
         let r620 = clk_domains_control_block(SIZE_620_CLK_DOMAINS_CONTROL, 0x40);
-        for cmd in [CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_SET_CONTROL] {
+        // a SET that gives the 620-only bytes a value is refused, not half applied (SD-3315)
+        let mut v580 = vec![0xeeu8; SIZE_580_CLK_DOMAINS_CONTROL];
+        assert_eq!(
+            encode_single_req(CMD_CLK_DOMAINS_SET_CONTROL, &r620, &mut v580),
+            Err(status::NOT_SUPPORTED.0)
+        );
+        let mut zero_tails = r620.clone();
+        for rec in 0..32 {
+            zero_tails[0x3c + rec * 0x40 + 0x3c..][..4].fill(0);
+        }
+        let mut one_tail = zero_tails.clone();
+        one_tail[0x3c + 7 * 0x40 + 0x3d] = 1;
+        assert_eq!(
+            encode_single_req(CMD_CLK_DOMAINS_SET_CONTROL, &one_tail, &mut v580),
+            Err(status::NOT_SUPPORTED.0)
+        );
+        for (cmd, r620) in [
+            (CMD_CLK_DOMAINS_GET_CONTROL, &r620),
+            (CMD_CLK_DOMAINS_SET_CONTROL, &zero_tails),
+        ] {
             let mut v580 = vec![0xeeu8; SIZE_580_CLK_DOMAINS_CONTROL];
-            encode_single_req(cmd, &r620, &mut v580).unwrap();
+            encode_single_req(cmd, r620, &mut v580).unwrap();
             assert_eq!(&v580[..0x3c], &r620[..0x3c]);
             for rec in 0..32 {
                 assert_eq!(

@@ -27228,6 +27228,12 @@ mod tests {
             for (i, b) in params.iter_mut().enumerate() {
                 *b = 0xc3u8 ^ (i % 37) as u8;
             }
+            if cmd == 0x2080_d01c {
+                // a SET forwards only with the 620-only record bytes zero (SD-3315)
+                for rec in 0..32 {
+                    params[0x3c + rec * 0x40 + 0x3c..][..4].fill(0);
+                }
+            }
             let request = params.clone();
             let mut top = [0u8; 32];
             wr(&mut top, 0, client);

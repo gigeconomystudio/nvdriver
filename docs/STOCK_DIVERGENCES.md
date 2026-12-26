@@ -4001,14 +4001,15 @@ Existing entries keep their original numbers.
   writes nothing past `+0x3b` (`0x10c6bd0`). 620 `libnvidia-api.so.1` reads and writes the two bytes only for
   records of type `0x10` (`0x33525`, `0x33857`).
 - **nvdriver:** on 580 GSP-RM it sends the header and the first `0x3c` bytes of each record at the 1,980-byte 580
-  size and moves the answer back. A GET answers the 4 bytes as zero; a SET does not pass them on and its copyback
-  keeps the caller's bytes there. On a GV100 both controls refuse with `INVALID_STATE` at either size, as at 580.
+  size and moves the answer back. A GET answers the 4 bytes as zero; a SET with any of them non-zero is refused
+  with `NOT_SUPPORTED` rather than half applied. On a GV100 both controls refuse with `INVALID_STATE` at either
+  size, as at 580.
 - **Why:** 580 GSP-RM has no field for them; its per-domain exporters stop at `+0x3b` (VA `0x1101dc0`,
   `0x1102500`).
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** on a chip whose clock domains include type `0x10` (not the GA10x: a stock RTX 3090 reports
   types `0x0b` and `0x03` in `0x2080_9019`), a 620 tool reads a different value at record `+0x3c`/`+0x3d` from
-  stock, or a SET of those bytes has no effect.
+  stock, or a SET that gives them a value fails with `NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`CMD_CLK_DOMAINS_GET_CONTROL`, `clk_domains_control_copy`,
   `decode_single_reply`).
 - **Status:** open.
