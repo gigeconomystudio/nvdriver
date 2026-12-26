@@ -1272,3 +1272,57 @@ fn unregistering_a_device_leaves_a_clean_slot() {
     assert_eq!(lib.add_device(&gpu(4, 0x14)), Ok(1));
     assert_eq!(lib.add_link(1, 0, 6).map(|e| lib.link(e).token), Ok(5));
 }
+
+/// `GET_NVLINK_CAPS` (`common_nvlinkapi.c` A :234-347) runs the bridge filter (A :271) before it reports
+/// `SLI_BRIDGE` (A :116-118): before discovery no link has passed receiver detect, so it sends a SYNC with no bridged
+/// link and reports none; after a discovery that detected the bridge it sends the bridged links and reports
+/// `SLI_BRIDGE`, and the filtered masks stay in the device for the next CAPS and STATUS, as in stock's KernelNvlink.
+/// A GPU without a bridge stays unbridged.
+#[test]
+fn caps_report_the_bridge_once_discovery_detected_it() {
+    let mut lib = library(2, 4);
+    let mut sim = Sim::new(2, 4);
+    for i in 0..4 {
+        sim.wire(0, i, 1, i);
+    }
+    let all = LinkMask([0xf, 0]);
+    let mut state = ctrl::KernelNvlinkLite::ABSENT;
+    (state.present, state.nvlink_enabled) = (true, true);
+    state.ip_ver_nvlink = version::V3_1;
+    (state.discovered, state.enabled, state.bridge_sensable) = (all, all, all);
+    let caps = |lib: &mut CoreLib, sim: &mut Sim| {
+        let mut out = [0u8; 48];
+        assert_eq!(lib.get_nvlink_caps(sim, 0, state, &mut out), Some(()));
+        out
+    };
+    let out = caps(&mut lib, &mut sim);
+    assert_eq!((out[0], out[1]), (0x9f, 0x15));
+    assert_eq!(
+        sim.log.last().unwrap(),
+        "0 SYNC discovered=0xf connected=0x0 sensable=0xf bridged=0x0"
+    );
+    lib.get_remote_device_info(&mut sim, 0);
+    let out = caps(&mut lib, &mut sim);
+    assert_eq!((out[0], out[1]), (0xdf, 0x15));
+    assert_eq!(
+        sim.log.last().unwrap(),
+        "0 SYNC discovered=0xf connected=0xf sensable=0xf bridged=0xf"
+    );
+    let m = lib.devices[0].masks;
+    assert_eq!((m.connected, m.bridged), (all, 0xf));
+    assert_eq!(lib.kernel_nvlink(0, state).bridged, 0xf);
+    // another size: nothing sent
+    let n = sim.log.len();
+    assert_eq!(
+        lib.get_nvlink_caps(&mut sim, 0, state, &mut [0u8; 40]),
+        None
+    );
+    assert_eq!(sim.log.len(), n);
+
+    let mut one = library(1, 4);
+    let mut sim = Sim::new(1, 4);
+    one.get_remote_device_info(&mut sim, 0);
+    let out = caps(&mut one, &mut sim);
+    assert_eq!(out[0], 0x9f);
+    assert_eq!(one.devices[0].masks.bridged, 0);
+}
