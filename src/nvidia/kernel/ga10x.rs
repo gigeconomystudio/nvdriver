@@ -7027,8 +7027,9 @@ fn nvlink_library<R>(
                     );
                 }
             }
-            // a STATUS query sends one SYNC each time (common_nvlinkapi.c :880-890): only a query that did more, or
-            // where a request failed, is logged, so a `train` host does not log a line for every query
+            // a CAPS or STATUS query sends one SYNC each time (the bridge filter, common_nvlinkapi.c :271, :889):
+            // only a query that did more, or where a request failed, is logged, so a `train` host does not log a line
+            // for every query
             if t.sent[d] <= 1 && t.failed[d] == 0 && t.transport_error[d].is_none() {
                 continue;
             }
@@ -7093,14 +7094,32 @@ pub(crate) fn nvlink_status_train(
         }
         // the library's requests are done: this is the only reference to the GPU from here on
         let g = get(gpu_id)?;
-        let mut state = g.nvlink;
-        let m = lib.devices[d].masks;
-        (state.bridge_sensable, state.bridged) = (m.bridge_sensable, m.bridged);
+        let mut state = lib.kernel_nvlink(d, g.nvlink);
         if !ready {
             state.enabled = nvlink_gsp::LinkMask::default();
         }
         let lib = &*lib;
         Some(g.nvlink_status_with(state, |i| lib.status_link(d, i), params))
+    })
+    .flatten()
+}
+
+/// `GET_NVLINK_CAPS` of GPU `gpu_id` with `ga10x_nvlink=train` (`nvlinkCtrlCmdBusGetNvlinkCaps`, `common_nvlinkapi.c`
+/// A :234-347; [`nvlink_core::CoreLib::get_nvlink_caps`]): the bridge filter (its SYNC) from each link's receiver
+/// detect as the library's discovery last left it, and the caller's block answered from the filtered masks, which
+/// the library keeps for the next CAPS and STATUS as stock's KernelNvlink keeps them. `None` when nothing ran (not
+/// `train`, the GPU is not in the library, or a block of another size). The caller holds no reference to the GPU
+/// across the call.
+pub(crate) fn nvlink_caps_train(
+    gpu_id: u32,
+    instance_of: &dyn Fn(u32) -> Option<u32>,
+    params: &mut [u8],
+) -> Option<()> {
+    nvlink_library(instance_of, |lib, t| {
+        let d = lib.device_of_gpu(gpu_id)?;
+        // a copy of what StateLoad kept: no reference to the GPU is held while the library reaches it
+        let state = get(gpu_id)?.nvlink;
+        lib.get_nvlink_caps(t, d, state, params)
     })
     .flatten()
 }
@@ -9443,6 +9462,19 @@ pub(crate) mod tests {
         assert_eq!(sent[12], (0x2080_0a24, 64, NVLINK_SUBDEVICE));
         assert_eq!(sent[13], (0x2080_0a24, 64, NVLINK_SUBDEVICE));
         assert_eq!((writes, timeouts), (14, 1));
+    }
+
+    /// Links `mask` of GPU `gpu_id`'s device in the per-node library pass receiver detect, as a discovery over a
+    /// bridge leaves them.
+    pub(crate) fn nvlink_set_rx_detected(gpu_id: u32, mask: u64) {
+        let mut guard = NvlinkLibGuard::acquire();
+        let lib = guard.lib(false).unwrap();
+        let d = lib.device_of_gpu(gpu_id).unwrap();
+        for (l, link) in lib.devices[d].links.iter_mut().enumerate() {
+            if mask & 1 << l != 0 {
+                link.rx_detected = true;
+            }
+        }
     }
 
     /// Off `train`, no library operation runs; a GPU whose budget is spent joins but is sent nothing.
