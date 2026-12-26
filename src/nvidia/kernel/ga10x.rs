@@ -4655,7 +4655,7 @@ impl Ga10xGpu {
     /// nothing; no failure of either value fails the boot.
     /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
     ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
-    ///   logged, nothing kept (stock divergence SD-270).
+    ///   logged, nothing kept (stock divergence SD-288).
     /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
     ///   (stock divergence SD-271).
     /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-273).
