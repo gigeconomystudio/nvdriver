@@ -637,7 +637,7 @@ fn nothing_left_to_train_returns_the_last_state_check() {
     );
 }
 
-/// POST_INITOPTIMIZE that never says done is sent INITOPTIMIZE_MAX_POLLS times (stock divergence SD-272).
+/// POST_INITOPTIMIZE that never says done is sent INITOPTIMIZE_MAX_POLLS times (stock divergence SD-302).
 #[test]
 fn post_initoptimize_poll_is_bounded() {
     let mut lib = library(2, 1);

@@ -4640,9 +4640,9 @@ impl Ga10xGpu {
     /// nothing; no failure of either value fails the boot.
     /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
     ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
-    ///   logged, nothing kept (stock divergence SD-270).
+    ///   logged, nothing kept (stock divergence SD-300).
     /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
-    ///   (stock divergence SD-271).
+    ///   (stock divergence SD-301).
     #[inline(never)]
     pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
         self.nvlink = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
@@ -4693,7 +4693,7 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=status` on a GA10x other than GA100: stock's `knvlinkIsPresent_IMPL` (`GET_NVLINK_DEVICE_INFO`,
     /// then `GET_IOCTRL_DEVICE_INFO` per IOCTRL; [`nvlink_gsp_ctrl::discover`]) on GSP-RM's internal client, and the
     /// state stock's StateLoad would leave kept in [`Self::nvlink`]. Nothing else of StateLoad is sent (no SYNC, no
-    /// ENABLE_LINKS, no training; stock divergence SD-271). A failed query leaves NVLink absent, as in stock.
+    /// ENABLE_LINKS, no training; stock divergence SD-301). A failed query leaves NVLink absent, as in stock.
     fn nvlink_discover(&mut self) {
         let ga10x = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl != 0
@@ -4738,7 +4738,7 @@ impl Ga10xGpu {
     /// `knvlinkCoreAddDevice` / `knvlinkCoreAddLink`), then stock's `knvlinkCoreGetRemoteDeviceInfo` for it, which
     /// brings its links from OFF to SWCFG over `CORE_CALLBACK` and pairs them ([`nvlink_core`]). StateLoad's own
     /// controls (SYNC, `ENABLE_LINKS`, ...) are not sent, the library is not kept, and a second GPU is never paired
-    /// with this one: that is S5's per-node library (stock divergence SD-272). The first transport error ends it.
+    /// with this one: that is S5's per-node library (stock divergence SD-302). The first transport error ends it.
     fn nvlink_core_discovery(&mut self) {
         let state = self.nvlink;
         // SAFETY: `CoreLib` holds only integers, booleans and arrays of them; all-zero is the empty library.
@@ -4813,7 +4813,7 @@ impl Ga10xGpu {
             _ => return Err(nv_rs_core::rmapi::status::INVALID_STATE.0),
         };
         let lc = nvlink_gsp_ctrl::LinkAndClock { layout: state.layout, reply };
-        // no core library: no link has a known far end (stock divergence SD-271)
+        // no core library: no link has a known far end (stock divergence SD-301)
         nvlink_gsp_ctrl::encode_status(&state, gpu_id, Some(lc), |_| None, params)
             .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0)
     }
