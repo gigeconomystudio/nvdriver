@@ -59,32 +59,25 @@ pub struct PcieP2pCaps {
 impl PcieP2pCaps {
     /// `NV2080_CTRL_CMD_INTERNAL_GET_PCIE_P2P_CAPS`.
     pub const CMD: u32 = crate::rmapi::ctrl_ext5::CMD_INTERNAL_0AB8;
-    /// `NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS` of R580 GSP-RM (580.178.04 `ctrl2080internal.h:2575-2579`):
-    /// `bCommonPciSwitchFound` (+0, in), `p2pReadCapsStatus` (+1), `p2pWriteCapsStatus` (+2). R620 adds
-    /// `bSkipChipsetCheck` (+3) and `bPcieP2PFuseDisabled` (+4) (620.85.02 `ctrl2080internal.h:2610-2616`, 5 bytes),
-    /// which R580 GSP-RM does not have: they keep their defaults.
-    pub const R580_PARAMS_BYTES: usize = 3;
-
-    /// The R580 request. 620.85.02 sends the zeroed structure, whose `bCommonPciSwitchFound` R620 no longer reads:
-    /// it returns `bSkipChipsetCheck` and leaves the chipset to the kernel side, which skips that check for a mask of
-    /// one GPU (`p2p_caps.c:612-614`). R580 GSP-RM still takes the switch from the kernel side
-    /// (580.178.04 `p2p_caps.c:556-569`), which sends `NV_TRUE` for a mask of one GPU (it starts as `NV_TRUE`,
-    /// `p2p_caps.c:410`, and only a second GPU can clear it), and its handler (the same code is `_nv058012rm` in
-    /// 580.178.04 `nv-kernel.o`, 0x76d90) ORs that byte into the flags it matches its table with (0x76e0a, 0x76e73):
-    /// this asks it for the answer it gives about the GPU on its own, the one R620's kernel side reconciles
-    /// (stock divergence SD-PRNUM).
-    pub const fn r580_request() -> [u8; Self::R580_PARAMS_BYTES] {
-        [1, 0, 0]
+    /// The request in the layout of `layout`'s GSP-RM, in the first [`PcieP2pLayout::bytes`] of `params`.
+    pub fn request(layout: PcieP2pLayout) -> [u8; PcieP2pLayout::MAX_BYTES] {
+        let mut params = [0; PcieP2pLayout::MAX_BYTES];
+        if layout == PcieP2pLayout::R580 {
+            // `bCommonPciSwitchFound` (stock divergence SD-PRNUM)
+            params[0] = 1;
+        }
+        params
     }
 
-    /// The statuses of an R580 reply that GSP-RM copied back.
-    pub fn from_r580_reply(params: &[u8]) -> Option<Self> {
-        let reply = params.get(..Self::R580_PARAMS_BYTES)?;
+    /// The statuses of a reply in `layout` that GSP-RM copied back; `None` for a short one.
+    pub fn from_reply(layout: PcieP2pLayout, params: &[u8]) -> Option<Self> {
+        let reply = params.get(..layout.bytes())?;
+        let r620 = layout == PcieP2pLayout::R620;
         Some(Self {
             read: reply[1],
             write: reply[2],
-            skip_chipset_check: false,
-            fuse_disabled: false,
+            skip_chipset_check: r620 && reply[3] != 0,
+            fuse_disabled: r620 && reply[4] != 0,
         })
     }
 
@@ -100,6 +93,47 @@ impl PcieP2pCaps {
         };
         let pick = |gpu: u8| if gpu == P2P_STATUS_OK { kbif } else { gpu };
         (pick(self.read), pick(self.write))
+    }
+}
+
+/// The layouts of `NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS` nvdriver knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcieP2pLayout {
+    /// 580.178.04 `ctrl2080internal.h:2575-2579`: `bCommonPciSwitchFound` (+0, in), `p2pReadCapsStatus` (+1),
+    /// `p2pWriteCapsStatus` (+2). R580 has no `bSkipChipsetCheck` or `bPcieP2PFuseDisabled`: they keep their defaults.
+    /// 620.85.02 sends the zeroed structure, whose `bCommonPciSwitchFound` R620 no longer reads: it returns
+    /// `bSkipChipsetCheck` and leaves the chipset to the kernel side, which skips that check for a mask of one GPU
+    /// (`p2p_caps.c:612-614`). R580 GSP-RM still takes the switch from the kernel side (580.178.04
+    /// `p2p_caps.c:556-569`), which sends `NV_TRUE` for a mask of one GPU (it starts as `NV_TRUE`, `p2p_caps.c:410`,
+    /// and only a second GPU can clear it), and its handler (the same code is `_nv058012rm` in 580.178.04
+    /// `nv-kernel.o`, 0x76d90) ORs that byte into the flags it matches its table with (0x76e0a, 0x76e73). The R580
+    /// request sets it, to ask for the answer about the GPU on its own, the one R620's kernel side reconciles (stock
+    /// divergence SD-PRNUM).
+    R580,
+    /// 620.85.02 `ctrl2080internal.h:2610-2616` (5 bytes, the same in 620.73.04 and 621.73.03): R580's three, then
+    /// `bSkipChipsetCheck` (+3) and `bPcieP2PFuseDisabled` (+4). Sent zeroed, as stock sends it.
+    R620,
+}
+
+impl PcieP2pLayout {
+    pub const MAX_BYTES: usize = 5;
+
+    /// The parameter size.
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::R580 => 3,
+            Self::R620 => 5,
+        }
+    }
+
+    /// The layout of a GMCAPI release's GSP-RM (`major`); `None` for 615, whose 4-byte layout is not in a public
+    /// header.
+    pub const fn of_gmc_release(major: u32) -> Option<Self> {
+        if major >= 620 {
+            Some(Self::R620)
+        } else {
+            None
+        }
     }
 }
 
@@ -2836,15 +2870,18 @@ pub(crate) mod tests {
         assert_eq!(get(&buf, 0x84), 0x1b);
     }
 
-    /// R580's `NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS`: 3 bytes, the switch flag of a one-GPU mask in, the read
-    /// and write statuses at +1 and +2; R620's two flags are not in it.
+    /// `NV2080_CTRL_INTERNAL_GET_PCIE_P2P_CAPS_PARAMS`: R580's 3 bytes with the switch flag of a one-GPU mask set,
+    /// R620's 5 bytes zeroed as stock sends them, the read and write statuses at +1 and +2, and R620's two flags.
     #[test]
-    fn r580_pcie_p2p_caps_reply_decodes_read_and_write() {
+    fn pcie_p2p_caps_requests_and_replies_follow_the_layout() {
+        use PcieP2pLayout::{R580, R620};
         assert_eq!(PcieP2pCaps::CMD, 0x2080_0ab8);
-        assert_eq!(PcieP2pCaps::r580_request(), [1, 0, 0]);
-        let caps = PcieP2pCaps::from_r580_reply(&[1, 1, 2]).unwrap();
+        assert_eq!((R580.bytes(), R620.bytes()), (3, 5));
+        assert_eq!(PcieP2pCaps::request(R580)[..3], [1, 0, 0]);
+        assert_eq!(PcieP2pCaps::request(R620), [0; 5]);
+        let r580 = PcieP2pCaps::from_reply(R580, &[1, 1, 2, 1, 1]).unwrap();
         assert_eq!(
-            caps,
+            r580,
             PcieP2pCaps {
                 read: 1,
                 write: 2,
@@ -2852,11 +2889,25 @@ pub(crate) mod tests {
                 fuse_disabled: false
             }
         );
-        assert_eq!(PcieP2pCaps::from_r580_reply(&[1, 0]), None);
+        let r620 = PcieP2pCaps::from_reply(R620, &[0, 1, 2, 1, 1]).unwrap();
+        assert_eq!(
+            r620,
+            PcieP2pCaps {
+                read: 1,
+                write: 2,
+                skip_chipset_check: true,
+                fuse_disabled: true
+            }
+        );
+        assert_eq!(PcieP2pCaps::from_reply(R580, &[1, 0]), None);
+        assert_eq!(PcieP2pCaps::from_reply(R620, &[0; 4]), None);
         assert_eq!(
             PcieP2pCaps::default(),
-            PcieP2pCaps::from_r580_reply(&[0; 3]).unwrap()
+            PcieP2pCaps::from_reply(R620, &[0; 5]).unwrap()
         );
+        assert_eq!(PcieP2pLayout::of_gmc_release(615), None);
+        assert_eq!(PcieP2pLayout::of_gmc_release(620), Some(R620));
+        assert_eq!(PcieP2pLayout::of_gmc_release(621), Some(R620));
     }
 
     /// `_kp2pCapsGetStatusOverPcie` for one GPU: a GPU status that is not OK wins, KernelBif's only replaces an OK one.

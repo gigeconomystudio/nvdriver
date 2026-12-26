@@ -4522,9 +4522,11 @@ Existing entries keep their original numbers.
   queried GPUs as input (`p2p_caps.c:556-569`; `NV_TRUE` for one GPU), and its handler (`_nv058012rm`, `nv-kernel.o`
   0x76d90) applies the chipset table itself.
 - **nvdriver:** on the 580 firmware (`ga10x_gsp=1`) the GA10x route asks once at bring-up, as 620.85.02 does, in the
-  R580 layout with `bCommonPciSwitchFound = 1` (`PcieP2pCaps::r580_request`), and keeps the read and write statuses;
-  `bSkipChipsetCheck` and `bPcieP2PFuseDisabled` do not exist in R580 and stay false. GSP-RM 615 (GMC) is not asked.
-  The statuses decide the P2P caps of a GPU with itself (0x13a self entry, 0x127 and 0x12b for one GPU).
+  R580 layout with `bCommonPciSwitchFound = 1` (`PcieP2pCaps::request`, `PcieP2pLayout::R580`), and keeps the read and
+  write statuses; `bSkipChipsetCheck` and `bPcieP2PFuseDisabled` do not exist in R580 and stay false. A GMCAPI 620 or
+  later GSP-RM gets the zeroed R620 parameters, as from stock; GSP-RM 615 is not asked (its 4-byte layout is not in a
+  public header) and its GPUs keep the zeroed statuses. The read and write statuses decide the P2P caps of a GPU with
+  itself (0x13a self entry, 0x127 and 0x12b for one GPU).
 - **Why:** 580 GSP-RM takes only its own layout. With the switch flag set it answers about the GPU alone (the brand,
   fuse and passthrough entries of its table come before the switch entry), which is what R620's kernel side reconciles
   for one GPU, for which it skips the chipset check; with the flag clear R580 would apply its chipset table to a
@@ -4532,8 +4534,8 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** 620 moved the chipset check to the kernel side, which reads the PCIe topology itself.
 - **Suspect it when:** on 580 GSP-RM, a non-GeForce GPU with itself gets P2P caps that stock 620.85.02 does not give
   (or the reverse), or a GPU whose R620 GSP-RM would report the P2P fuse or the chipset skip behaves differently.
-- **Code:** `src/nvidia/kernel/ga10x.rs` (`init_pcie_p2p_caps`), `src/nvidia/src/rmapi/client.rs` (`PcieP2pCaps`,
-  comment `stock divergence SD-PRNUM`).
+- **Code:** `src/nvidia/kernel/ga10x.rs` (`init_pcie_p2p_caps`), `src/nvidia/src/rmapi/client.rs` (`PcieP2pLayout`,
+  `PcieP2pCaps::request`, comment `stock divergence SD-PRNUM`).
 - **Status:** open.
 
 ### SD-194: `MSENC_GET_CAPS_V2` of a GV100 is refused while one of its inputs is not read
