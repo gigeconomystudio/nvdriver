@@ -83,12 +83,14 @@ pub struct Sim {
 const NV_OK: u32 = 0;
 
 impl Sim {
-    /// `gpus` GPUs with links `0..links` each, every link OFF with its sublinks OFF (what the S2 probe read on a
-    /// GA102), IP DLPL 6 (NVLink 3.1); no bridge.
+    /// `gpus` GPUs with links `0..links` each, every link's DL in RESET with its TL and sublinks OFF, IP DLPL 6
+    /// (NVLink 3.1); no bridge. RESET is what GSP-RM reports on a GA102 before INITPHASE1: on one with no bridge,
+    /// `ga10x_nvlink=train` sent 44 requests (0x2c), not the 52 an OFF start gives, because stock's INITPHASE1 step
+    /// reads no TX/RX mode of a link in RESET (`nvlink_initialize.c` A :655-668).
     pub fn new(gpus: usize, links: usize) -> Sim {
         let mut l = SimLink {
             present: true,
-            dl: dl::OFF,
+            dl: dl::RESET,
             tl: dl::OFF,
             tx: tx::OFF,
             rx: rx::OFF,
@@ -422,6 +424,7 @@ pub fn describe(cb: &Callback) -> String {
 fn dl_name(m: u64) -> String {
     match m {
         dl::OFF => "OFF".into(),
+        dl::RESET => "RESET".into(),
         dl::HS => "HS".into(),
         dl::SAFE => "SAFE".into(),
         dl::ENABLE_PM => "ENABLE_PM".into(),

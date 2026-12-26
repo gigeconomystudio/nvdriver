@@ -235,15 +235,12 @@ fn one_link_pair_golden_sequence() {
         "0:0 GET_DL",
         "1:0 GET_DL",
         // nvlink_core_initphase1 (nvlink_initialize.c :635-726), SYNC from KT :83
+        // a link in RESET has no TX/RX mode read (:655-668)
         "0:0 GET_TL",
         "0:0 GET_DL",
-        "0:0 GET_TX",
-        "0:0 GET_RX",
         "0:0 SET_DL INITPHASE1 sync",
         "1:0 GET_TL",
         "1:0 GET_DL",
-        "1:0 GET_TX",
-        "1:0 GET_RX",
         "1:0 SET_DL INITPHASE1 sync",
         // nvlink_core_rx_init_term (:770-840)
         "0:0 GET_DL",
@@ -515,13 +512,8 @@ fn a_single_gpu_without_a_bridge_stops_at_receiver_detect() {
         want.push(std::format!("0:{l} GET_DL"));
     }
     for l in 0..4 {
-        for s in [
-            "GET_TL",
-            "GET_DL",
-            "GET_TX",
-            "GET_RX",
-            "SET_DL INITPHASE1 sync",
-        ] {
+        // a link in RESET has no TX/RX mode read (nvlink_initialize.c :655-668)
+        for s in ["GET_TL", "GET_DL", "SET_DL INITPHASE1 sync"] {
             want.push(std::format!("0:{l} {s}"));
         }
     }
@@ -683,11 +675,11 @@ fn a_failed_rxdet_read_drops_the_link() {
     let mut sim = Sim::new(2, 2);
     sim.wire(0, 0, 1, 0);
     sim.wire(0, 1, 1, 1);
-    // the 0:0 GET_RXDET is control 4 + 4 * 5 + 4 * 2 + 3 = 35 (all_links_initialized, initphase1, init_term, then
-    // GET_DL, SET_RXDET, GET_DL)
-    sim.fail_at = Some((35, NV_ERR_GENERIC));
+    // the 0:0 GET_RXDET is control 4 + 4 * 3 + 4 * 2 + 3 = 27 (all_links_initialized, initphase1 of links in
+    // RESET, init_term, then GET_DL, SET_RXDET, GET_DL)
+    sim.fail_at = Some((27, NV_ERR_GENERIC));
     lib.get_remote_device_info(&mut sim, 0);
-    assert_eq!(sim.log[35], "0:0 GET_RXDET");
+    assert_eq!(sim.log[27], "0:0 GET_RXDET");
     assert!(!lib.link(End { dev: 0, link: 0 }).rx_detected);
     assert_eq!(lib.conn_of(End { dev: 0, link: 0 }), None);
     assert!(lib.conn_of(End { dev: 0, link: 1 }).is_some());
@@ -754,14 +746,15 @@ fn one_gpu_registration_and_discovery() {
     let mut slept = 0;
     let mut t = OneGpu::new(&mut one, |ms| slept += ms);
     assert_eq!(lib.get_remote_device_info(&mut t, 0), [0; MAX_DEVICES]);
-    // 4 + 4 * 5 + 4 * 2 + 4 * 4 + 4: see a_single_gpu_without_a_bridge_stops_at_receiver_detect
-    assert_eq!((t.sent, t.failed, t.transport_error), (52, 4, None));
+    // 4 + 4 * 3 + 4 * 2 + 4 * 4 + 4: see a_single_gpu_without_a_bridge_stops_at_receiver_detect; a GA102 with no
+    // bridge sent the same 44 (0x2c), 4 failed, under `ga10x_nvlink=train`
+    assert_eq!((t.sent, t.failed, t.transport_error), (44, 4, None));
     // a request for another device is not sent
     assert_eq!(
         t.control(1, CMD_CORE_CALLBACK, &mut [0; CORE_CALLBACK_BYTES]),
         NV_ERR_GENERIC
     );
-    assert_eq!(t.sent, 52);
+    assert_eq!(t.sent, 44);
     let _ = t;
     assert_eq!(slept, 1);
 }
