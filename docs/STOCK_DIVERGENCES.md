@@ -4117,7 +4117,7 @@ a new entry starts at SD-26.
   (`is_unsupported_r620_control_on_580`).
 - **Status:** open.
 
-### SD-284: R620's `THERMAL_CHANNEL_GET_INFO` on 580 GSP-RM is NOT_SUPPORTED on Ampere, not answered with a channel table
+### SD-284: R620's `THERMAL_CHANNEL_GET_INFO` on 580 GSP-RM is NOT_SUPPORTED on GA102, not answered with a channel table
 - **Stock:** 620.85.02's `NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO` (`0x2080853a`) is 17,392 B: a `0x34` header and
   255 entries of `0x44` B (`libnvidia-ml.so.620.85.02` clears and sends `0x43f0` B, 0xc1f7f..0xc1fa9, 0xeaf60/0xeb063).
   On an RTX 3090 (`nvidia-smi -q`) it answers OK, twice. The GPU channel it names (header `+0x25`) lacks the readable
@@ -4125,7 +4125,7 @@ a new entry starts at SD-26.
   temperature and the memory's maximum operating temperature NOT_SUPPORTED (nvidia-smi: N/A) without sending
   `THERMAL_CHANNEL_GET_STATUS` (`0x2080853b`; 0xc20e0..0xc210a, 0xeb135..0xeb162).
 - **nvdriver:** on the 580 firmware (`ga10x_gsp=1`), a 17,392-byte request is answered without a GSP-RM control
-  (`r620_translate::thermal_channel_info_r620_status`): NOT_SUPPORTED on an Ampere GPU, INVALID_ARGUMENT (the size
+  (`r620_translate::thermal_channel_info_r620_status`): NOT_SUPPORTED on a GA102, INVALID_ARGUMENT (the size
   refusal it had before the size was accepted) on any other GPU and on the native path. NVML maps NOT_SUPPORTED the
   way it maps stock's table (both of its readers go through the status table at `0x1cc400`/`0x1ef400`, called at
   0xc2037 and 0xeb393), so `nvidia-smi -q` on a GA102 shows the same two N/A fields.
@@ -4136,7 +4136,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** not applicable (the 620 firmware has the 620 layout).
 - **Suspect it when:** an R620 tool on a GA10x GPU booted on 580 GSP-RM shows N/A for a thermal channel reading
   (`GPU Current Max Temp`, `Memory Max Operating Temp`, a hotspot or memory temperature) that stock shows, or a
-  non-Ampere GSP GPU shows `Invalid Argument` for them. A translation of `0x2080853a`/`0x2080853b` for 620 would close it.
+  GSP GPU other than GA102 shows `Invalid Argument` for them. A translation of `0x2080853a`/`0x2080853b` for 620 would close it.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`thermal_channel_info_r620_status`),
   `src/nvidia/kernel/gsp_route.rs` (comment `stock divergence SD-284`), `src/nvidia/src/rmapi/server.rs`
   (`r620_resized_control`, the native refusal in `control_admission`).

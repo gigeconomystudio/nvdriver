@@ -450,10 +450,10 @@ pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool 
 }
 
 /// The status an R620-sized `NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO` (`0x2080_853a`, 17,392 B) is answered with,
-/// without a GSP-RM control; `None` for any other control or size. `ampere_on_580` is an Ampere GPU booted on the 580
+/// without a GSP-RM control; `None` for any other control or size. `ga102_on_580` is a GA102 booted on the 580
 /// firmware.
 ///
-/// - Ampere on the 580 firmware: NOT_SUPPORTED (stock divergence SD-284). Stock 620.85.02 answers OK on an RTX 3090,
+/// - GA102 on the 580 firmware: NOT_SUPPORTED (stock divergence SD-284). Stock 620.85.02 answers OK on an RTX 3090,
 ///   with a channel table whose GPU channel (`+0x25`) lacks the readable bit (`0x40` of entry `+0x21`) and no channel
 ///   both readable and of the memory type (3). `libnvidia-ml.so.620.85.02` then reports NOT_SUPPORTED for the GPU and
 ///   memory maximum temperatures without sending `0x2080_853b` (0xc20e0..0xc210a; 0xeb135..0xeb162). Its two readers of
@@ -463,11 +463,11 @@ pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool 
 ///   seven channels' type turns 0xff and the header gains a byte at `+0x29` (1 where 580 has 0).
 /// - any other GPU: INVALID_ARGUMENT, the 580 table's size refusal this request had before the size was accepted;
 ///   620's answer there is not recorded.
-pub fn thermal_channel_info_r620_status(cmd: u32, len: usize, ampere_on_580: bool) -> Option<u32> {
+pub fn thermal_channel_info_r620_status(cmd: u32, len: usize, ga102_on_580: bool) -> Option<u32> {
     if cmd != CMD_THERMAL_CHANNEL_GET_INFO || len != SIZE_620_THERMAL_CHANNEL_INFO {
         return None;
     }
-    Some(if ampere_on_580 {
+    Some(if ga102_on_580 {
         status::NOT_SUPPORTED.0
     } else {
         status::INVALID_ARGUMENT.0
@@ -3031,7 +3031,7 @@ mod tests {
         assert_eq!(rd32(&r620, 0xcc + 0x0c), 5_001_000);
     }
 
-    /// R620's THERMAL_CHANNEL_GET_INFO size is answered without GSP-RM: NOT_SUPPORTED on Ampere (SD-284), the old
+    /// R620's THERMAL_CHANNEL_GET_INFO size is answered without GSP-RM: NOT_SUPPORTED on GA102 (SD-284), the old
     /// INVALID_ARGUMENT elsewhere; other sizes and commands are not this rule's.
     #[test]
     fn thermal_channel_info_r620_status_by_arch() {

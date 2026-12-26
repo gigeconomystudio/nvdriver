@@ -4875,7 +4875,7 @@ pub(crate) fn pre_for_file(
         if let Some(st) = nv_rs_core::rmapi::r620_translate::thermal_channel_info_r620_status(
             cmd,
             params.len(),
-            g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ampere),
+            g.boot_id().chip_id == 0x172,
         ) {
             wr(top, 28, st);
             return Some(0);
@@ -16602,8 +16602,8 @@ mod tests {
         });
     }
 
-    /// R620's `THERMAL_CHANNEL_GET_INFO` (17,392 B) on the 580 firmware (SD-284): NOT_SUPPORTED on an Ampere GPU, the
-    /// status stock 620.85.02's NVML ends with on a GA102; INVALID_ARGUMENT, the size refusal it had before, on Turing.
+    /// R620's `THERMAL_CHANNEL_GET_INFO` (17,392 B) on the 580 firmware (SD-284): NOT_SUPPORTED on a GA102, the
+    /// status stock 620.85.02's NVML ends with there; INVALID_ARGUMENT, the size refusal it had before, on other chips.
     /// Neither sends a GSP-RM control nor copies the block back.
     #[test]
     fn thermal_channel_info_r620_is_answered_without_gsp_rm() {
@@ -16614,7 +16614,7 @@ mod tests {
         let mut request = [0u8; 72];
         request[8..17].copy_from_slice(b"620.85.02");
         assert_eq!(node.check_version_str(owner, &mut request), 0);
-        for (boot42, expected) in [(0x1720_00a1u32, 0x56u32), (0x1640_a100, 0x1f)] {
+        for (boot42, expected) in [(0x1720_00a1u32, 0x56u32), (0x1740_00a1, 0x1f), (0x1640_a100, 0x1f)] {
             crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
                 gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, boot42);
                 ga10x::with_test_control_gpu(gpu, gsp, || {
