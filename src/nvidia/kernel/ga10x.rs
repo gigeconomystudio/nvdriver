@@ -69,6 +69,9 @@ unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     /// `ga10x_nvlink` (ga10x_adapter.c): never NULL.
     fn nv_rs_ga10x_nvlink() -> *const core::ffi::c_char;
+    /// The per-node NVLink core library's mutex (ga10x_adapter.c), taken under the RM API node lock.
+    fn nv_rs_nvlink_lib_lock();
+    fn nv_rs_nvlink_lib_unlock();
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -1245,6 +1248,10 @@ pub(crate) struct Ga10xGpu {
     /// `ga10x_nvlink=status`: the kernel side's KernelNvlink, set at each boot ([`Self::nvlink_probe`]); all-zero is
     /// absent, and `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS` then go to GSP-RM as before.
     pub nvlink: nvlink_gsp_ctrl::KernelNvlinkLite,
+    /// `ga10x_nvlink=train`: StateLoad completed at this boot, so the GPU joins the per-node NVLink core library at
+    /// the first library operation ([`nvlink_library`]), with what StateLoad left ([`Self::nvlink_load`]).
+    pub nvlink_loaded: bool,
+    pub nvlink_load: nvlink_core::Loaded,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -4611,22 +4618,10 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
-    /// `ga10x_nvlink`, once GSP-RM is up. Off (the default) sends nothing; an unknown value is logged and sends
-    /// nothing; no failure of either value fails the boot.
-    /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
-    ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
-    ///   logged, nothing kept (stock divergence SD-270).
-    /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
-    ///   (stock divergence SD-271).
-    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-273).
-    /// - `train`: `stateload`, then the core library's discovery on the library StateLoad registered the GPU in
-    ///   ([`Self::nvlink_core_discovery`]; SD-272).
-    /// Each step runs only while [`Self::nvlink_boot_budget_spent`] says no.
-    #[inline(never)]
-    /// Whether the opt-in NVLink boot step (`ga10x_nvlink=probe` or `status`) must be skipped. It shares boot's GSP-RM
-    /// transport, whose third unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first
-    /// transport error, so it can add at most one; it runs only while none has been counted, so an optional NVLink
-    /// step can never be the request that fails the boot. Logged when it skips.
+    /// Whether the opt-in NVLink step (`ga10x_nvlink`) must be skipped. It shares GSP-RM's transport, whose third
+    /// unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first transport error, so it can
+    /// add at most one; it runs only while none has been counted, so an optional NVLink step can never be the request
+    /// that fails the GPU. Logged when it skips.
     fn nvlink_boot_budget_spent(&self) -> bool {
         if self.gsp.is_null() {
             return true;
@@ -4647,10 +4642,22 @@ impl Ga10xGpu {
         timeouts != 0
     }
 
+    /// `ga10x_nvlink`, once GSP-RM is up. Off (the default) sends nothing; an unknown value is logged and sends
+    /// nothing; no failure of either value fails the boot.
+    /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
+    ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
+    ///   logged, nothing kept (stock divergence SD-270).
+    /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
+    ///   (stock divergence SD-271).
+    /// - `stateload`: `status`, then stock's StatePreInit and StateLoad ([`Self::nvlink_state_load`]; SD-273).
+    /// - `train`: `stateload`; the GPU then joins the per-node core library at its first library operation, which
+    ///   stock runs lazily (the first `GET_NVLINK_STATUS`, CE-caps or P2P-caps query; [`nvlink_library`]; SD-274).
+    /// Each step runs only while [`Self::nvlink_boot_budget_spent`] says no.
+    #[inline(never)]
     pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
         self.nvlink = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
-        // SAFETY: no arguments; reads a module parameter that is a NUL-terminated string for the module's life.
-        let value = unsafe { core::ffi::CStr::from_ptr(nv_rs_ga10x_nvlink()) }.to_bytes();
+        self.nvlink_loaded = false;
+        let value = nvlink_param();
         match nvlink_gsp::Mode::parse(value) {
             Some(nvlink_gsp::Mode::Off) => return None,
             Some(nvlink_gsp::Mode::Probe) => {}
@@ -4668,12 +4675,17 @@ impl Ga10xGpu {
                 if !self.nvlink.present || self.nvlink_boot_budget_spent() {
                     return None;
                 }
-                let lib = self.nvlink_state_load();
-                if let Some(lib) = lib
-                    && mode == nvlink_gsp::Mode::Train
-                    && !self.nvlink_boot_budget_spent()
-                {
-                    self.nvlink_core_discovery(lib);
+                let loaded = self.nvlink_state_load();
+                if mode == nvlink_gsp::Mode::Train {
+                    self.nvlink_loaded = loaded;
+                    ga10x_gsp::note(
+                        self.pci,
+                        b"nvlink train: StateLoad completed (1 = yes); the core library runs at the first NVLink status, CE caps or P2P caps query ",
+                        u64::from(loaded),
+                        0,
+                        0,
+                        0,
+                    );
                 }
                 return None;
             }
@@ -4748,23 +4760,24 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=stateload` and `train` after discovery: stock's KernelNvlink StatePreInit and StateLoad for this
     /// GPU ([`nvlink_stateload::run`]: device info again, SYNC, `PROCESS_INIT_DISABLED_LINKS`, SYNC,
     /// `PROGRAM_LINK_SPEED`, SYNC, `ENABLE_LINKS`, `ARE_LINKS_TRAINED`, `SYNC_EXTERNAL_FABRIC_MGMT`,
-    /// `PROGRAM_BUFFERREADY`) on GSP-RM's internal client, registering it in an NVLink core library of its own at
-    /// stock's points; every answer is logged. [`Self::nvlink`] then holds StateLoad's masks. A failed step leaves
-    /// NVLink absent and the boot goes on (stock divergence SD-273: stock fails the GPU's load); the first transport
-    /// error ends it. The library, when StateLoad completed.
-    fn nvlink_state_load(&mut self) -> Option<Heap<nvlink_core::CoreLib>> {
+    /// `PROGRAM_BUFFERREADY`) on GSP-RM's internal client, registering it at stock's points in an NVLink core library
+    /// of its own (boot runs without the RM API node lock, so the per-node library is joined later, under it); every
+    /// answer is logged. [`Self::nvlink`] then holds StateLoad's masks and [`Self::nvlink_load`] what the per-node
+    /// library takes from it. A failed step leaves NVLink absent and the boot goes on (stock divergence SD-273: stock
+    /// fails the GPU's load); the first transport error ends it. Whether StateLoad completed.
+    fn nvlink_state_load(&mut self) -> bool {
         let Some(layout) = nvlink_stateload::for_firmware(self.gmc()) else {
             ga10x_gsp::note(self.pci, b"nvlink stateload: no verified layout for this GSP-RM; nothing sent\0", 0, 0, 0, 0);
-            return None;
+            return false;
         };
         // SAFETY: `CoreLib` holds only integers, booleans and arrays of them; all-zero is the empty library.
         let Some(mut lib) = (unsafe { Heap::<nvlink_core::CoreLib>::zeroed() }) else {
             ga10x_gsp::error(self.pci, b"nvlink stateload: no memory for the core library; skipped\0", 0, 0, 0, 0);
-            return None;
+            return false;
         };
         let Ok(mut pb) = crate::ga10x_mem::params(nvlink_stateload::scratch_bytes(layout)) else {
             ga10x_gsp::error(self.pci, b"nvlink stateload: no memory for its parameters; skipped\0", 0, 0, 0, 0);
-            return None;
+            return false;
         };
         let mut state = self.nvlink;
         let (pci, gpu_id) = (self.pci, self.gpu_id);
@@ -4788,43 +4801,16 @@ impl Ga10xGpu {
                 0,
             );
         }
-        r.completed.then_some(lib)
-    }
-
-    /// `ga10x_nvlink=train` after StateLoad: stock's `knvlinkCoreGetRemoteDeviceInfo` for this GPU on the library
-    /// StateLoad registered it in, which brings its links from OFF to SWCFG over `CORE_CALLBACK` and pairs them
-    /// ([`nvlink_core`]). The library is not kept, and a second GPU is never paired with this one: that is S5's
-    /// per-node library (stock divergence SD-272). The first transport error ends it.
-    fn nvlink_core_discovery(&mut self, mut lib: Heap<nvlink_core::CoreLib>) {
-        let pci = self.pci;
-        let mut gsp = NvlinkGsp(self, nvlink_core::is_core_command);
-        let mut t = nvlink_core::OneGpu::new(&mut gsp, |ms| ga10x_gsp::sleep_us(ms.saturating_mul(1000)));
-        let changed = lib.get().get_remote_device_info(&mut t, 0).changed[0];
-        let (sent, failed, transport_error) = (t.sent(), t.failed(), t.transport_error());
-        let lib = lib.as_ref();
-        let (mut rx_detected, mut connected, mut lanes) = (0u64, 0u64, 0u64);
-        for i in 0..nvlink_core::MAX_LINKS as u8 {
-            let l = lib.link(nvlink_core::End { dev: 0, link: i });
-            rx_detected |= u64::from(l.rx_detected) << i;
-            connected |= u64::from(l.remote.connected) << i;
-            lanes |= u64::from(l.lane_rxdet_status_mask & 0xf) << (4 * u32::from(i));
-        }
-        ga10x_gsp::note(
-            pci,
-            b"nvlink train: discovery done (controls sent, of them failed, links with a receiver, connected links)\0",
-            u64::from(sent),
-            u64::from(failed),
-            rx_detected,
-            connected,
-        );
-        ga10x_gsp::note(
-            pci,
-            b"nvlink train: RXDET lanes (4 bits a link), links whose state changed, conns, -errno of a transport error\0",
-            lanes,
-            changed,
-            u64::from(lib.conn_count),
-            transport_error.map_or(0, |e| e.unsigned_abs().into()),
-        );
+        self.nvlink_load = nvlink_core::Loaded {
+            masks: nvlink_stateload::SyncIn {
+                discovered: state.discovered,
+                connected: r.connected,
+                bridge_sensable: state.bridge_sensable,
+                bridged: state.bridged,
+            },
+            initialized_links: r.sync.initialized.0[0],
+        };
+        r.completed
     }
 
     /// `ga10x_nvlink=status`: GSP-RM's `GET_LINK_AND_CLOCK_INFO` (`0x20800a93`) for the links `GET_NVLINK_STATUS`
@@ -6529,6 +6515,8 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        // `knvlinkStatePostUnload` before GSP-RM goes: the peers forget this GPU (`ga10x_nvlink=train`)
+        nvlink_leave(self.gpu_id);
         // no fault service pass from here on (already so for a retirement, which closed it at the ENDING mark): RPCs
         // follow, the channels fail and the firmware clients go below
         crate::uvm_r620::close(self.gpu_id);
@@ -6749,6 +6737,277 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+// --- the per-node NVLink core library (`ga10x_nvlink=train`, S5) ----------------------------------------------------
+
+/// The per-node NVLink core library every GA10x GPU on `ga10x_nvlink=train` shares, as stock's `nvlinkLibCtx` is one
+/// per node: allocated when the first GPU joins, freed when the last leaves. Used only under the RM API node lock and
+/// [`NvlinkLibGuard`].
+static NVLINK_LIB: AtomicPtr<nvlink_core::CoreLib> = AtomicPtr::new(ptr::null_mut());
+
+/// The library's mutex (`nv_rs_nvlink_lib_lock`, stock's top-level core-library lock; stock's per-link locks are not
+/// taken, as every operation holds this one: stock divergence SD-274) for as long as this lives. Taken under the RM
+/// API node lock only.
+struct NvlinkLibGuard;
+
+impl NvlinkLibGuard {
+    fn acquire() -> Self {
+        // SAFETY: no arguments; a sleeping mutex, and the caller holds the RM API node lock, never taken under it.
+        unsafe { nv_rs_nvlink_lib_lock() };
+        NvlinkLibGuard
+    }
+
+    /// The library, allocated (zeroed: empty) when `create`; `None` when there is none.
+    fn lib(&mut self, create: bool) -> Option<&mut nvlink_core::CoreLib> {
+        let mut p = NVLINK_LIB.load(Ordering::Relaxed);
+        if p.is_null() && create {
+            // SAFETY: `CoreLib` holds only integers, booleans and arrays and structs of them; all-zero is the empty
+            // library.
+            p = unsafe { Heap::<nvlink_core::CoreLib>::zeroed() }.map_or(ptr::null_mut(), Heap::into_raw);
+            NVLINK_LIB.store(p, Ordering::Relaxed);
+        }
+        // SAFETY: `p` is null or came from `Heap::into_raw`; only a holder of the mutex, as `self` is, reaches it.
+        unsafe { p.as_mut() }
+    }
+
+    /// Frees the library once no GPU is in it.
+    fn free_if_empty(&mut self) {
+        let p = NVLINK_LIB.load(Ordering::Relaxed);
+        // SAFETY: as in `lib`.
+        if unsafe { p.as_ref() }.is_some_and(|l| l.count == 0) {
+            NVLINK_LIB.store(ptr::null_mut(), Ordering::Relaxed);
+            // SAFETY: `p` came from `Heap::into_raw` and nothing refers to it any more.
+            drop(unsafe { Heap::from_raw(p) });
+        }
+    }
+}
+
+impl Drop for NvlinkLibGuard {
+    fn drop(&mut self) {
+        // SAFETY: taken in `acquire`.
+        unsafe { nv_rs_nvlink_lib_unlock() };
+    }
+}
+
+/// Each library device's GSP-RM, for a [`nvlink_core::Routed`] transport: the GPU of the device's RM GPU ID while it
+/// is active and on `train` (`ga10x::get`), only the library's controls; its budget is
+/// [`Ga10xGpu::nvlink_boot_budget_spent`].
+struct NvlinkPorts([u32; nvlink_core::MAX_DEVICES]);
+
+impl nvlink_core::GpuPorts for NvlinkPorts {
+    fn control(&mut self, dev: usize, cmd: u32, params: &mut [u8]) -> Option<Result<(u32, bool), i32>> {
+        let g = get(*self.0.get(dev)?).filter(|g| g.nvlink_loaded)?;
+        Some(nvlink_gsp::ProbeTransport::control(
+            &mut NvlinkGsp(g, nvlink_core::is_library_command),
+            cmd,
+            params,
+        ))
+    }
+
+    fn spent(&mut self, dev: usize) -> bool {
+        self.0
+            .get(dev)
+            .and_then(|&id| get(id))
+            .is_none_or(|g| g.nvlink_boot_budget_spent())
+    }
+
+    fn sleep_ms(&mut self, ms: u32) {
+        ga10x_gsp::sleep_us(ms.saturating_mul(1000));
+    }
+}
+
+/// `ga10x_nvlink`'s value.
+fn nvlink_param() -> &'static [u8] {
+    // SAFETY: no arguments; reads a module parameter that is a NUL-terminated string for the module's life.
+    unsafe { core::ffi::CStr::from_ptr(nv_rs_ga10x_nvlink()) }.to_bytes()
+}
+
+/// Whether `ga10x_nvlink=train`.
+fn nvlink_train() -> bool {
+    nvlink_gsp::Mode::parse(nvlink_param()) == Some(nvlink_gsp::Mode::Train)
+}
+
+/// A transport to the library's devices but `except` (the GPU leaving), each its GPU's GSP-RM.
+fn nvlink_ports(lib: &nvlink_core::CoreLib, except: Option<usize>) -> nvlink_core::Routed<NvlinkPorts> {
+    let mut ids = [0u32; nvlink_core::MAX_DEVICES];
+    let mut present = 0u8;
+    for d in lib.registered() {
+        if Some(d) != except {
+            ids[d] = lib.devices[d].gpu_id;
+            present |= 1 << d;
+        }
+    }
+    nvlink_core::Routed::new(NvlinkPorts(ids), present)
+}
+
+/// The library's membership brought up to date before an operation, as stock's StateLoad and StatePostUnload keep it
+/// (`knvlinkCoreAddDevice`/`AddLink`, KS :415-535; `knvlinkStatePostUnload`, KS :850-1060): a GPU leaves once it is
+/// no longer active, on `train` with StateLoad completed, attached (stock's GPU is state-loaded while attached) and
+/// at the same GPU instance; each such GPU not in the library joins ([`nvlink_core::register_loaded`]) with its
+/// instance and UUID. `instance_of` gives an attached GPU's instance. Stock registers at StateLoad itself; here
+/// StateLoad runs at boot without the RM API node lock, so the GPU joins at the first operation after it (stock
+/// divergence SD-274).
+fn nvlink_library_sync(lib: &mut nvlink_core::CoreLib, instance_of: &dyn Fn(u32) -> Option<u32>) {
+    let mut t = nvlink_ports(lib, None);
+    for d in 0..nvlink_core::MAX_DEVICES {
+        if !lib.is_device(d) {
+            continue;
+        }
+        let dev = &lib.devices[d];
+        let keep = get(dev.gpu_id).is_some_and(|g| g.nvlink_loaded && g.nvlink.present)
+            && instance_of(dev.gpu_id) == Some(dev.instance);
+        if !keep {
+            let _ = lib.remove_gpu(&mut t, d);
+        }
+    }
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) != ACTIVE {
+            continue;
+        }
+        let gpu_id = s.gpu_id.load(Ordering::Relaxed);
+        let Some(g) = get(gpu_id) else {
+            continue;
+        };
+        if !g.nvlink_loaded || !g.nvlink.present || lib.device_of_gpu(gpu_id).is_some() {
+            continue;
+        }
+        let Some(instance) = instance_of(gpu_id) else {
+            continue;
+        };
+        if nvlink_core::for_firmware(g.gmc()) != Some(g.nvlink.layout) {
+            ga10x_gsp::note(g.pci, b"nvlink library: no verified layout of its controls for this GSP-RM; not joined\0", 0, 0, 0, 0);
+            continue;
+        }
+        let mut id = nvlink_core::DeviceId::from_gpu_id(gpu_id, g.nvlink.ip_ver_nvlink, g.nvlink.pci_device_id);
+        id.instance = instance;
+        id.uuid = g.mem.info.uuid.unwrap_or([0; 16]);
+        let joined = nvlink_core::register_loaded(lib, &g.nvlink, &id, &g.nvlink_load);
+        ga10x_gsp::note(
+            g.pci,
+            b"nvlink library: joined (slot, or 0xff with 1 = full, 2 = not NVLink 3.x, 3 = refused; GPU instance, GPUs in it)\0",
+            joined.map_or_else(|e| 0xff | (e as u64 + 1) << 8, |d| d as u64),
+            u64::from(instance),
+            u64::from(lib.count),
+            0,
+        );
+    }
+}
+
+/// Runs `op` on the per-node library with every member's GSP-RM as its transport, after [`nvlink_library_sync`];
+/// nothing unless `ga10x_nvlink=train`. The caller holds the RM API node lock and no reference to a [`Ga10xGpu`] it
+/// uses across the call. `None` when nothing ran.
+fn nvlink_library<R>(
+    instance_of: &dyn Fn(u32) -> Option<u32>,
+    op: impl FnOnce(&mut nvlink_core::CoreLib, &mut nvlink_core::Routed<NvlinkPorts>) -> R,
+) -> Option<R> {
+    if !nvlink_train() {
+        return None;
+    }
+    let mut guard = NvlinkLibGuard::acquire();
+    let r = guard.lib(true).map(|lib| {
+        nvlink_library_sync(lib, instance_of);
+        let mut t = nvlink_ports(lib, None);
+        let r = op(lib, &mut t);
+        for d in lib.registered() {
+            if let Some(g) = get(lib.devices[d].gpu_id) {
+                ga10x_gsp::note(
+                    g.pci,
+                    b"nvlink library: requests to this GPU (sent, failed, -errno of a transport error or 0, links connected)\0",
+                    u64::from(t.sent[d]),
+                    u64::from(t.failed[d]),
+                    t.transport_error[d].map_or(0, |e| u64::from(e.unsigned_abs())),
+                    (0..nvlink_core::MAX_LINKS as u8)
+                        .filter(|&l| lib.link(nvlink_core::End { dev: d as u8, link: l }).remote.connected)
+                        .fold(0u64, |m, l| m | 1 << l),
+                );
+            }
+        }
+        r
+    });
+    guard.free_if_empty();
+    r
+}
+
+/// `knvlinkCoreGetRemoteDeviceInfo` for GPU `gpu_id` (`ga10x_nvlink=train`): what stock runs at a CE-caps query
+/// (`kceGetDeviceCaps_IMPL`, `kernel_ce.c` A :528-538; `subdeviceCtrlCmdCeGetAllCaps_IMPL`, `kernel_ce_shared.c` A
+/// :297-308). The discovery's status; `None` when nothing ran (not `train`, or the GPU is not in the library).
+pub(crate) fn nvlink_discovery(gpu_id: u32, instance_of: &dyn Fn(u32) -> Option<u32>) -> Option<u32> {
+    nvlink_library(instance_of, |lib, t| {
+        let d = lib.device_of_gpu(gpu_id)?;
+        Some(lib.get_remote_device_info(t, d).status)
+    })
+    .flatten()
+}
+
+/// What `subdeviceCtrlCmdBusGetNvlinkStatus_IMPL` runs before it reads the masks (`common_nvlinkapi.c` A :862-890):
+/// discovery, then `knvlinkFilterBridgeLinks_HAL` (its SYNC) unless the discovery failed. The discovery's status, which
+/// stock answers the control with when it is not `NV_OK` or `NV_ERR_NOT_READY`; `None` when nothing ran.
+pub(crate) fn nvlink_status_discovery(gpu_id: u32, instance_of: &dyn Fn(u32) -> Option<u32>) -> Option<u32> {
+    nvlink_library(instance_of, |lib, t| {
+        let d = lib.device_of_gpu(gpu_id)?;
+        let st = lib.get_remote_device_info(t, d).status;
+        if st == 0 || st == nv_rs_core::rmapi::status::NOT_READY.0 {
+            let _ = lib.filter_bridge_links(t, d);
+        }
+        Some(st)
+    })
+    .flatten()
+}
+
+/// `_gpumgrGetP2PCapsStatusOverNvLink` (`p2p_caps.c` A :170-260) for the attached GPUs `gpu_ids` (any order, repeats
+/// allowed: stock's GPU mask), as stock runs it from a P2P-caps query (`p2pGetCapsStatus`, A :843): the GPUs in
+/// instance order, each with its library device or none; discovery, pairing and the training of the first GPU's
+/// links to each other one. Whether NVLink P2P is supported between them; `None` when nothing ran.
+pub(crate) fn nvlink_p2p_caps(gpu_ids: &[u32], instance_of: &dyn Fn(u32) -> Option<u32>) -> Option<bool> {
+    // the attached GPU with the lowest instance after `after` (`None`: the lowest), as (instance, RM GPU ID); GPUs
+    // are walked in instance order without an array of them on the stack
+    let next = |after: Option<u32>| {
+        gpu_ids
+            .iter()
+            .filter_map(|&id| Some((instance_of(id)?, id)))
+            .filter(|&(i, _)| after.is_none_or(|a| i > a))
+            .min_by_key(|&(i, _)| i)
+    };
+    if gpu_ids.iter().any(|&id| instance_of(id).is_none()) {
+        return None;
+    }
+    let (first_instance, first) = next(None)?;
+    nvlink_library(instance_of, |lib, t| {
+        let d0 = lib.device_of_gpu(first);
+        let layout = d0.map_or(nvlink_gsp::Layout::R580, |d| lib.devices[d].layout());
+        // `p2p_caps_over_nvlink` pair by pair in instance order, which stops where it would; alone, its loopback
+        let Some(mut peer) = next(Some(first_instance)) else {
+            return lib.p2p_caps_over_nvlink(t, layout, &[d0]);
+        };
+        loop {
+            if !lib.p2p_caps_over_nvlink(t, layout, &[d0, lib.device_of_gpu(peer.1)]) {
+                return false;
+            }
+            match next(Some(peer.0)) {
+                Some(p) => peer = p,
+                None => return true,
+            }
+        }
+    })
+}
+
+/// GPU `gpu_id` leaves the per-node library at teardown (`knvlinkStatePostUnload`, KS A :850-1060;
+/// [`nvlink_core::CoreLib::remove_gpu`]): its peers' links disconnected again and their masks to it cleared on their
+/// GSP-RMs; the library freed when it was the last. Under the RM API node lock. Nothing is sent to this GPU.
+pub(crate) fn nvlink_leave(gpu_id: u32) {
+    let mut guard = NvlinkLibGuard::acquire();
+    if let Some(lib) = guard.lib(false)
+        && let Some(d) = lib.device_of_gpu(gpu_id)
+    {
+        let st = lib.remove_gpu(&mut nvlink_ports(lib, Some(d)), d);
+        if st != 0
+            && let Some(g) = get(gpu_id)
+        {
+            ga10x_gsp::note(g.pci, b"nvlink library: left; a peer refused its mask update (RM status)\0", u64::from(st), 0, 0, 0);
+        }
+    }
+    guard.free_if_empty();
 }
 
 /// How long GR0 has to run nothing to count as quiet.
@@ -8177,7 +8436,7 @@ pub(crate) fn reset_slots_for_test() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gsp_bringup::{
         nv_rs_gpu_pm_mark_suspend_teardown_skipped, nv_rs_gpu_pm_quarantine_state,
@@ -8696,13 +8955,21 @@ mod tests {
         fn fixture_set_ga10x_nvlink(value: *const core::ffi::c_char);
     }
 
-    /// Sets `ga10x_nvlink` for one test and puts `off` back after it.
-    struct NvlinkParam;
+    /// Sets `ga10x_nvlink` for one test and puts `off` back after it; one test at a time holds it (taken before the
+    /// test GPU's lock, never under it).
+    pub(crate) struct NvlinkParam(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    static NVLINK_PARAM: std::sync::Mutex<()> = std::sync::Mutex::new(());
     impl NvlinkParam {
-        fn set(value: &'static core::ffi::CStr) -> Self {
+        pub(crate) fn set(value: &'static core::ffi::CStr) -> Self {
+            let guard = NVLINK_PARAM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let p = NvlinkParam(guard);
+            p.to(value);
+            p
+        }
+        /// Another value while the test holds it.
+        pub(crate) fn to(&self, value: &'static core::ffi::CStr) {
             // SAFETY: the fixture keeps the pointer; `value` lives for the whole program.
             unsafe { fixture_set_ga10x_nvlink(value.as_ptr()) };
-            NvlinkParam
         }
     }
     impl Drop for NvlinkParam {
@@ -8967,11 +9234,23 @@ mod tests {
         assert_eq!(state.ip_ver_dlpl[..4], [6; 4]);
     }
 
-    /// `ga10x_nvlink=train`: the same StateLoad, then the core library's first `CORE_CALLBACK` on the library StateLoad
-    /// registered the GPU in. GSP-RM refusing it ends nothing; the next request, left unanswered, ends the
-    /// conversation: one unanswered request at most.
+    /// The per-node library's GPUs: `(RM GPU ID, instance)` of each, in registration order; empty when there is no
+    /// library.
+    fn nvlink_members() -> std::vec::Vec<(u32, u32)> {
+        let mut guard = NvlinkLibGuard::acquire();
+        guard
+            .lib(false)
+            .map(|lib| lib.registered().map(|d| (lib.devices[d].gpu_id, lib.devices[d].instance)).collect())
+            .unwrap_or_default()
+    }
+
+    /// `ga10x_nvlink=train` at boot: the same StateLoad and no core-library request, as stock runs the library lazily;
+    /// the GPU is marked to join it. The first CE-caps discovery after it joins it to the per-node library with its
+    /// GPU instance and sends `CORE_CALLBACK` on the internal subdevice: GSP-RM refusing the first ends nothing; the
+    /// next, left unanswered, ends this GPU's conversation (one unanswered request at most), and the discovery has
+    /// nothing to report. Teardown's leave empties the library and frees it.
     #[test]
-    fn nvlink_train_runs_stateload_before_the_core_library() {
+    fn nvlink_train_joins_the_library_at_the_first_query() {
         // a timed-out request reads GSP's registers for its log line
         let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
         let _param = NvlinkParam::set(c"train");
@@ -8981,12 +9260,27 @@ mod tests {
         replies.push(refused);
         let framed: std::vec::Vec<(u32, &[u8])> =
             replies.iter().map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice())).collect();
+        let gpu_id = 0x0007_0209;
         let (sent, writes, timeouts) = crate::ga10x_gsp::with_test_rm_replies(&framed, |gsp| {
-            crate::ga10x::with_test_control_gpu(0x0007_0209, &mut *gsp, || {
-                let g = crate::ga10x::get(0x0007_0209).unwrap();
+            crate::ga10x::with_test_control_gpu(gpu_id, &mut *gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
                 g.test_set_ga102();
                 (g.mem.info.client, g.mem.info.subdevice) = (NVLINK_CLIENT, NVLINK_SUBDEVICE);
                 let _ = g.nvlink_probe();
+                assert!(g.nvlink_loaded);
+                assert_eq!(g.nvlink_load.masks.discovered.0[0], 0xf);
+                assert_eq!(g.nvlink_load.masks.bridge_sensable.0[0], 0xf);
+                assert!(nvlink_members().is_empty());
+                // a GPU that is not attached has no instance: it does not join
+                assert_eq!(nvlink_discovery(gpu_id, &|_| None), None);
+                assert!(nvlink_members().is_empty());
+                assert_eq!(nvlink_discovery(gpu_id, &|_| Some(2)), Some(0));
+                assert_eq!(nvlink_members(), [(gpu_id, 2)]);
+                // nothing more goes to it
+                assert_eq!(nvlink_discovery(gpu_id, &|_| Some(2)), Some(0));
+                nvlink_leave(gpu_id);
+                assert!(nvlink_members().is_empty());
+                assert!(NVLINK_LIB.load(Ordering::Relaxed).is_null());
             });
             let writes = gsp.test_cmdq_writes();
             (nvlink_sent(gsp, 14), writes, gsp.rpc_timeouts())
@@ -8995,6 +9289,40 @@ mod tests {
         assert_eq!(sent[12], (0x2080_0a24, 64, NVLINK_SUBDEVICE));
         assert_eq!(sent[13], (0x2080_0a24, 64, NVLINK_SUBDEVICE));
         assert_eq!((writes, timeouts), (14, 1));
+    }
+
+    /// Off `train`, no library operation runs; a GPU whose budget is spent joins but is sent nothing.
+    #[test]
+    fn nvlink_library_sends_nothing_off_train_or_over_budget() {
+        let param = NvlinkParam::set(c"stateload");
+        let gpu_id = 0x0007_020b;
+        let writes = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, &mut *gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                g.test_set_ga102();
+                let mut st = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
+                st.present = true;
+                st.ip_ver_nvlink = nvlink_gsp_ctrl::version::V3_1;
+                st.discovered = nvlink_gsp::LinkMask([0xf, 0]);
+                st.enabled = st.discovered;
+                st.bridge_sensable = st.discovered;
+                st.pci_device_id = 0x2204_10de;
+                st.ip_ver_dlpl = [6; nvlink_core::MAX_LINKS];
+                g.nvlink = st;
+                g.nvlink_loaded = true;
+                assert_eq!(nvlink_discovery(gpu_id, &|_| Some(0)), None);
+                assert_eq!(nvlink_p2p_caps(&[gpu_id], &|_| Some(0)), None);
+                param.to(c"train");
+                // SAFETY: the test GPU's transport, alive for the closure.
+                unsafe { (*g.gsp).set_rpc_timeouts_for_test(1) };
+                assert_eq!(nvlink_p2p_caps(&[gpu_id, gpu_id], &|_| Some(0)), Some(false));
+                assert_eq!(nvlink_members(), [(gpu_id, 0)]);
+                nvlink_leave(gpu_id);
+                assert!(nvlink_members().is_empty());
+            });
+            gsp.test_cmdq_writes()
+        });
+        assert_eq!(writes, 0);
     }
 
     /// StateLoad stops at its first transport error, whichever control it is: nothing after it is sent, one
