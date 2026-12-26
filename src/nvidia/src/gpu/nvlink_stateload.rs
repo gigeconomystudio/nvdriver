@@ -675,6 +675,8 @@ fn steps<T: ProbeTransport, L: ProbeLog>(
     if let Sent::Stop = c.sync(layout, &m, scratch) {
         return Err(());
     }
+    // the device keeps the last SYNC's `initializedLinks`, as `pKernelNvlink->initializedLinks` does
+    lib.devices[d].initialized_links = c.r.sync.initialized.0[0];
     state.enabled = enabled;
     state.bridge_sensable = m.bridge_sensable;
     state.bridged = m.bridged;

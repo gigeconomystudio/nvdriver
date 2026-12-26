@@ -1608,8 +1608,10 @@ a new entry starts at SD-26.
   (`kernel_nvlinkoverrides.c` :243-252).
 - **nvdriver:** only with `ga10x_nvlink=stateload` or `train`, on GA102-GA107, once GSP-RM is up and discovery
   (SD-271) found NVLink: the same controls in the same order with the same parameters, `platformLineRate` 0, every
-  answer logged (`nvlink stateload:` lines). A failed step, or the first transport error, leaves NVLink absent (CAPS
-  and STATUS go to GSP-RM again) and the boot goes on. Not ported: the IOCTRL objects and power features, the per-link
+  answer logged (`nvlink stateload:` lines). A failure that ends StateLoad, or the first transport error, leaves
+  NVLink absent (CAPS and STATUS go to GSP-RM again) and the boot goes on; that is any refused control except the
+  bridge-filter SYNC, `ARE_LINKS_TRAINED` (`0x20800a90`) and the fabric address query (`0x20800aae`), whose RM errors
+  stock ignores too and which are only logged. Not ported: the IOCTRL objects and power features, the per-link
   timers and fault lists, the UUID, StatePostLoad's training at load (the SYNC flags are only logged), and the
   system-wide external-fabric flag (`0x13c` carries this GPU's proxy result). The unload sends no NVLink control, as
   stock; GSP-RM itself is unloaded and its falcons reset with the driver, which leaves the link hardware as stock does.

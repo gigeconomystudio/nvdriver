@@ -427,6 +427,24 @@ fn sync_and_init_disabled_answers_filter_the_links() {
     }
 }
 
+/// The device keeps the last SYNC's `initializedLinks` (the bridge-filter SYNC, KS A :515), not the second one's.
+#[test]
+fn the_device_keeps_the_last_syncs_initialized_links() {
+    for l in LAYOUTS {
+        let mut s = sim(l, 1);
+        let last = SyncOut {
+            initialized: LinkMask([0x5, 0]),
+            ..SyncOut::default()
+        };
+        s.sync_answer_from = Some((2, last));
+        let run = run_on(s, usize::MAX);
+        assert!(run.r.completed);
+        assert_eq!(run.one.sim.syncs, 3);
+        assert_eq!(run.r.sync.initialized, LinkMask([0x5, 0]));
+        assert_eq!(run.lib.device(0).initialized_links, 0x5);
+    }
+}
+
 /// Links all active: stock asks for the NVSwitch fabric address, and a valid one makes the GPU an NVSwitch proxy and
 /// turns external fabric management on before `0x13c` (KN A :1381-1409, KS A :568-583).
 #[test]

@@ -70,6 +70,9 @@ pub struct Sim {
     pub slept_ms: u64,
     /// What GSP-RM answers to StateLoad's controls (`nvlink_stateload`), the same for every GPU.
     pub sync_answer: sl::SyncOut,
+    /// From the n-th SYNC on (0-based, counted over every GPU), this answer in place of `sync_answer`.
+    pub sync_answer_from: Option<(usize, sl::SyncOut)>,
+    pub syncs: usize,
     pub init_disabled_answer: u32,
     pub link_speed: u32,
     pub fabric_addr: u64,
@@ -118,6 +121,8 @@ impl Sim {
             controls: 0,
             slept_ms: 0,
             sync_answer: sl::SyncOut::default(),
+            sync_answer_from: None,
+            syncs: 0,
             init_disabled_answer: 0,
             link_speed: 0,
             fabric_addr: sl::INVALID_FABRIC_ADDR,
@@ -531,7 +536,12 @@ impl Sim {
                     mask(m.bridge_sensable),
                     m.bridged
                 ));
-                sl::encode_sync_reply(self.layout, &self.sync_answer, b)?;
+                let answer = match self.sync_answer_from {
+                    Some((n, a)) if self.syncs >= n => a,
+                    _ => self.sync_answer,
+                };
+                self.syncs += 1;
+                sl::encode_sync_reply(self.layout, &answer, b)?;
             }
             sl::CMD_PROCESS_INIT_DISABLED_LINKS => {
                 if !zero(b) {
