@@ -579,7 +579,8 @@ fn stateload_then_core_discovery() {
             run.lib.get_remote_device_info(&mut t, 0),
             [0; core_lib::MAX_DEVICES]
         );
-        assert_eq!((t.sent, t.failed, t.transport_error), (52, 4, None));
+        // the 44 (0x2c) a GA102 with no bridge sent under `ga10x_nvlink=train`
+        assert_eq!((t.sent, t.failed, t.transport_error), (44, 4, None));
         let _ = t;
         assert!(
             run.one.sim.violations.is_empty(),
