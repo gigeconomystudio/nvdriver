@@ -6989,15 +6989,20 @@ pub(crate) fn nvlink_status_train(
 ) -> Option<Result<(), u32>> {
     nvlink_library(instance_of, |lib, t| {
         let d = lib.device_of_gpu(gpu_id)?;
+        // a GPU whose transport failed during discovery or the bridge filter is sent nothing more, the link and
+        // clock info included, which goes past `Routed`'s guard: the answer is that of a lost reply, whatever status
+        // the failed request gave discovery
+        let lost = |t: &nvlink_core::Routed<NvlinkPorts>| t.transport_error[d].is_some();
         let st = lib.get_remote_device_info(t, d).status;
+        if lost(t) {
+            return Some(Err(nv_rs_core::rmapi::status::INVALID_STATE.0));
+        }
         let ready = st != nv_rs_core::rmapi::status::NOT_READY.0;
         if st != 0 && ready {
             return Some(Err(st));
         }
         let _ = lib.filter_bridge_links(t, d);
-        // a GPU whose transport failed during discovery is sent nothing more, the link and clock info included,
-        // which goes past `Routed`'s guard: the answer is that of a lost reply
-        if t.transport_error[d].is_some() {
+        if lost(t) {
             return Some(Err(nv_rs_core::rmapi::status::INVALID_STATE.0));
         }
         // the library's requests are done: this is the only reference to the GPU from here on
