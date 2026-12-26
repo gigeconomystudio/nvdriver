@@ -1290,6 +1290,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Self::nested_plan(top, params)
     }
 
+    /// A planned nested buffer whose copy stock does not read from the caller (`SKIP_COPYIN | ZERO_BUFFER` in
+    /// `embeddedParamCopyIn`): the adapter zeroes its buffer instead, so an unreadable table cannot fail the request
+    /// before the handler's own checks. `0x2080016e`'s session table (B `embedded_param_copy.c` :200-209).
+    pub fn nested_zero_in(top: &[u8]) -> bool {
+        top.len() == 0x20 && word(top, 8) == crate::rmapi::ctrl_ext3::CMD_GPU_016E
+    }
+
     pub fn nested_plan(top: &[u8], params: &[u8]) -> Option<Nested> {
         if top.len() != 0x20 {
             return None;

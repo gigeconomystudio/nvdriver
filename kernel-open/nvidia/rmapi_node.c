@@ -12682,6 +12682,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u8 *top = NULL, *params = NULL, *nested = NULL;
     u64 address = 0, owner = context->owner, file_owner = context->owner;
     u64 nested_in = 0, nested_out = 0;
+    int plan = 0;
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index, build_major = 0;
     bool reply_copied = true, params_out;
@@ -12882,8 +12883,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             length = 0;
             goto copy_top;
         }
-        if (nv_rs_rmapi_nested_plan(request.command, top, request.size, params, length, &nested_in,
-                                    &nested_out, &nested_len) == 1 && nested_len) {
+        plan = nv_rs_rmapi_nested_plan(request.command, top, request.size, params, length, &nested_in,
+                                       &nested_out, &nested_len);
+
+        /* 1: copy the caller's buffer in; 2: stock's SKIP_COPYIN | ZERO_BUFFER, a zeroed buffer instead. */
+        if ((plan == 1 || plan == 2) && nested_len) {
             nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
                 if (request.command == 0x2a) {
@@ -12903,7 +12907,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 result = -ENOMEM;
                 goto out;
             }
-            if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
+            if (plan == 2) {
+                memset(nested, 0, nested_len);
+            } else if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
                         context, owner, file_owner, admin, control_node,
