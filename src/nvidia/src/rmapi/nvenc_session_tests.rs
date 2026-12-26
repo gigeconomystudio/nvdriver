@@ -533,6 +533,52 @@ fn the_1hz_callback_follows_stocks_registration_rules() {
     assert!(!table.pass_armed());
 }
 
+/// A client freed with many sessions settles the callbacks as stock's one-at-a-time destructs
+/// do: a GPU whose last removed session is `_VER_1` and whose list is left empty loses its
+/// callback, one whose last removed session is `_VER_0` keeps it, and one with another client's
+/// session left keeps it.
+#[test]
+fn a_client_teardown_settles_each_gpus_callback_by_its_last_session() {
+    let v1 = alloc_params(0, 1920, 1080, 1, 0x50);
+    let v0 = alloc_params(0, 1920, 1080, 0, 0);
+    const THIRD_GPU: u32 = 0x300;
+    let mut table: Table = Table::new();
+    // GPU: _VER_1 first (registers), then many more, the last of them _VER_1
+    assert_eq!(table.add(1, 0x100, GPU, 1, v1, 5), status::OK);
+    // OTHER_GPU: _VER_1 first (registers), ending with a _VER_0 session
+    assert_eq!(table.add(1, 0x200, OTHER_GPU, 1, v1, 6), status::OK);
+    // THIRD_GPU: _VER_1 first (registers), and another client's session stays
+    assert_eq!(table.add(2, 0x300, THIRD_GPU, 2, v1, 7), status::OK);
+    assert_eq!(table.add(1, 0x301, THIRD_GPU, 1, v1, 8), status::OK);
+    for i in 0..300u32 {
+        let params = if i % 2 == 0 { v0 } else { v1 };
+        assert_eq!(table.add(1, 0x1000 + i, GPU, 1, params, 5), status::OK);
+        assert_eq!(
+            table.add(1, 0x2000 + i, OTHER_GPU, 1, params, 6),
+            status::OK
+        );
+    }
+    assert_eq!(table.add(1, 0x3000, GPU, 1, v1, 5), status::OK);
+    assert_eq!(table.add(1, 0x3001, OTHER_GPU, 1, v0, 0), status::OK);
+    table.remove_client(1);
+    assert_eq!(table.count(GPU), 0);
+    assert_eq!(table.count(OTHER_GPU), 0);
+    assert_eq!(table.count(THIRD_GPU), 1);
+    // GPU lost its callback; OTHER_GPU (last removed _VER_0) and THIRD_GPU (session left) keep
+    // theirs, so a pass still runs and reads client 2's session on THIRD_GPU
+    let (still_armed, reads) = pass_with(&mut table, &std::vec![0u8; STATS_BUFFER_BYTES]);
+    assert!(still_armed);
+    assert_eq!(reads, std::vec![(2, 0x50, 7)]);
+    // THIRD_GPU's last session is _VER_1: freeing it removes that callback; OTHER_GPU's stays
+    table.remove_client(2);
+    assert!(
+        table.pass_armed(),
+        "OTHER_GPU's list was emptied by a _VER_0 session"
+    );
+    table.remove_gpu(OTHER_GPU, |_| false);
+    assert!(!table.pass_armed());
+}
+
 /// A pass reads every `_VER_1` session of each GPU whose callback runs, in list order, and leaves
 /// `_VER_0` sessions and GPUs without a callback alone; two passes a second apart give the
 /// second's FPS and latency.

@@ -130,6 +130,10 @@ struct Session {
     cursor: StatsCursor,
 }
 
+/// The most GPUs whose callbacks [`Table::retain`] settles after its walk (`NV_MAX_DEVICES`); with
+/// more armed it settles each removal as it goes.
+const MAX_ARMED: usize = 32;
+
 /// The live sessions of every GPU, in allocation order per GPU.
 ///
 /// The sessions sit in slab slots (reused after a free, so slot order is not allocation order)
@@ -318,19 +322,43 @@ impl<A: RmAlloc> Table<A> {
 
     /// Drops every session `keep` refuses, one at a time as stock destructs them: a `_VER_1`
     /// session that leaves its GPU's list empty removes the GPU's 1 Hz callback (:239-245).
+    ///
+    /// One walk of the chain, then one per armed GPU: the session whose removal empties a GPU's
+    /// list is the last of that GPU removed here, once no session of the GPU is kept, so the
+    /// callbacks are removed after the walk from the version of that last session. Removal only
+    /// drops entries of the registration order, so the order left is the one stock leaves.
     fn retain(&mut self, mut keep: impl FnMut(&Session) -> bool) {
+        // per armed GPU, by its place in `armed`: whether the last session of it removed so far
+        // is a `_VER_1` one
+        let mut last_v1 = [None::<bool>; MAX_ARMED];
+        let deferred = self.armed.len() <= MAX_ARMED;
         let mut at = self.head;
         while let Some(idx) = at {
             let Some(session) = self.sessions.get(idx) else {
-                return;
+                break;
             };
             at = session.next;
             if keep(&session) {
                 continue;
             }
             let _ = self.unlink(idx);
-            if session.version == ALLOC_PARAMS_VER_1 && self.count(session.gpu) == 0 {
-                self.disarm(session.gpu);
+            let v1 = session.version == ALLOC_PARAMS_VER_1;
+            if !deferred {
+                if v1 && self.count(session.gpu) == 0 {
+                    self.disarm(session.gpu);
+                }
+            } else if let Some(place) = self.armed.iter().position(|&armed| armed == session.gpu) {
+                last_v1[place] = Some(v1);
+            }
+        }
+        if !deferred {
+            return;
+        }
+        // from the newest registration down, so the places of those not yet looked at stay put
+        for place in (0..self.armed.len()).rev() {
+            let gpu = self.armed[place];
+            if last_v1[place] == Some(true) && self.count(gpu) == 0 {
+                self.disarm(gpu);
             }
         }
     }
