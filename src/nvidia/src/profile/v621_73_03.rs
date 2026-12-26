@@ -213,5 +213,5 @@ pub static PROFILE: DriverProfile = DriverProfile {
     uvm_faults: UvmFaults {
         prefetch_fatal: false,
     },
-    open_items: 0,
+    open_items: 4,
 };
