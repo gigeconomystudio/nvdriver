@@ -514,6 +514,23 @@ impl Objects {
         })
     }
 
+    /// The handle a group is known by everywhere: its record's own `(client, handle)` for a duplicate of it, else
+    /// `(client, handle)` itself (an implicit group, or none).
+    fn group_key(&self, client: u32, handle: u32) -> (u32, u32) {
+        match self.tsg_dup_of(client, handle) {
+            Some(d) => (self.tsg_dup[d].src_client, self.tsg_dup[d].src_handle),
+            None => (client, handle),
+        }
+    }
+
+    /// Whether `client`'s `tsg` and `other_client`'s `other_tsg` name one group (through duplicates too).
+    fn same_group(&self, client: u32, tsg: u32, other_client: u32, other_tsg: u32) -> bool {
+        tsg != 0
+            && other_tsg != 0
+            && ((client, tsg) == (other_client, other_tsg)
+                || self.group_key(client, tsg) == self.group_key(other_client, other_tsg))
+    }
+
     /// The group whose record is `client`'s `handle` (not a duplicate).
     fn tsg_record(&self, client: u32, handle: u32) -> Option<usize> {
         self.active_tsgs()
@@ -534,6 +551,9 @@ impl Objects {
     fn tsg_dup_drop(&mut self, client: u32, handle: u32) -> bool {
         match self.tsg_dup_of(client, handle) {
             Some(d) => {
+                if let Some(t) = self.tsg_record(self.tsg_dup[d].src_client, self.tsg_dup[d].src_handle) {
+                    self.shares_leave(t, client, handle);
+                }
                 self.tsg_dup[d] = TsgDup {
                     client: 0,
                     handle: 0,
@@ -543,6 +563,20 @@ impl Objects {
                 true
             }
             None => false,
+        }
+    }
+
+    /// The context shares made under `client`'s `handle` of group `t`, which is going away: their subcontext ids go
+    /// back to the group now, while the handle still names it. Stock frees a handle's children before the handle
+    /// (`clientFreeResource` walks the subtree), so the shares go first there and their ids with them; the route frees
+    /// the group handle first, and a share would no longer find its group by the handle it was made under.
+    fn shares_leave(&mut self, t: usize, client: u32, handle: u32) {
+        for i in 0..self.share_end {
+            let s = self.share[i];
+            if s.handle != 0 && (s.client, s.tsg) == (client, handle) {
+                self.tsg[t].subctx &= !(1u64 << (s.id & 63));
+                self.share[i].tsg = 0;
+            }
         }
     }
 
@@ -558,6 +592,7 @@ impl Objects {
             return false;
         };
         let to = self.tsg_dup[heir];
+        self.shares_leave(t, client, handle);
         self.tsg_dup[heir] = TsgDup {
             client: 0,
             handle: 0,
@@ -630,8 +665,7 @@ impl Objects {
             let m = &self.chan[i];
             if m.handle != 0
                 && !m.host_retired
-                && m.client == client
-                && m.tsg == tsg
+                && self.same_group(m.client, m.tsg, client, tsg)
                 && m.alloc_seq > prev_seq
                 && m.alloc_seq <= limit
                 && next.is_none_or(|(best, _)| m.alloc_seq < best)
@@ -1503,6 +1537,25 @@ fn free_space(g: &mut Ga10xGpu, root: u64) {
     }
 }
 
+/// Whether [`tsg_dup`] can record a duplicate of `src_client`'s `src_object` as `dst_client`'s `dst_object`: asked
+/// before GSP-RM makes it, so a duplicate GSP-RM made is never left without its record.
+pub(crate) fn tsg_dup_possible(
+    g: &mut Ga10xGpu,
+    src_client: u32,
+    src_object: u32,
+    dst_client: u32,
+    dst_object: u32,
+) -> Result<(), i32> {
+    g.objs.tsg(src_client, src_object).ok_or(EINVAL)?;
+    if dst_object == 0 || g.objs.tsg(dst_client, dst_object).is_some() {
+        return Err(EINVAL);
+    }
+    if !g.objs.tsg_dup.iter().any(TsgDup::is_empty) {
+        return Err(ENOSPC);
+    }
+    Ok(())
+}
+
 /// `NV_ESC_RM_DUP_OBJECT` of a channel group made `dst_client`'s `dst_object` a handle of `src_client`'s
 /// `src_object` in GSP-RM: record it, so context shares and channels made under the new handle join the group
 /// ([`TsgDup`]). `Err` when `src_object` names no group here or the table is full.
@@ -1514,10 +1567,8 @@ pub(crate) fn tsg_dup(
     dst_client: u32,
     dst_object: u32,
 ) -> Result<(), i32> {
+    tsg_dup_possible(g, src_client, src_object, dst_client, dst_object)?;
     let t = g.objs.tsg(src_client, src_object).ok_or(EINVAL)?;
-    if dst_object == 0 || g.objs.tsg(dst_client, dst_object).is_some() {
-        return Err(EINVAL);
-    }
     let slot = g.objs.tsg_dup.iter().position(TsgDup::is_empty).ok_or(ENOSPC)?;
     g.objs.tsg_dup[slot] = TsgDup {
         client: dst_client,
@@ -3622,10 +3673,10 @@ pub(crate) fn rc_reaches_tsg(objs: &Objects, rc: &crate::ga10x_gsp::RcNotify, cl
     if !rc.handler_615 || rc.gfid != 0 || rc.scope != RC_NOTIFIER_SCOPE_TSG {
         false
     } else if rc.channel_gone {
-        (rc.gone.client, rc.gone.tsg) == (client, tsg)
+        objs.same_group(rc.gone.client, rc.gone.tsg, client, tsg)
     } else {
         objs.rc_channel(rc)
-            .is_some_and(|i| (objs.chan[i].client, objs.chan[i].tsg) == (client, tsg))
+            .is_some_and(|i| objs.same_group(objs.chan[i].client, objs.chan[i].tsg, client, tsg))
     }
 }
 
@@ -3787,7 +3838,7 @@ fn set_error_notifier_with(
     each_in_tsg: bool,
     sample_time: impl FnMut(&Ga10xGpu) -> u64,
     write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
@@ -3844,7 +3895,7 @@ fn write_error_notifiers(
     gate: u64,
     mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     let (ch_client, ch_tsg, ch_err_ctxdma, ch_err_ctxdma_id) = (
         g.objs.chan[c].client,
@@ -3869,7 +3920,7 @@ fn write_error_notifiers(
         let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
-            return on_write(g, ch_err_ctxdma, ch_err_ctxdma_id);
+            return on_write(g, g.objs.chan[c].client, ch_err_ctxdma, ch_err_ctxdma_id);
         }
         st
     }
@@ -3890,7 +3941,7 @@ fn write_tsg_notifiers(
     members: &mut TsgMembers,
     mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     // the freed member's place, unless an earlier pass of the record already went past it
     let gate = if gate > members.done && gate <= members.limit { gate } else { 0 };
@@ -3913,7 +3964,7 @@ fn write_tsg_notifiers(
             return if members.notify_err != 0 { members.notify_err } else { st };
         }
         if member.err_ctxdma != 0 {
-            let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
+            let notify_st = on_write(g, member.client, member.err_ctxdma, member.err_ctxdma_id);
             if notify_st != 0 && members.notify_err == 0 {
                 members.notify_err = notify_st;
             }
@@ -3936,7 +3987,7 @@ pub(crate) fn set_error_notifier(
     client: u32,
     object: u32,
     each_in_tsg: bool,
-    on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     set_error_notifier_with(
         g,
@@ -4131,8 +4182,8 @@ pub(crate) fn rc_triggered(
             busy |= st == ST_BUSY_RETRY;
             st
         };
-        let wake = |g: &Ga10xGpu, err_ctxdma: u32, err_ctxdma_id: u64| {
-            let _ = wake_ctxdma(g, client, err_ctxdma, err_ctxdma_id);
+        let wake = |g: &Ga10xGpu, member_client: u32, err_ctxdma: u32, err_ctxdma_id: u64| {
+            let _ = wake_ctxdma(g, member_client, err_ctxdma, err_ctxdma_id);
             0
         };
         let st = match found {
@@ -4181,10 +4232,11 @@ pub(crate) fn rc_triggered(
     // krcErrorSendEventNotificationsCtxDma_FWCLIENT: the scope's channels in list order
     let mut notify = |g: &Ga10xGpu, i: usize| {
         let ch = &g.objs.chan[i];
+        // each member's own client: a member made under a duplicate of the group belongs to the duplicate's client
         if ch.err_ctxdma != 0 {
-            let _ = wake_ctxdma(g, client, ch.err_ctxdma, ch.err_ctxdma_id);
+            let _ = wake_ctxdma(g, ch.client, ch.err_ctxdma, ch.err_ctxdma_id);
         } else if rc.handler_615 {
-            let _ = wake_channel(g, client, ch.handle);
+            let _ = wake_channel(g, ch.client, ch.handle);
         }
     };
     if each_in_tsg && tsg != 0 {
@@ -5115,6 +5167,100 @@ pub(crate) mod tests {
         });
     }
 
+    /// A group handle that goes before the context shares made under it (the route frees a handle's subtree from the
+    /// top) gives their subcontext ids back to the group, as stock's freeing of the shares first would: whether the
+    /// group moves on to a duplicate or a duplicate goes.
+    #[test]
+    fn shares_give_their_ids_back_when_their_group_handle_goes_first() {
+        let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        let alloc = fw::function::GSP_RM_ALLOC;
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok), (alloc, &ok)], |g| {
+            use nv_rs_core::rmapi::channel::SHARE_SPECIFIED;
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.gr_max_subctx = 8;
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup(g, 1, 3, 4, 0x40), Ok(()));
+            let mut share = |client, tsg, handle, id| {
+                let mut p = [0; 12];
+                fw::wr32(&mut p, 4, SHARE_SPECIFIED).unwrap();
+                fw::wr32(&mut p, 8, id).unwrap();
+                ctxshare_alloc(g, client, tsg, handle, &mut p).unwrap()
+            };
+            assert_eq!(share(1, 3, 0x10, 1), 0);
+            assert_eq!(share(2, 0x30, 0x11, 2), 0);
+            assert_eq!(share(4, 0x40, 0x12, 3), 0);
+            assert_eq!(g.objs.tsg[0].subctx, 0b1110);
+            // the source handle first: the group moves to 0x30, and the share made under 3 gives id 1 back
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg[0].subctx, 0b1100);
+            obj_free(g, 1, 0x10);
+            assert_eq!(g.objs.tsg[0].subctx, 0b1100);
+            // a duplicate first: its share gives id 3 back
+            obj_free(g, 4, 0x40);
+            assert_eq!(g.objs.tsg[0].subctx, 0b0100);
+            obj_free(g, 4, 0x12);
+            assert_eq!(g.objs.tsg[0].subctx, 0b0100);
+            // the shares under the remaining handle still release normally
+            obj_free(g, 2, 0x11);
+            assert_eq!(g.objs.tsg[0].subctx, 0);
+        });
+    }
+
+    /// The members of a group are the channels made under any of its handles, in allocation order, each with its own
+    /// client; an implicit group's key and an unrelated group's are not mixed in.
+    #[test]
+    fn a_groups_members_include_the_channels_made_under_its_duplicates() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.objs.test_seed_tsg(1, 1, 7, 1);
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            for (slot, client, tsg, seq) in [(0, 1, 3, 1), (1, 2, 0x30, 2), (2, 1, 7, 3), (3, 2, 0x30, 4)] {
+                g.objs.test_seed_chan(slot, client, tsg, 0xc36f_0000 + slot as u32, 10 + slot as u32);
+                g.objs.chan[slot].tsg = tsg;
+                g.objs.chan[slot].alloc_seq = seq;
+            }
+            let walk = |g: &Ga10xGpu, client, tsg| {
+                let (mut prev, mut out) = (0, std::vec::Vec::new());
+                while let Some((seq, i)) = g.objs.next_tsg_member(client, tsg, prev, u64::MAX) {
+                    out.push((g.objs.chan[i].client, g.objs.chan[i].handle));
+                    prev = seq;
+                }
+                out
+            };
+            let group = std::vec![(1, 0xc36f_0000), (2, 0xc36f_0001), (2, 0xc36f_0003)];
+            assert_eq!(walk(g, 1, 3), group);
+            assert_eq!(walk(g, 2, 0x30), group);
+            assert_eq!(walk(g, 1, 7), std::vec![(1, 0xc36f_0002)]);
+            assert!(g.objs.same_group(2, 0x30, 1, 3));
+            assert!(!g.objs.same_group(2, 0x30, 1, 7));
+            assert!(!g.objs.same_group(1, 0, 1, 0));
+        });
+    }
+
+    /// A duplicate is recordable before GSP-RM is asked to make it, or GSP-RM is not asked: a full table, a source
+    /// that is no group here or a handle in use.
+    #[test]
+    fn a_group_duplicate_is_checked_before_gsp_rm_makes_it() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            assert_eq!(tsg_dup_possible(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup_possible(g, 1, 9, 2, 0x30), Err(EINVAL));
+            assert_eq!(tsg_dup_possible(g, 1, 3, 1, 3), Err(EINVAL));
+            assert_eq!(tsg_dup_possible(g, 1, 3, 2, 0), Err(EINVAL));
+            for (i, d) in g.objs.tsg_dup.iter_mut().enumerate() {
+                *d = TsgDup {
+                    client: 9,
+                    handle: 0x100 + i as u32,
+                    src_client: 1,
+                    src_handle: 3,
+                };
+            }
+            assert_eq!(tsg_dup_possible(g, 1, 3, 2, 0x30), Err(ENOSPC));
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Err(ENOSPC));
+        });
+    }
+
     #[test]
     fn a_freed_client_hands_its_groups_to_their_dups_and_drops_its_own_dups() {
         with_zero_fb_replies(&[], |g| {
@@ -5913,7 +6059,7 @@ pub(crate) mod tests {
                             written.push(ch.handle);
                             0
                         },
-                        |_, ctxdma, _| {
+                        |_, _, ctxdma, _| {
                             notified.push(ctxdma);
                             if ctxdma == 0x2001 { a_listener } else { 0 }
                         },
@@ -5976,7 +6122,7 @@ pub(crate) mod tests {
                             written.push(ch.handle);
                             0
                         },
-                        |_, ctxdma, _| {
+                        |_, _, ctxdma, _| {
                             notified.push(ctxdma);
                             0
                         },
@@ -6098,7 +6244,7 @@ pub(crate) mod tests {
                         written.push(ch.handle);
                         0
                     },
-                    |_, _, _| 0,
+                    |_, _, _, _| 0,
                 );
                 assert_eq!((st, written.len()), (ST_OBJECT_NOT_FOUND, 0));
             });
@@ -6255,7 +6401,7 @@ pub(crate) mod tests {
                         seen_ts.push((hi << 32) | lo);
                         0
                     },
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         notified.push(ctxdma);
                         0
                     },
@@ -6285,7 +6431,7 @@ pub(crate) mod tests {
                         single_samples
                     },
                     |_, _, _| ST_OBJECT_NOT_FOUND,
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         single_fail.push(ctxdma);
                         0
                     },
@@ -6310,7 +6456,7 @@ pub(crate) mod tests {
                             0
                         }
                     },
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         partial.push(ctxdma);
                         0
                     },
@@ -6335,7 +6481,7 @@ pub(crate) mod tests {
                             0
                         }
                     },
-                    |_, ctxdma, _| if ctxdma == 0x2001 { 0x51 } else { 0 },
+                    |_, _, ctxdma, _| if ctxdma == 0x2001 { 0x51 } else { 0 },
                 );
                 assert_eq!(
                     st, 0x51,
@@ -6358,7 +6504,7 @@ pub(crate) mod tests {
                         written.push(ch.handle);
                         0
                     },
-                    |_, ctxdma, _| {
+                    |_, _, ctxdma, _| {
                         delivered.push(ctxdma);
                         if ctxdma == 0x2001 { 0x51 } else { 0 }
                     },

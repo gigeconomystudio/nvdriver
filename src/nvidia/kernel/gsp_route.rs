@@ -4307,12 +4307,12 @@ pub(crate) fn pre_for_file(
                 client,
                 object,
                 each_in_tsg,
-                |g, err_ctxdma, err_ctxdma_id| {
+                |g, member_client, err_ctxdma, err_ctxdma_id| {
                     notify_error_notifier_listeners(
                         g,
                         gpu,
                         classes,
-                        client,
+                        member_client,
                         err_ctxdma,
                         err_ctxdma_id,
                     )
@@ -6717,6 +6717,12 @@ fn post_dup_object(
     if !ensure_client(g, dst_client, owner, root_process_id(node, dst_client, owner)) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
+    }
+    // a channel group's duplicate needs its record (`objs::tsg_dup`): asked before GSP-RM makes the duplicate, so a
+    // full table never leaves one in GSP-RM without it
+    if src_m.class == 0xa06c && objs::tsg_dup_possible(g, src_client, src_handle, dst_client, dst_handle).is_err() {
+        node.drop_failed_alloc(os, owner, dst_client, dst_handle);
+        return Some(ST_NO_MEMORY);
     }
     let r = g.rm_dup_object(
         dst_client, dst_parent, dst_handle, src_client, src_handle, flags,
