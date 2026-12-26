@@ -30,7 +30,7 @@
 //! arrays on a malformed GSP-RM reply, this keeps to the arrays: a reply bit at or above the chip's PCE count names
 //! no PCE (the rule GA100's boot map, `ga10x_gsp::ga100_pce_lce_map`, had already), a hub id of 32 or more has no
 //! PCE, and an FBHUB PCE left without a sysmem LCE is sent as `0xf` (the PCE2LCE field's NONE) rather than
-//! `0xffffffff` (stock divergence SD-274).
+//! `0xffffffff` (stock divergence SD-304).
 
 use super::nvlink_core::{CoreTransport, MAX_INSTANCES, NV_ERR_GENERIC};
 use super::nvlink_gsp::Layout;
