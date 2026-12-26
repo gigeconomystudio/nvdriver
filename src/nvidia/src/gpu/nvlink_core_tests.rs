@@ -317,11 +317,24 @@ fn one_link_pair_golden_sequence() {
         "1 UPDATE_LINK_CONNECTION link=0 connected remote=10:0 type=2 sid=0x5100000000000001 pci=0x220410de lanes=0xf",
         "1 UPDATE_PEER_LINK_MASK inst=0 mask=0x1",
         // knvlinkUpdateCurrentConfig on GPU 0, then on its peer (KT :1646-1662, :2475-2508; KN :635-723): the
-        // bridge filter's SYNC with the link passed receiver detect (kernel_nvlink_tu102.c :48-81)
+        // bridge filter's SYNC with the link passed receiver detect (kernel_nvlink_tu102.c :48-81), then the CE
+        // remap (KN :700-714, nvlink_ce): the one link takes hub-0 PCE 2 for LCE 4 (nvlink_ce_tests)
         "0 SYNC discovered=0x1 connected=0x1 sensable=0x1 bridged=0x1",
         "0 UPDATE_CURRENT_CONFIG",
+        "0 CE_UPDATE_CLASS_DB",
+        "0 CE_GET_HUB_PCE_MASK_V2",
+        "0 HSHUB_GET_SYSMEM_NVLINK_MASK",
+        "0 HSHUB_GET_HSHUB_ID_FOR_LINKS mask=0x1",
+        "0 CE_UPDATE_PCE_LCE_MAPPINGS_V2 map=2,3,4,f,f,f grce=0x40000002,0x40000003,0xf,0xf expose=0x1f",
+        "0 CE_UPDATE_CLASS_DB",
         "1 SYNC discovered=0x1 connected=0x1 sensable=0x1 bridged=0x1",
         "1 UPDATE_CURRENT_CONFIG",
+        "1 CE_UPDATE_CLASS_DB",
+        "1 CE_GET_HUB_PCE_MASK_V2",
+        "1 HSHUB_GET_SYSMEM_NVLINK_MASK",
+        "1 HSHUB_GET_HSHUB_ID_FOR_LINKS mask=0x1",
+        "1 CE_UPDATE_PCE_LCE_MAPPINGS_V2 map=2,3,4,f,f,f grce=0x40000002,0x40000003,0xf,0xf expose=0x1f",
+        "1 CE_UPDATE_CLASS_DB",
     ]);
     assert_eq!(sim.log, want_discovery);
     assert_eq!(lib.links_to_peer(0, 1), 1);
@@ -1001,11 +1014,21 @@ fn nv4_crossed_pair_activation_golden() {
                 0xfu64 & !((1u64 << (3 - i)) - 1)
             ));
         }
+        // knvlinkUpdateCurrentConfig on each (KN :635-723) with its CE remap (KN :700-714, kernel_ce.c :708-823):
+        // all four links on hub 0 take PCEs 2, 5, 3, 4 for LCE 4 (nvlink_ce_tests)
         for g in 0..2 {
             want.push(std::format!(
                 "{g} SYNC discovered=0xf connected=0xf sensable=0xf bridged=0xf"
             ));
             want.push(std::format!("{g} UPDATE_CURRENT_CONFIG"));
+            want.push(std::format!("{g} CE_UPDATE_CLASS_DB"));
+            want.push(std::format!("{g} CE_GET_HUB_PCE_MASK_V2"));
+            want.push(std::format!("{g} HSHUB_GET_SYSMEM_NVLINK_MASK"));
+            want.push(std::format!("{g} HSHUB_GET_HSHUB_ID_FOR_LINKS mask=0xf"));
+            want.push(std::format!(
+                "{g} CE_UPDATE_PCE_LCE_MAPPINGS_V2 map=2,3,4,4,4,4 grce=0x40000002,0x40000003,0xf,0xf expose=0x1f"
+            ));
+            want.push(std::format!("{g} CE_UPDATE_CLASS_DB"));
         }
         // knvlinkTrainP2pLinksToActive (KT :681-787)
         want.push(String::from("0 ARE_LINKS_TRAINED 0xf active_only=true"));
@@ -1179,9 +1202,54 @@ fn a_transport_error_on_one_gpu_only() {
         lines(&[
             "0 SYNC discovered=0x1 connected=0x1 sensable=0x1 bridged=0x1",
             "0 UPDATE_CURRENT_CONFIG",
+            "0 CE_UPDATE_CLASS_DB",
+            "0 CE_GET_HUB_PCE_MASK_V2",
+            "0 HSHUB_GET_SYSMEM_NVLINK_MASK",
+            "0 HSHUB_GET_HSHUB_ID_FOR_LINKS mask=0x1",
+            "0 CE_UPDATE_PCE_LCE_MAPPINGS_V2 map=2,3,4,f,f,f grce=0x40000002,0x40000003,0xf,0xf expose=0x1f",
+            "0 CE_UPDATE_CLASS_DB",
         ])
     );
-    assert_eq!((t.sent[0], t.sent[1]), (sent0 + 2, 26));
+    assert_eq!((t.sent[0], t.sent[1]), (sent0 + 8, 26));
+    let _ = t;
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// A transport error inside the CE remap: the transport refuses that GPU's later requests, so the remap's query
+/// failures are passed over as stock passes over a failed query (kernel_ce_ga100.c :478-488), the map is not sent
+/// and its failure is the result (kernel_ce.c :806-811); a spent budget sends nothing at all.
+#[test]
+fn a_transport_error_in_the_ce_remap_ends_it() {
+    let mut lib = library(2, 1);
+    let mut sim = Sim::new(2, 1);
+    sim.wire(0, 0, 1, 0);
+    let mut t = Routed::new(SimPorts::new(&mut sim), 0b11);
+    assert!(lib.p2p_caps_over_nvlink(&mut t, Layout::R580, &[Some(0), Some(1)]));
+    assert_eq!(lib.devices[0].ce.status, 0);
+    assert!(lib.devices[0].ce.sent);
+    assert_eq!(lib.devices[0].ce.map & 0xff_ffff, 0xfff432);
+    // SYNC, UPDATE_CURRENT_CONFIG, CE_UPDATE_CLASS_DB answered; CE_GET_HUB_PCE_MASK_V2 is the transport error
+    t.ports.error_from[0] = t.ports.calls[0] + 3;
+    t.ports.sim.log.clear();
+    assert_eq!(lib.update_current_config(&mut t, 0), NV_ERR_GENERIC);
+    assert_eq!(
+        t.ports.sim.log,
+        lines(&[
+            "0 SYNC discovered=0x1 connected=0x1 sensable=0x1 bridged=0x1",
+            "0 UPDATE_CURRENT_CONFIG",
+            "0 CE_UPDATE_CLASS_DB",
+            "0 (transport error) 0x20802a0e",
+        ])
+    );
+    assert_eq!(t.transport_error[0], Some(-110));
+    assert!(!lib.devices[0].ce.sent);
+    // the largest map stays cached (kernel_ce_ga100.c :338-367)
+    assert_eq!(lib.devices[0].ce_max.expose, 0x1f);
+    t.ports.sim.log.clear();
+    t.ports.spent[1] = true;
+    assert_eq!(lib.update_current_config(&mut t, 1), NV_ERR_GENERIC);
+    assert!(t.ports.sim.log.is_empty());
+    assert_eq!(t.transport_error[1], Some(0));
     let _ = t;
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
 }

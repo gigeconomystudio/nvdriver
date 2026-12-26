@@ -22,7 +22,7 @@ use crate::pci::{
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
-use nv_rs_core::gpu::{nvlink_core, nvlink_gsp, nvlink_gsp_ctrl, nvlink_stateload};
+use nv_rs_core::gpu::{nvlink_ce, nvlink_core, nvlink_gsp, nvlink_gsp_ctrl, nvlink_stateload};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -6922,8 +6922,25 @@ fn nvlink_library<R>(
     let r = guard.lib(true).map(|lib| {
         nvlink_library_sync(lib, instance_of);
         let mut t = nvlink_ports(lib, None);
+        let ce_before: [nvlink_ce::CeReport; nvlink_core::MAX_DEVICES] = core::array::from_fn(|d| lib.devices[d].ce);
         let r = op(lib, &mut t);
         for d in lib.registered() {
+            // the CE remap `knvlinkUpdateCurrentConfig` ends with (nvlink_ce), when its outcome changed; its
+            // `stubbedCeMask` is only logged, the GA10x CE exposure not following the class DB (stock divergence
+            // SD-274)
+            let ce = lib.devices[d].ce;
+            if ce != ce_before[d] {
+                if let Some(g) = get(lib.devices[d].gpu_id) {
+                    ga10x_gsp::note(
+                        g.pci,
+                        b"nvlink library: CE remap (RM status, stubbedCeMask or all-ones, exposeCeMask, PCE 0-15 LCEs)\0",
+                        u64::from(ce.status),
+                        u64::from(ce.stubbed.unwrap_or(u32::MAX)),
+                        u64::from(ce.expose),
+                        ce.map,
+                    );
+                }
+            }
             // a STATUS query sends one SYNC each time (common_nvlinkapi.c :880-890): only a query that did more, or
             // where a request failed, is logged, so a `train` host does not log a line for every query
             if t.sent[d] <= 1 && t.failed[d] == 0 && t.transport_error[d].is_none() {

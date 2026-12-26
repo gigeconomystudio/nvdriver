@@ -17,6 +17,7 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
+use super::super::nvlink_ce as ce;
 use super::super::nvlink_gsp::{self as gsp, Layout, LinkMask};
 use super::super::nvlink_stateload as sl;
 use super::*;
@@ -81,6 +82,12 @@ pub struct Sim {
     /// Refuse a `CORE_CALLBACK` to a GPU before its `ENABLE_LINKS` (stock's order: `kernel_nvlinkstate.c` A :546, and
     /// the core library only runs after StateLoad).
     pub enable_required: bool,
+    /// What GSP-RM answers to the CE remap's queries (`nvlink_ce`), the same for every GPU: the FBHUB PCEs, each
+    /// HSHUB's PCEs, the HSHUB of each link, and the stubbed CE mask.
+    pub ce_fb_pces: u32,
+    pub ce_hub_pces: [u32; 2],
+    pub ce_hub_of_link: [u8; MAX_LINKS],
+    pub ce_stubbed: u32,
 }
 
 const NV_OK: u32 = 0;
@@ -128,6 +135,10 @@ impl Sim {
             fabric_addr: sl::INVALID_FABRIC_ADDR,
             links_enabled: (0..gpus).map(|_| false).collect(),
             enable_required: false,
+            ce_fb_pces: 0x3,
+            ce_hub_pces: [0x3c, 0],
+            ce_hub_of_link: [0; MAX_LINKS],
+            ce_stubbed: 0,
         }
     }
 
@@ -646,6 +657,77 @@ impl Sim {
     }
 }
 
+impl Sim {
+    /// The CE remap's controls on GPU `g` (`kceTopLevelPceLceMappingsUpdate_IMPL`, `kernel_ce.c` A :708-823), each
+    /// logged with what it carries; a block of another size or an input stock does not send is a violation.
+    fn ce_control(&mut self, g: usize, cmd: u32, b: &mut [u8]) -> u32 {
+        if b.len() != library_param_bytes(self.layout, cmd) {
+            self.violations
+                .push(format!("{g}: {cmd:#x} has {} B", b.len()));
+            return NV_ERR_GENERIC;
+        }
+        let line = match cmd {
+            ce::CMD_CE_UPDATE_CLASS_DB => {
+                idx::put_u32(b, 0, self.ce_stubbed);
+                format!("{g} CE_UPDATE_CLASS_DB")
+            }
+            ce::CMD_CE_GET_HUB_PCE_MASK_V2 => {
+                if b.iter().any(|&x| x != 0) {
+                    self.violations.push(format!("{g}: hub PCE mask input"));
+                }
+                for (h, &m) in self.ce_hub_pces.iter().enumerate() {
+                    idx::put_u32(b, 4 * h, m);
+                }
+                idx::put_u32(b, 0x80, self.ce_fb_pces);
+                format!("{g} CE_GET_HUB_PCE_MASK_V2")
+            }
+            ce::CMD_HSHUB_GET_SYSMEM_NVLINK_MASK => {
+                idx::put_u32(b, 0, 0);
+                format!("{g} HSHUB_GET_SYSMEM_NVLINK_MASK")
+            }
+            ce::CMD_HSHUB_GET_HSHUB_ID_FOR_LINKS => {
+                let mask = idx::u32(b, 0);
+                if b[4..].iter().any(|&x| x != 0) {
+                    self.violations.push(format!("{g}: hshub ids input"));
+                }
+                for l in 0..MAX_LINKS {
+                    if mask & (1 << l) != 0 {
+                        b[4 + l] = self.ce_hub_of_link[l];
+                    }
+                }
+                format!("{g} HSHUB_GET_HSHUB_ID_FOR_LINKS mask={mask:#x}")
+            }
+            ce::CMD_HSHUB_NEXT_HSHUB_ID => {
+                let id = b[0];
+                b[0] = ((usize::from(id) + 1) % self.ce_hub_pces.len()) as u8;
+                format!("{g} HSHUB_NEXT_HSHUB_ID {id} -> {}", b[0])
+            }
+            _ => {
+                let pces = ce::update_v2_pces(self.layout);
+                let grce = 4 * pces;
+                let map: Vec<String> = (0..6)
+                    .map(|i| format!("{:x}", idx::u32(b, 4 * i)))
+                    .collect();
+                let rest_none = (6..pces).all(|i| idx::u32(b, 4 * i) == ce::INVALID_LCE);
+                if !rest_none || idx::u32(b, grce + 0x14) != 1 || idx::u32(b, grce + 0x18) != 0 {
+                    self.violations.push(format!("{g}: PCE-LCE map input"));
+                }
+                format!(
+                    "{g} CE_UPDATE_PCE_LCE_MAPPINGS_V2 map={} grce={:#x},{:#x},{:#x},{:#x} expose={:#x}",
+                    map.join(","),
+                    idx::u32(b, grce),
+                    idx::u32(b, grce + 4),
+                    idx::u32(b, grce + 8),
+                    idx::u32(b, grce + 12),
+                    idx::u32(b, grce + 16)
+                )
+            }
+        };
+        self.log.push(line);
+        NV_OK
+    }
+}
+
 /// [`Sim`] as each GPU's GSP-RM for a [`Routed`] transport: device `d` is simulated GPU `gpu[d]`. Device `d`'s
 /// requests from its `error_from[d]`-th on (counted from 0) are transport errors (`-110`), and `spent[d]` says its
 /// unanswered-request budget is spent.
@@ -742,6 +824,7 @@ impl CoreTransport for Sim {
             CMD_UPDATE_LINK_CONNECTION | CMD_UPDATE_PEER_LINK_MASK | CMD_UPDATE_CURRENT_CONFIG => {
                 self.activation(dev, cmd, params)
             }
+            _ if ce::COMMANDS.contains(&cmd) => self.ce_control(dev, cmd, params),
             _ => match self.stateload_control(dev, cmd, params) {
                 Some(st) => st,
                 None => {

@@ -38,10 +38,12 @@
 //! StateLoad's own controls (SYNC `0x20803039`, `0x2080303b`, `0x20800a8f`, ENABLE_LINKS `0x2080303a`, ...) are in
 //! `nvlink_stateload` (S3), which registers the GPU at stock's two points (`add_device`, [`add_enabled_links`]).
 //!
-//! Not here: the CE remap `knvlinkUpdateCurrentConfig` ends with (stock divergence SD-274); shutdown and L2 (S9);
+//! `knvlinkUpdateCurrentConfig` ends with the CE remap (`nvlink_ce`, S8b; stock divergence SD-274). Not here:
+//! shutdown and L2 (S9);
 //! NVSwitch, sysmem links, ALI and NVLink 4.0+ (`add_device` refuses any IP version but 3.0 and 3.1). The AN0 token
 //! is a counter (SD-272).
 
+use super::nvlink_ce as ce;
 use super::nvlink_gsp::{self as gsp, Layout, LinkMask};
 use super::nvlink_gsp_ctrl::{self as ctrl, version};
 use super::nvlink_stateload::{self as sl, SyncIn};
@@ -68,14 +70,21 @@ pub const CMD_UPDATE_LINK_CONNECTION: u32 = 0x2080_0a82;
 pub const UPDATE_LINK_CONNECTION_BYTES: usize = 40;
 
 /// The controls of the core library's operations after StateLoad (discovery, activation, training, unload), each
-/// with its size in A and B: the core-library ones, the activation RPCs and the bridge filter's SYNC.
-pub const LIBRARY_COMMANDS: [u32; 6] = [
+/// with its size in A and B: the core-library ones, the activation RPCs, the bridge filter's SYNC and the CE remap's
+/// ([`ce::COMMANDS`]).
+pub const LIBRARY_COMMANDS: [u32; 12] = [
     CMD_CORE_CALLBACK,
     gsp::CMD_ARE_LINKS_TRAINED,
     CMD_UPDATE_LINK_CONNECTION,
     CMD_UPDATE_PEER_LINK_MASK,
     CMD_UPDATE_CURRENT_CONFIG,
     sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO,
+    ce::COMMANDS[0],
+    ce::COMMANDS[1],
+    ce::COMMANDS[2],
+    ce::COMMANDS[3],
+    ce::COMMANDS[4],
+    ce::COMMANDS[5],
 ];
 
 /// Whether `cmd` is one of [`LIBRARY_COMMANDS`].
@@ -90,6 +99,7 @@ pub const fn library_param_bytes(layout: Layout, cmd: u32) -> usize {
         CMD_UPDATE_LINK_CONNECTION => UPDATE_LINK_CONNECTION_BYTES,
         CMD_UPDATE_PEER_LINK_MASK => UPDATE_PEER_LINK_MASK_BYTES,
         CMD_UPDATE_CURRENT_CONFIG => UPDATE_CURRENT_CONFIG_BYTES,
+        _ if ce::param_bytes(layout, cmd) != 0 => ce::param_bytes(layout, cmd),
         _ => sl::param_bytes(layout, cmd),
     }
 }
@@ -533,6 +543,10 @@ pub struct Device {
     pub nvlink_sysmem: bool,
     /// `peerLinkMasks`: the links to the GPU of each instance (`knvlinkSetLinkMaskToPeer_IMPL`, KN :1029-1070).
     pub peer_link_masks: [u64; MAX_INSTANCES],
+    /// The largest PCE-LCE map sent so far (stock's per-GPU `nvlinkTopologyInfo` cache, kept here while the device
+    /// is registered: stock divergence SD-274), and what the last CE remap did.
+    pub ce_max: ce::Mapping,
+    pub ce: ce::CeReport,
     /// The links in registration order (`FOR_EACH_LINK_REGISTERED`).
     pub order: [u8; MAX_LINKS],
     pub count: u8,
@@ -557,6 +571,8 @@ impl Device {
         for m in self.peer_link_masks.iter_mut() {
             *m = zero;
         }
+        self.ce_max.clear();
+        self.ce = ce::CeReport::default();
         self.count = 0;
     }
 }
@@ -580,9 +596,10 @@ pub struct CoreLib {
     pub conns: [(End, End); MAX_CONNS],
     pub conn_count: u8,
     tokens: u64,
-    /// The parameters of SYNC (up to 224 bytes) and `ARE_LINKS_TRAINED` (up to 160): kept here, on the heap, rather
-    /// than in a stack array, whose zeroing the compiler turns into a `memset` call the kernel object may not make.
-    params: [u8; SYNC_MAX_BYTES],
+    /// The parameters of SYNC (up to 224 bytes), `ARE_LINKS_TRAINED` (up to 160) and the CE remap's larger ones (up
+    /// to 284): kept here, on the heap, rather than in a stack array, whose zeroing the compiler turns into a
+    /// `memset` call the kernel object may not make.
+    params: [u8; PARAMS_MAX_BYTES],
 }
 
 impl Default for CoreLib {
@@ -601,7 +618,7 @@ impl Default for CoreLib {
             conns: [(End { dev: 0, link: 0 }, End { dev: 0, link: 0 }); MAX_CONNS],
             conn_count: 0,
             tokens: 0,
-            params: [0; SYNC_MAX_BYTES],
+            params: [0; PARAMS_MAX_BYTES],
         }
     }
 }
@@ -667,8 +684,13 @@ pub struct Discovery {
     pub changed: [u64; MAX_DEVICES],
 }
 
-/// The largest SYNC block (B's).
+/// The largest SYNC block (B's), and the largest block kept in [`CoreLib`]'s buffer.
 const SYNC_MAX_BYTES: usize = sl::param_bytes(Layout::R620, sl::CMD_SYNC_LINK_MASKS_AND_VBIOS_INFO);
+const PARAMS_MAX_BYTES: usize = if ce::MAX_PARAM_BYTES > SYNC_MAX_BYTES {
+    ce::MAX_PARAM_BYTES
+} else {
+    SYNC_MAX_BYTES
+};
 
 /// `NV2080_CTRL_INTERNAL_NVLINK_UPDATE_LINK_CONNECTION_PARAMS` as `knvlinkUpdateLinkConnectionStatus_IMPL` fills it
 /// from link `link_id`'s record (KN :1626-1641; zeroed first). Offsets from A's and B's declaration (identical):
@@ -1840,17 +1862,28 @@ impl CoreLib {
     }
 
     /// `knvlinkUpdateCurrentConfig_IMPL` (KN :635-723): the bridge filter (its status not looked at), then
-    /// `UPDATE_CURRENT_CONFIG`, whose answer sets `PDB_PROP_GPU_NVLINK_SYSMEM`. Stock then updates each CE's PCE-LCE
-    /// mapping (`kceTopLevelPceLceMappingsUpdate`, `CE_UPDATE_PCE_LCE_MAPPINGS_V2`), which is not sent here (stock
-    /// divergence SD-274).
+    /// `UPDATE_CURRENT_CONFIG`, whose answer sets `PDB_PROP_GPU_NVLINK_SYSMEM`; its failure ends it (KN :692-696).
+    /// Then the CE remap of the GPU's one shim-owning KernelCE (KN :700-714, [`ce::top_level_update`]: GA10x has one
+    /// shim, `kceSetShimInstance` being a stub), whose status is the result.
     pub fn update_current_config<T: CoreTransport>(&mut self, t: &mut T, d: usize) -> u32 {
         let _ = self.filter_bridge_links(t, d);
         let mut b = [0u8; UPDATE_CURRENT_CONFIG_BYTES];
         let st = t.control(d, CMD_UPDATE_CURRENT_CONFIG, &mut b);
-        if st == 0 {
-            self.devices[d].nvlink_sysmem = b[0] != 0;
+        if st != 0 {
+            return st;
         }
-        st
+        let dev = &mut self.devices[d];
+        dev.nvlink_sysmem = b[0] != 0;
+        let layout = dev.layout();
+        dev.ce = ce::top_level_update(
+            t,
+            d,
+            layout,
+            &dev.peer_link_masks,
+            &mut dev.ce_max,
+            &mut self.params,
+        );
+        dev.ce.status
     }
 
     /// `_knvlinkActivateDiscoveredConns` (KT :1565-1665) with no NVSwitch: each link that was disconnected and is

@@ -1625,7 +1625,7 @@ a new entry starts at SD-26.
   (`nvlink_state_load`, `NvlinkGsp`).
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-274: `ga10x_nvlink=train` joins the per-node NVLink library at its first operation and skips the CE remap
+### SD-274: `ga10x_nvlink=train` joins the per-node NVLink library at its first operation; its CE remap starts without a boot map
 
 - **Stock:** one NVLink core library per node (`nvlinkLibCtx`), guarded by its top-level lock (a semaphore,
   `nvlink_lib_top_lock_acquire`) and per-link locks. A GPU joins it in KernelNvlink's StateLoad, at attach
@@ -1639,8 +1639,17 @@ a new entry starts at SD-26.
   pairing and training of the first GPU's links to each other one, and report NVLink P2P in their answer. Each new
   connection gets `UPDATE_LINK_CONNECTION` (`0x20800a82`), `UPDATE_PEER_LINK_MASK` on both GPUs, SYNC and
   `UPDATE_CURRENT_CONFIG` (`0x20800a78`), then the CE PCE-LCE remap (`knvlinkUpdateCurrentConfig_IMPL`,
-  `kernel_nvlink.c` :635-723, `kceTopLevelPceLceMappingsUpdate`). 620.85.02 is the same here but for the bitvector
-  forms, an `API_GPU_IN_RESET` check in `UpdateCurrentConfig` and an NVLE key clear at StatePostUnload.
+  `kernel_nvlink.c` :635-723, `kceTopLevelPceLceMappingsUpdate`, `kernel_ce.c` :708-823: `CE_UPDATE_CLASS_DB`
+  `0x20802a06`, `CE_GET_HUB_PCE_MASK_V2` `0x20802a0e`, `HSHUB_GET_SYSMEM_NVLINK_MASK` `0x20800aab`, per peer
+  `HSHUB_GET_HSHUB_ID_FOR_LINKS` `0x20800a8a` and `HSHUB_NEXT_HSHUB_ID` `0x20800a8c` as needed,
+  `CE_UPDATE_PCE_LCE_MAPPINGS_V2` `0x20802a0d`, `CE_UPDATE_CLASS_DB` again; the map computed on the CPU by
+  `kceGetNvlinkAutoConfigCeValues_GA100`, `kernel_ce_ga100.c` :114-332). The same remap runs at every CE StateLoad
+  (`kceStateLoad_GP100`, `kernel_ce_gp100.c` :73-79), with no peer at boot; the largest map sent is cached per PCI
+  address for the module's life (`gpumgrGetSystemNvlinkTopo`/`Update`, `gpu_mgr.c` :3526-3614, entry added at attach
+  :1590) and a later map exposing fewer LCEs is replaced by it (`kceIsCurrentMaxTopology_GA100`, :338-367). The CPU
+  side then stubs or unstubs the CE classes from `stubbedCeMask` (`kceUpdateClassDB_KERNEL`, `kernel_ce.c` :618-656).
+  620.85.02 is the same here but for the bitvector forms, 64 PCEs in `0x20802a0d`'s block (284 B, 156 B in 580), an
+  `API_GPU_IN_RESET` check in `UpdateCurrentConfig` and an NVLE key clear at StatePostUnload.
 - **nvdriver:** StateLoad (SD-273) runs at boot without the RM API node lock and registers the GPU in a private
   library; the per-node library (`ga10x.rs`, `NVLINK_LIB`, allocated with its first GPU and freed with its last) is
   brought up to date at the start of each operation, under the node lock and one kernel mutex
@@ -1651,23 +1660,35 @@ a new entry starts at SD-26.
   is unregistered even when a peer refused its mask update. The triggers are stock's (STATUS answers with a failed
   discovery other than `NOT_READY`, with no link while discovery is `NOT_READY`, and otherwise from the library: the
   filtered bridge masks and each link's receiver-detect lanes, SID and far end; CE caps ignore its status); the P2P
-  caps answer is nvdriver's own, which does not report NVLink P2P yet. The CE remap is not sent: CE caps and the
-  PCE-LCE map stay those of the boot. Each GPU's requests stop at its first transport error and are not sent while
-  its GSP-RM budget is spent (`nvlink_boot_budget_spent`).
+  caps answer is nvdriver's own, which does not report NVLink P2P yet. After each successful `UPDATE_CURRENT_CONFIG`
+  the CE remap is sent with stock's controls, order, sizes and map (`nvlink_ce.rs`, `top_level_update`), but: no
+  remap is sent at the GA102's boot (only GA100's boot sends one, `ce_pce_lce_update`), so the first map cached is the
+  one at the first NVLink connection; the cache lives with the library device and is lost when the GPU leaves the
+  library; `stubbedCeMask` is only logged, as the GA10x engine exposure (`LegacySplit`, `ga10x_mem.rs`) does not
+  follow the class DB, so the CEs userspace sees do not change; where a malformed GSP-RM reply would make stock index
+  past its arrays, a hub-mask bit at or above the chip's PCE count names no PCE, a hub id of 32 or more has no PCE
+  and an FBHUB PCE with no sysmem LCE left is sent as `0xf` (stock: `0xffffffff`); stock's GPU-lock handling and
+  CeUtils pause around the remap are not ported (every library operation is under the RM API node lock). Each GPU's
+  requests stop at its first transport error and are not sent while its GSP-RM budget is spent
+  (`nvlink_boot_budget_spent`).
 - **Why:** the RM API node lock is what keeps a GPU from going away while its GSP-RM is used, and boot does not hold
   it; attach and detach (first open, last close) are where stock's StateLoad and StateUnload run, so membership
-  follows them at the next operation. One mutex is enough while every operation is serialized by the node lock. The
-  remap and the P2P caps answer need CE and P2P support over NVLink that nvdriver does not have yet; a peer's refusal
+  follows them at the next operation. One mutex is enough while every operation is serialized by the node lock. A
+  boot remap on GA102 and a CE exposure that follows the class DB are separate changes (the boot path is not the
+  library's); the P2P caps answer needs P2P support over NVLink that nvdriver does not have yet; a peer's refusal
   must not leave a GPU that is gone in the library.
 - **Stock's likely reason:** StateLoad has the GPU's state-machine locks; the remap moves copy engines onto the new
   links for P2P copies.
 - **Suspect it when:** with `train` and a bridge, the links train but CUDA P2P over NVLink is not offered or copies
-  run over PCIe; an `nvlink library:` line says a GPU did not join; GSP-RM errors after `UPDATE_CURRENT_CONFIG`; a
-  GPU unbound while its peer stays shows the peer's mask still set.
+  run over PCIe; an `nvlink library:` line says a GPU did not join; an `nvlink library: CE remap` line has a non-zero
+  status or a map without LCE 4 on the hub PCEs; copy-engine counts differ from stock's after a bridge connects; GSP-RM
+  errors after `UPDATE_CURRENT_CONFIG`; a GPU unbound while its peer stays shows the peer's mask still set.
 - **Code:** `src/nvidia/kernel/ga10x.rs` (`nvlink_library`, `nvlink_library_sync`, `nvlink_leave`, comments `stock
   divergence SD-274`), `src/nvidia/kernel/gsp_route.rs` (P2P caps, CE caps and STATUS triggers),
-  `src/nvidia/src/gpu/nvlink_core.rs` (`update_current_config`, `remove_gpu`).
-- **Status:** open (opt-in, default off). Not run on hardware.
+  `src/nvidia/src/gpu/nvlink_core.rs` (`update_current_config`, `remove_gpu`, `Device::ce_max`),
+  `src/nvidia/src/gpu/nvlink_ce.rs` (`top_level_update`, `HubMasks::decode`, `get_mappings`).
+- **Status:** open (opt-in, default off). The CE remap is offline only (synthetic GSP-RM answers); not run on
+  hardware.
 
 ## Channel preemption
 
