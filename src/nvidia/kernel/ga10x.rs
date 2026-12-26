@@ -6910,6 +6910,11 @@ fn nvlink_library<R>(
         let mut t = nvlink_ports(lib, None);
         let r = op(lib, &mut t);
         for d in lib.registered() {
+            // a STATUS query sends one SYNC each time (common_nvlinkapi.c :880-890): only a query that did more, or
+            // where a request failed, is logged, so a `train` host does not log a line for every query
+            if t.sent[d] <= 1 && t.failed[d] == 0 && t.transport_error[d].is_none() {
+                continue;
+            }
             if let Some(g) = get(lib.devices[d].gpu_id) {
                 ga10x_gsp::note(
                     g.pci,
@@ -7001,10 +7006,15 @@ pub(crate) fn nvlink_leave(gpu_id: u32) {
         && let Some(d) = lib.device_of_gpu(gpu_id)
     {
         let st = lib.remove_gpu(&mut nvlink_ports(lib, Some(d)), d);
-        if st != 0
-            && let Some(g) = get(gpu_id)
-        {
-            ga10x_gsp::note(g.pci, b"nvlink library: left; a peer refused its mask update (RM status)\0", u64::from(st), 0, 0, 0);
+        if let Some(g) = get(gpu_id) {
+            ga10x_gsp::note(
+                g.pci,
+                b"nvlink library: left (RM status of a peer that refused its mask update or 0, GPUs still in it)\0",
+                u64::from(st),
+                u64::from(lib.count),
+                0,
+                0,
+            );
         }
     }
     guard.free_if_empty();
