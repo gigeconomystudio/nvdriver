@@ -160,7 +160,7 @@ fn diff(got: &[u8], want: &[u8]) -> Vec<(usize, u8, u8)> {
 
 /// A GA102 without a bridge, both firmware layouts: the 620 block is stock 620.85.02's recorded reply byte for byte;
 /// the 580 and 595 blocks are the same fields at their offsets. On 580 GSP-RM, which has no `nvlpwIdx`, the 620 and
-/// 595 blocks get the index of each link and the enabled links as the NVLPW mask (stock divergence SD-271).
+/// 595 blocks get the index of each link and the enabled links as the NVLPW mask (stock divergence SD-301).
 #[test]
 fn status_of_a_ga102_without_bridge_is_stocks() {
     for fw in [Layout::R580, Layout::R620] {
