@@ -36641,6 +36641,7 @@ fn nvenc_session_version_1_needs_a_memory_object() {
     for (h_mem, want) in [
         (0xbad, status::OBJECT_NOT_FOUND),
         (device, status::INVALID_OBJECT_HANDLE),
+        (client, status::INVALID_OBJECT_HANDLE),
         (memory, status::OK),
     ] {
         let (res, _) = alloc_for_client(

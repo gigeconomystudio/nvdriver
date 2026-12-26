@@ -14211,7 +14211,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .find(object.client, alloc.h_mem)
                 .is_none()
         {
-            return if self.classes.find(object.client, alloc.h_mem).is_some() {
+            // the client root exists too, but only `Server` holds it
+            return if alloc.h_mem == object.client
+                || self.classes.find(object.client, alloc.h_mem).is_some()
+            {
                 status::INVALID_OBJECT_HANDLE
             } else {
                 status::OBJECT_NOT_FOUND
