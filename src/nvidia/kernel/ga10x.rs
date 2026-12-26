@@ -4819,9 +4819,20 @@ impl Ga10xGpu {
     /// `ga10x_nvlink=status`: GSP-RM's `GET_LINK_AND_CLOCK_INFO` (`0x20800a93`) for the links `GET_NVLINK_STATUS`
     /// reports, on GSP-RM's internal client as stock sends it (`common_nvlinkapi.c` 580.178.04 :922-934), and the
     /// caller's block answered from it ([`nvlink_gsp_ctrl::encode_status`]). `Err` is the status to answer with:
-    /// GSP-RM's refusal, `INVALID_STATE` for a lost reply.
+    /// GSP-RM's refusal, `INVALID_STATE` for a lost reply. No core library: no link has a known far end (stock
+    /// divergence SD-271); `train` answers through [`nvlink_status_train`].
     pub(crate) fn nvlink_status(&mut self, params: &mut [u8]) -> Result<(), u32> {
         let state = self.nvlink;
+        self.nvlink_status_with(state, |_| None, params)
+    }
+
+    /// [`Self::nvlink_status`] for KernelNvlink `state` and the core library's links `core`.
+    fn nvlink_status_with(
+        &mut self,
+        state: nvlink_gsp_ctrl::KernelNvlinkLite,
+        core: impl Fn(usize) -> Option<nvlink_gsp_ctrl::CoreLink>,
+        params: &mut [u8],
+    ) -> Result<(), u32> {
         let links = nvlink_gsp_ctrl::status_links(&state);
         let (client, subdevice, gpu_id) = (self.mem.info.client, self.mem.info.subdevice, self.gpu_id);
         let bytes = state.layout.param_bytes(nvlink_gsp::CMD_GET_LINK_AND_CLOCK_INFO);
@@ -4835,8 +4846,7 @@ impl Ga10xGpu {
             _ => return Err(nv_rs_core::rmapi::status::INVALID_STATE.0),
         };
         let lc = nvlink_gsp_ctrl::LinkAndClock { layout: state.layout, reply };
-        // no core library: no link has a known far end (stock divergence SD-271)
-        nvlink_gsp_ctrl::encode_status(&state, gpu_id, Some(lc), |_| None, params)
+        nvlink_gsp_ctrl::encode_status(&state, gpu_id, Some(lc), core, params)
             .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0)
     }
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
@@ -6638,7 +6648,8 @@ impl Ga10xGpu {
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
-        // as in `teardown`
+        // as in `teardown`: the peers forget this GPU, which is sent nothing (`ga10x_nvlink=train`)
+        nvlink_leave(self.gpu_id, self.pci);
         crate::uvm_r620::close(self.gpu_id);
         self.restore_laptop_tgp_override_locked();
         self.publish_laptop_tgp_teardown_status_locked();
@@ -6948,17 +6959,35 @@ pub(crate) fn nvlink_discovery(gpu_id: u32, instance_of: &dyn Fn(u32) -> Option<
     .flatten()
 }
 
-/// What `subdeviceCtrlCmdBusGetNvlinkStatus_IMPL` runs before it reads the masks (`common_nvlinkapi.c` A :862-890):
-/// discovery, then `knvlinkFilterBridgeLinks_HAL` (its SYNC) unless the discovery failed. The discovery's status, which
-/// stock answers the control with when it is not `NV_OK` or `NV_ERR_NOT_READY`; `None` when nothing ran.
-pub(crate) fn nvlink_status_discovery(gpu_id: u32, instance_of: &dyn Fn(u32) -> Option<u32>) -> Option<u32> {
+/// `GET_NVLINK_STATUS` of GPU `gpu_id` with `ga10x_nvlink=train` (`subdeviceCtrlCmdBusGetNvlinkStatus_IMPL`,
+/// `common_nvlinkapi.c` A :862-985): discovery, then `knvlinkFilterBridgeLinks_HAL` (its SYNC) unless discovery
+/// failed, and the caller's block answered ([`Ga10xGpu::nvlink_status`]) from the library: the filtered bridge masks,
+/// each link's receiver-detect lanes, SID and far end, and no link while the library is not ready
+/// (`NV_ERR_NOT_READY`). A discovery that failed otherwise is the answer. `None` when nothing ran (not `train`, or
+/// the GPU is not in the library). The caller holds no reference to the GPU across the call.
+pub(crate) fn nvlink_status_train(
+    gpu_id: u32,
+    instance_of: &dyn Fn(u32) -> Option<u32>,
+    params: &mut [u8],
+) -> Option<Result<(), u32>> {
     nvlink_library(instance_of, |lib, t| {
         let d = lib.device_of_gpu(gpu_id)?;
         let st = lib.get_remote_device_info(t, d).status;
-        if st == 0 || st == nv_rs_core::rmapi::status::NOT_READY.0 {
-            let _ = lib.filter_bridge_links(t, d);
+        let ready = st != nv_rs_core::rmapi::status::NOT_READY.0;
+        if st != 0 && ready {
+            return Some(Err(st));
         }
-        Some(st)
+        let _ = lib.filter_bridge_links(t, d);
+        // the library's requests are done: this is the only reference to the GPU from here on
+        let g = get(gpu_id)?;
+        let mut state = g.nvlink;
+        let m = lib.devices[d].masks;
+        (state.bridge_sensable, state.bridged) = (m.bridge_sensable, m.bridged);
+        if !ready {
+            state.enabled = nvlink_gsp::LinkMask::default();
+        }
+        let lib = &*lib;
+        Some(g.nvlink_status_with(state, |i| lib.status_link(d, i), params))
     })
     .flatten()
 }

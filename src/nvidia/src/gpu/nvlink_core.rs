@@ -43,7 +43,7 @@
 //! is a counter (SD-272).
 
 use super::nvlink_gsp::{self as gsp, Layout, LinkMask};
-use super::nvlink_gsp_ctrl::version;
+use super::nvlink_gsp_ctrl::{self as ctrl, version};
 use super::nvlink_stateload::{self as sl, SyncIn};
 use crate::le::idx;
 
@@ -751,6 +751,34 @@ impl CoreLib {
     pub fn device_of_gpu(&self, gpu_id: u32) -> Option<usize> {
         self.registered()
             .find(|&d| self.devices[d].gpu_id == gpu_id)
+    }
+
+    /// What `GET_NVLINK_STATUS` reads of link `i` of device `d` (`common_nvlinkapi.c` A :940-959): its
+    /// receiver-detect lanes, its SID when registered, and its far end when connected, with
+    /// `knvlinkIsP2pLoopbackSupportedPerLink` (`kernel_nvlink.c` A :159-198: an enabled link below 32 whose far end
+    /// is this GPU; P2P loopback is not disabled by a registry key here).
+    pub fn status_link(&self, d: usize, i: usize) -> Option<ctrl::CoreLink> {
+        let dev = self.devices.get(d)?;
+        let l = dev.links.get(i)?;
+        let r = l.remote;
+        let remote = r.connected.then(|| ctrl::RemoteEnd {
+            link_number: r.link_number as u8,
+            device_type: u64::from(r.device_type),
+            chip_sid: r.chip_sid,
+            domain: r.domain,
+            bus: r.bus,
+            device: r.device,
+            function: r.function,
+            pci_device_id: r.pci_device_id,
+            loopback_supported: i < 32
+                && dev.enabled_links & (1 << i) != 0
+                && (r.domain, r.bus, r.device, r.function) == (dev.domain, dev.bus, dev.device, 0),
+        });
+        Some(ctrl::CoreLink {
+            lane_rxdet_status_mask: l.lane_rxdet_status_mask,
+            local_sid: l.registered.then_some(l.local_sid),
+            remote,
+        })
     }
 
     /// The registered device of GPU instance `instance` (`gpumgrGetGpu`).

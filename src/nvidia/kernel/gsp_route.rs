@@ -3928,9 +3928,13 @@ pub(crate) fn pre_for_file(
     // CE caps: stock's `kceGetDeviceCaps_IMPL` and `subdeviceCtrlCmdCeGetAllCaps_IMPL` run the NVLink discovery first
     // (`kernel_ce.c` 580.178.04 :528-538, `kernel_ce_shared.c` :297-308), whose status they do not look at
     // (`ga10x_nvlink=train`)
-    if m.class == 0x2080 && matches!(cmd, 0x2080_2a01 | 0x2080_2a03 | 0x2080_2a0a) && g.nvlink.present {
+    let g = if m.class == 0x2080 && matches!(cmd, 0x2080_2a01 | 0x2080_2a03 | 0x2080_2a0a) && g.nvlink.present {
+        // the library reaches the GPU itself: no reference to it across the call
         let _ = ga10x::nvlink_discovery(m.gpu, &|id| node.gpus.instance_of(id));
-    }
+        ga10x::get(m.gpu)?
+    } else {
+        g
+    };
     // GSP-RM refuses these two with 0x40; in stock the CPU-RM answers them (no ROUTE_TO_PHYSICAL).
     if m.class == nv_rs_core::rmapi::gpu::CLASS_CONFIDENTIAL_COMPUTE {
         if let Some(st) = nv_rs_core::rmapi::gpu::cc_system_query(cmd, params) {
@@ -4128,14 +4132,13 @@ pub(crate) fn pre_for_file(
                 && g.nvlink.present
                 && nv_rs_core::gpu::nvlink_gsp_ctrl::StatusLayout::for_len(params.len()).is_some() =>
         {
-            // `ga10x_nvlink=train`: stock's discovery and bridge filter first (`common_nvlinkapi.c` 580.178.04
-            // :862-890); a failed discovery other than NOT_READY is the control's answer
-            let found = ga10x::nvlink_status_discovery(m.gpu, &|id| node.gpus.instance_of(id));
-            if let Some(st) = found.filter(|&st| st != 0 && st != nv_rs_core::rmapi::status::NOT_READY.0) {
-                wr(top, 28, st);
-                return Some(0);
-            }
-            let st = g.nvlink_status(params).err().unwrap_or(0);
+            // `ga10x_nvlink=train`: stock's discovery and bridge filter first, and the answer from the library
+            // (`common_nvlinkapi.c` 580.178.04 :862-985). The library reaches the GPU itself: `g` is not used again.
+            let r = match ga10x::nvlink_status_train(m.gpu, &|id| node.gpus.instance_of(id), params) {
+                Some(r) => r,
+                None => ga10x::get(m.gpu)?.nvlink_status(params),
+            };
+            let st = r.err().unwrap_or(0);
             trace(
                 b"kernel-side: NVLink status after GSP-RM's link and clock info (object, size, status)\0",
                 object,
@@ -23482,7 +23485,7 @@ mod tests {
                 node.gpu_open(0).unwrap();
                 assert_eq!(node.gpus.instance_of(gpu), Some(0));
                 // stateload: the status query sends no library control
-                assert_eq!(ga10x::nvlink_status_discovery(gpu, &|id| node.gpus.instance_of(id)), None);
+                assert_eq!(ga10x::nvlink_status_train(gpu, &|id| node.gpus.instance_of(id), &mut []), None);
                 param.to(c"train");
                 let mut status = std::vec![0u8; 27_704];
                 let r = control_through_pre(&mut node, (client, owner), subdev, 0x2080_3002, &mut status, &mut []);

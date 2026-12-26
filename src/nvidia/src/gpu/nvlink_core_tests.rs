@@ -499,6 +499,57 @@ fn four_crossed_links_pair_and_train() {
     }
 }
 
+/// What `GET_NVLINK_STATUS` reads of a link after discovery (`common_nvlinkapi.c` A :940-959): its receiver-detect
+/// lanes, its SID when registered, and its far end when connected (another GPU: no loopback).
+#[test]
+fn status_reads_each_links_discovered_far_end() {
+    let mut lib = library(2, 4);
+    let mut sim = Sim::new(2, 4);
+    for i in 0..4 {
+        sim.wire(0, i, 1, 3 - i);
+    }
+    lib.get_remote_device_info(&mut sim, 0);
+    for i in 0..4usize {
+        let l = lib.link(End {
+            dev: 0,
+            link: i as u8,
+        });
+        let c = lib.status_link(0, i).unwrap();
+        assert_ne!(l.local_sid, 0);
+        assert_ne!(l.lane_rxdet_status_mask, 0);
+        assert_eq!(
+            (c.local_sid, c.lane_rxdet_status_mask),
+            (Some(l.local_sid), l.lane_rxdet_status_mask)
+        );
+        let r = c.remote.unwrap();
+        assert_eq!(
+            (
+                r.link_number,
+                r.bus,
+                r.device_type,
+                r.pci_device_id,
+                r.chip_sid,
+                r.loopback_supported
+            ),
+            (
+                (3 - i) as u8,
+                0x11,
+                2,
+                0x2204_10de,
+                l.remote.chip_sid,
+                false
+            )
+        );
+    }
+    // a GPU without a bridge: no far end; a link not registered has no SID
+    let mut one = library(1, 4);
+    let mut sim = Sim::new(1, 4);
+    one.get_remote_device_info(&mut sim, 0);
+    assert_eq!(one.status_link(0, 0).unwrap().remote, None);
+    assert_eq!(one.status_link(0, 5).unwrap().local_sid, None);
+    assert_eq!(one.status_link(0, MAX_LINKS), None);
+}
+
 /// Without SIDs from MINION the core library writes the AN0 token on each link and reads every link (:192-227);
 /// a match marks INITNEGOTIATE passed on both ends so ALT still trains (:238-243).
 #[test]

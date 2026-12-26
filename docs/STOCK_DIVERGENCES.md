@@ -1646,9 +1646,11 @@ a new entry starts at SD-26.
   brought up to date at the start of each operation, under the node lock and one kernel mutex
   (`nv_rs_nvlink_lib_lock`, `ga10x_adapter.c`) that stands for the top-level lock and every per-link lock: an active
   `train` GPU whose StateLoad completed and that is attached joins with its GPU instance and UUID; a member no longer
-  active, attached at the same instance or loaded leaves. Teardown takes the GPU out (nothing is sent to it; peers get
-  their link and mask updates) and the device is unregistered even when a peer refused its mask update. The triggers
-  are stock's (STATUS answers with a failed discovery other than `NOT_READY`; CE caps ignore its status); the P2P
+  active, attached at the same instance or loaded leaves. Teardown, and the quarantine of a GPU whose suspend
+  teardown was skipped, take the GPU out (nothing is sent to it; peers get their link and mask updates) and the device
+  is unregistered even when a peer refused its mask update. The triggers are stock's (STATUS answers with a failed
+  discovery other than `NOT_READY`, with no link while discovery is `NOT_READY`, and otherwise from the library: the
+  filtered bridge masks and each link's receiver-detect lanes, SID and far end; CE caps ignore its status); the P2P
   caps answer is nvdriver's own, which does not report NVLink P2P yet. The CE remap is not sent: CE caps and the
   PCE-LCE map stay those of the boot. Each GPU's requests stop at its first transport error and are not sent while
   its GSP-RM budget is spent (`nvlink_boot_budget_spent`).
