@@ -36589,32 +36589,99 @@ fn nvenc_sessions_are_listed_per_gpu_like_stock() {
     assert_eq!(nvenc_counts(&mut node, &monitor, mc, msub), (0, [0, 0, 0]));
 }
 
-/// A `NVA0BC_ALLOC_PARAMS_VER_1` session names its stats buffer in `hMem`; stock's
+/// An allocation through `node.execute_full` with `os` (system memory needs page allocations):
+/// `class` object `handle` under `parent` of `client`. Returns the status.
+fn nvenc_alloc_with_os(
+    node: &mut Node,
+    os: &mut super::channel_tests::TestOs,
+    who: &Caller,
+    [client, parent, handle]: [u32; 3],
+    class: u32,
+    params: &mut [u8],
+) -> u32 {
+    let mut top = [0u8; 0x30];
+    for (at, value) in [(0, client), (4, parent), (8, handle), (12, class)] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
+    let call = Call {
+        caller: *who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut writes = UserWrites::default();
+    let rc = node.execute_full(
+        os,
+        &mut super::channel::NoEngine,
+        &call,
+        &mut top,
+        params,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(rc, 0);
+    word(&top, 40)
+}
+
+/// `NV_MEMORY_ALLOCATION_PARAMS` of `bytes` of `NV01_MEMORY_SYSTEM` (`0x3e`) in PCI memory, as
+/// the NVENC user-mode driver allocates its stats buffer.
+fn nvenc_sysmem_params(bytes: u64) -> [u8; super::memory::PARAMS] {
+    let mut params = [0u8; super::memory::PARAMS];
+    params[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
+    params[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+    params[64..72].copy_from_slice(&bytes.to_le_bytes());
+    params
+}
+
+/// A `NVA0BC_ALLOC_PARAMS_VER_1` session names its stats buffer in `hMem`. Stock's
 /// `memGetByHandle` refuses a handle that is not there (`OBJECT_NOT_FOUND`) or is no memory
-/// (`INVALID_OBJECT_HANDLE`) before the session joins the list.
+/// (`INVALID_OBJECT_HANDLE`); its `memdescMap` of `NVENC_SESSION_INFO_SIZE_V1` bytes refuses a
+/// smaller object (`INVALID_ARGUMENT`) and one in neither system nor video memory (`GENERIC`), all
+/// before the session joins the list.
 #[test]
-fn nvenc_session_version_1_needs_a_memory_object() {
+fn nvenc_session_version_1_needs_a_mappable_stats_buffer() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
     let who = caller(0, false, 1);
+    let mut os = super::channel_tests::TestOs::default();
     let (client, device, subdevice) = nvenc_client(&mut node, &who);
-    let (res, memory) = alloc_for_client(&mut node, &who, client, device, 0x70, &[0; 24]);
-    assert_eq!(res, 0);
+    let mut objects = 0xcafe_0100;
+    let mut alloc = |node: &mut Node, parent, class, params: &mut [u8]| {
+        objects += 1;
+        let st = nvenc_alloc_with_os(
+            node,
+            &mut os,
+            &who,
+            [client, parent, objects],
+            class,
+            params,
+        );
+        (st, objects)
+    };
+    let (st, small) = alloc(&mut node, device, 0x3e, &mut nvenc_sysmem_params(0x2000));
+    assert_eq!(st, 0);
+    let (st, buffer) = alloc(&mut node, device, 0x3e, &mut nvenc_sysmem_params(0x3000));
+    assert_eq!(st, 0);
+    // NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS: offset, limit (its size here), hVASpace
+    let mut virt = [0u8; 24];
+    virt[8..16].copy_from_slice(&0x4000u64.to_le_bytes());
+    let (st, virtual_memory) = alloc(&mut node, device, 0x70, &mut virt);
+    assert_eq!(st, 0);
     for (h_mem, want) in [
         (0xbad, status::OBJECT_NOT_FOUND),
         (device, status::INVALID_OBJECT_HANDLE),
-        (memory, status::OK),
+        (small, status::INVALID_ARGUMENT),
+        (virtual_memory, status::GENERIC),
+        (buffer, status::OK),
     ] {
-        let (res, _) = alloc_for_client(
+        let (st, _) = alloc(
             &mut node,
-            &who,
-            client,
             subdevice,
             CLASS_NVENC_SW_SESSION,
-            &nvenc_alloc_params(0, 1920, 1080, 1, h_mem),
+            &mut nvenc_alloc_params(0, 1920, 1080, 1, h_mem),
         );
-        assert_eq!(res, want.0, "hMem {h_mem:#x}");
+        assert_eq!(st, want.0, "hMem {h_mem:#x}");
     }
     // only the session that was made counts, and it took the first session id
     let mut info = [0u8; 16];
@@ -36640,6 +36707,114 @@ fn nvenc_session_version_1_needs_a_memory_object() {
         &nvenc_alloc_params(0, 1920, 1080, 0, 0xbad),
     );
     assert_eq!(res, 0);
+}
+
+/// The 1 Hz pass (`_gpuNvEncSessionDataProcessing`, `nvencsession.c` A/B :400-438) reads a
+/// `_VER_1` session's stats buffer into the FPS and latency `0x2080016d` and `0x2080016e`
+/// report; freeing the buffer frees the session (`refAddDependant`, :121-123) and with the last
+/// session the callback.
+#[test]
+fn nvenc_version_1_sessions_report_their_stats_buffer() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let mut os = super::channel_tests::TestOs::default();
+    let (client, device, subdevice) = nvenc_client(&mut node, &who);
+    let (buffer, session) = (0xcafe_0201, 0xcafe_0202);
+    let st = nvenc_alloc_with_os(
+        &mut node,
+        &mut os,
+        &who,
+        [client, device, buffer],
+        0x3e,
+        &mut nvenc_sysmem_params(0x3000),
+    );
+    assert_eq!(st, 0);
+    assert!(!node.classes.nvenc_stats_pass(&mut os), "no callback yet");
+    let st = nvenc_alloc_with_os(
+        &mut node,
+        &mut os,
+        &who,
+        [client, subdevice, session],
+        CLASS_NVENC_SW_SESSION,
+        &mut nvenc_alloc_params(0, 1920, 1080, 1, buffer),
+    );
+    assert_eq!(st, 0);
+    assert!(node.classes.nvenc.pass_armed());
+    let Some(super::memory::Backing::System { pages, .. }) =
+        node.classes.memory.find(client, buffer).map(|m| m.backing)
+    else {
+        panic!("the stats buffer is system memory");
+    };
+    // 1080p30: frame f submitted at f * 33.3 ms, encoded 1 ms after, done 7.4 ms after
+    let mut ring = std::vec![0u8; super::nvenc_session::STATS_BUFFER_BYTES];
+    let encode = |ring: &mut Vec<u8>, frames: core::ops::RangeInclusive<u32>| {
+        for frame in frames {
+            let submit = 1_000_000_000 + u64::from(frame) * 33_333_333;
+            let at = (frame as usize - 1) % 256;
+            let r1 = at * 16;
+            ring[r1..r1 + 4].copy_from_slice(&frame.to_le_bytes());
+            ring[r1 + 8..r1 + 16].copy_from_slice(&submit.to_le_bytes());
+            let r2 = 256 * 16 + at * 32;
+            for (off, value) in [(0, submit + 1_000_000), (16, submit + 7_400_000)] {
+                ring[r2 + off..r2 + off + 4].copy_from_slice(&frame.to_le_bytes());
+                ring[r2 + off + 8..r2 + off + 16].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    };
+    encode(&mut ring, 1..=30);
+    os.stored.insert((pages, 0), ring.clone());
+    assert!(node.classes.nvenc_stats_pass(&mut os));
+    encode(&mut ring, 31..=60);
+    os.stored.insert((pages, 0), ring.clone());
+    assert!(node.classes.nvenc_stats_pass(&mut os));
+    assert_eq!(
+        nvenc_counts(&mut node, &who, client, subdevice),
+        (1, [1, 30, 7400])
+    );
+    let mut info = [0u8; 16];
+    info[0..4].copy_from_slice(&512u32.to_le_bytes());
+    info[8..16].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+    let mut table = std::vec![0u8; 512 * 32];
+    let st = nvenc_control(
+        &mut node,
+        &who,
+        [client, subdevice],
+        super::ctrl_ext3::CMD_GPU_016E,
+        &mut info,
+        &mut table,
+    );
+    assert_eq!((st, word(&table, 24), word(&table, 28)), (0, 30, 7400));
+
+    // freeing the stats buffer frees the session first
+    let call = Call {
+        caller: who,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    let mut free = [0u8; 0x10];
+    free[0..4].copy_from_slice(&client.to_le_bytes());
+    free[4..8].copy_from_slice(&device.to_le_bytes());
+    free[8..12].copy_from_slice(&buffer.to_le_bytes());
+    let mut writes = UserWrites::default();
+    let rc = node.execute_full(
+        &mut os,
+        &mut super::channel::NoEngine,
+        &call,
+        &mut free,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&free, 12)), (0, 0));
+    // destructed as a dependant: its handle stays assigned until it is freed itself
+    assert_eq!(
+        nvenc_counts(&mut node, &who, client, subdevice),
+        (0, [0, 0, 0])
+    );
+    assert!(!node.classes.nvenc.pass_armed());
+    assert!(!node.classes.nvenc_stats_pass(&mut os));
 }
 
 /// On a GA102 run by GSP-RM, `0x2080016e` and `0x2080016d` are CPU-RM's own and list the

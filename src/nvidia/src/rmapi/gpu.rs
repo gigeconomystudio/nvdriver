@@ -9570,6 +9570,57 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         )
     }
 
+    /// The identity of the memory object `(client, handle)` (`memory::Table::object_id`) while
+    /// any NVENC session lives, the only time one can depend on it.
+    fn nvenc_buffer_id(&self, client: u32, handle: u32) -> Option<u64> {
+        if self.nvenc.is_empty() {
+            return None;
+        }
+        self.memory.object_id(client, handle)
+    }
+
+    /// One run of the NVENC sessions' 1 Hz callbacks (`_gpuNvEncSessionDataProcessingCallback`
+    /// -> `_gpuNvEncSessionDataProcessingWorkItem` -> `_gpuNvEncSessionDataProcessing`,
+    /// `nvencsession.c` A/B :400-478; [`nvenc_session::Table::stats_pass`]). Each `_VER_1`
+    /// session's first `NVENC_SESSION_INFO_SIZE_V1` bytes of `hMem` are copied into one local
+    /// buffer, as `_gpuNvEncSessionProcessBuffer` copies them into its own (:276-286), through
+    /// the kernel mapping of the pages (`OsMemory::kernel_read`) rather than a mapping the session
+    /// keeps; a buffer in video memory, or one that is no longer the memory the session was made
+    /// with, is not read and keeps its statistics (stock divergence SD-281). Without the local
+    /// buffer the run changes nothing, as stock's does when its allocation fails (:276-281).
+    /// Returns whether a callback is still registered; the caller runs again a second later
+    /// while one is.
+    pub fn nvenc_stats_pass(&mut self, os: &mut dyn OsMemory) -> bool {
+        if !self.nvenc.pass_armed() {
+            return false;
+        }
+        let mut buffer = DynVec::<u8, A>::new();
+        if !buffer.reserve_total(nvenc_session::STATS_BUFFER_BYTES) {
+            return true;
+        }
+        while buffer.len() < nvenc_session::STATS_BUFFER_BYTES {
+            if !buffer.try_push(0) {
+                return true;
+            }
+        }
+        let memory = &self.memory;
+        self.nvenc
+            .stats_pass(&mut buffer, |client, h_mem, id, bytes| {
+                if memory.object_id(client, h_mem) != Some(id) {
+                    return false;
+                }
+                let Some(object) = memory.find(client, h_mem) else {
+                    return false;
+                };
+                let (Backing::System { pages, .. } | Backing::UserPages { pages, .. }) =
+                    object.backing
+                else {
+                    return false;
+                };
+                os.kernel_read(object.gpu, pages, 0, bytes) == status::OK
+            })
+    }
+
     /// Returns the number of `SEMSURF_STRIDE`-byte (32 B) slots in `rec`, matching
     /// `semsurfConstruct_IMPL` (`0x26a587` / `0x26a643`).
     pub fn semsurf_slot_count(&self, rec: &SemSurfEntry) -> Option<u64> {
@@ -14190,12 +14241,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         })
     }
 
-    /// `nvencsessionConstruct_IMPL` (`0xa0bc`, `nvencsession.c` A/B :39-185): a `_VER_1` session's
-    /// `hMem` must name a memory object of the client (`memGetByHandle`: `OBJECT_NOT_FOUND` for no
-    /// object, `INVALID_OBJECT_HANDLE` for one that is not memory), then the session joins its
-    /// GPU's list with the client's process id. Stock maps the first `NVENC_SESSION_INFO_SIZE_V1`
-    /// bytes of `hMem`, makes the session a dependant of it and starts a 1 Hz pass over it; nvdriver
-    /// does none of that yet (stock divergence SD-281).
+    /// `nvencsessionConstruct_IMPL` (`0xa0bc`, `nvencsession.c` A/B :39-185). A `_VER_1`
+    /// session's `hMem` must name a memory object of the client (`memGetByHandle`, :93-104:
+    /// `OBJECT_NOT_FOUND` for no object, `INVALID_OBJECT_HANDLE` for one that is not memory) that
+    /// `memdescMap` can map (:106-119): at least `NVENC_SESSION_INFO_SIZE_V1` bytes
+    /// (`INVALID_ARGUMENT`, `mem_desc.c` A :1816, B :1501), and system or video memory (any other
+    /// address space is `GENERIC`, A :1942-1945, B :1626-1629). The session then joins its GPU's
+    /// list with the client's process id and becomes a dependant of the memory
+    /// (`refAddDependant`, :121-123; [`Objects::depends_on`]). nvdriver reads the buffer on each
+    /// 1 Hz pass instead of mapping it here, and cannot read video memory there (stock divergence
+    /// SD-281).
     #[inline(never)]
     fn construct_nvenc_session(
         &mut self,
@@ -14204,18 +14259,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         scope: &Scope,
     ) -> NvStatus {
         let alloc = nvenc_session::AllocParams::parse(params);
-        if alloc.has_stats_buffer()
-            && self
+        let mut memory_id = 0;
+        if alloc.has_stats_buffer() {
+            let Some(memory) = self.classes.memory.find(object.client, alloc.h_mem) else {
+                return if self.classes.find(object.client, alloc.h_mem).is_some() {
+                    status::INVALID_OBJECT_HANDLE
+                } else {
+                    status::OBJECT_NOT_FOUND
+                };
+            };
+            if memory.size < nvenc_session::STATS_BUFFER_BYTES as u64 {
+                return status::INVALID_ARGUMENT;
+            }
+            if !matches!(
+                memory.backing,
+                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+            ) {
+                return status::GENERIC;
+            }
+            memory_id = self
                 .classes
                 .memory
-                .find(object.client, alloc.h_mem)
-                .is_none()
-        {
-            return if self.classes.find(object.client, alloc.h_mem).is_some() {
-                status::INVALID_OBJECT_HANDLE
-            } else {
-                status::OBJECT_NOT_FOUND
-            };
+                .object_id(object.client, alloc.h_mem)
+                .unwrap_or(0);
         }
         let gpu = self
             .classes
@@ -14225,7 +14291,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let st = self
             .classes
             .nvenc
-            .add(object.client, object.handle, gpu, pid, alloc);
+            .add(object.client, object.handle, gpu, pid, alloc, memory_id);
         if st != status::OK {
             return st;
         }
@@ -15488,6 +15554,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         {
             return true;
         }
+        if self
+            .classes
+            .nvenc_buffer_id(client, handle)
+            .is_some_and(|id| self.classes.nvenc.has_dependants(client, handle, id))
+        {
+            return true;
+        }
         self.classes.p2p_live > 0
             && self
                 .classes
@@ -15582,6 +15655,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return true;
                 }
             }
+        }
+        // A `_VER_1` NVENC session depends on its stats buffer (`nvencsession.c` A/B :121-123).
+        if self
+            .classes
+            .nvenc_buffer_id(client, object.handle)
+            .is_some_and(|id| {
+                self.classes
+                    .nvenc
+                    .depends_on(client, candidate.handle, object.handle, id)
+            })
+        {
+            return true;
         }
         // P2P depends on its registered memory objects.
         self.classes.p2p_live > 0

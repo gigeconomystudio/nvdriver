@@ -546,6 +546,36 @@ static void nv_rs_channel_sample_work_fn(struct work_struct *work)
     if (any)
         nv_rs_channel_sample_schedule();
 }
+
+/* NVENC session statistics: stock runs each GPU's NVENC callback once a second from its 1 Hz
+ * timer while a stats-buffer session registered it (nvencsession.c :172-181, :400-478); this
+ * work stands for that timer (nv_rs_nvenc_stats_pass, under the RM API lock like stock's work
+ * item) and stops when no callback is registered. Like the channel sample work it rests during
+ * a system suspend; cancelled at node exit. */
+extern bool nv_rs_nvenc_stats_pass(void *node);
+static atomic_t nv_rs_nvenc_stopping = ATOMIC_INIT(0);
+static void nv_rs_nvenc_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_nvenc_work, nv_rs_nvenc_work_fn);
+
+/* Rust side, nv_rs_rmapi_lock held; a pending run keeps its time. */
+void nv_rs_nvenc_schedule(void);
+void nv_rs_nvenc_schedule(void)
+{
+    if (!atomic_read(&nv_rs_nvenc_stopping))
+        queue_delayed_work(system_freezable_wq, &nv_rs_nvenc_work, HZ);
+}
+
+static void nv_rs_nvenc_work_fn(struct work_struct *work)
+{
+    bool again = false;
+
+    nv_rs_rmapi_lock_acquire();
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_nvenc_stopping))
+        again = nv_rs_nvenc_stats_pass(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (again)
+        nv_rs_nvenc_schedule();
+}
 #endif
 
 static int gpu_nice_auto = 1;
@@ -16368,6 +16398,8 @@ void nv_rs_rmapi_node_exit(void)
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
     cancel_delayed_work_sync(&nv_rs_channel_sample_work);
+    atomic_set(&nv_rs_nvenc_stopping, 1);
+    cancel_delayed_work_sync(&nv_rs_nvenc_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
 #ifndef NV_RS_PCI_TEST_EDU

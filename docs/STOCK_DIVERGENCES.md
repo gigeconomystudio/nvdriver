@@ -2535,30 +2535,58 @@ a new entry starts at SD-26.
   `stock divergence SD-253`.
 - **Status:** open.
 
-### SD-281: an NVENC session's stats buffer is not mapped, and no 1 Hz pass reads it
+### SD-281: an NVENC session's stats buffer is read on each pass, not mapped, and never from video memory
 
 - **Stock:** `nvencsessionConstruct_IMPL` (580.178.04 and 620.85.02 `nvencsession.c:93-135`) looks up a
   `NVA0BC_ALLOC_PARAMS_VER_1` session's `hMem`, maps its first `NVENC_SESSION_INFO_SIZE_V1` (0x3000) bytes into the
   kernel (`memdescMap`, whose failure fails the allocation) and makes the session a dependant of that memory, so freeing
-  the memory frees the session. The first such session of a GPU starts a 1 Hz callback (`:172-181`) that reads every
-  version-1 session's ring of 256 submit and encode timestamps (`_gpuNvEncSessionProcessBuffer`, `:250-398`) into the
-  session's average FPS and latency, which `0x2080016d` and `0x2080016e` report.
-- **nvdriver:** a version-1 session checks `hMem` like stock (`OBJECT_NOT_FOUND`, `INVALID_OBJECT_HANDLE`) and joins
-  the list, but nothing is mapped or read: its FPS and latency stay 0. A memory object smaller than 0x3000 bytes is
-  accepted. Freeing `hMem` leaves the session in the list until the session object or its client is freed. A version-0
-  session is complete: `NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}` sets its statistics as stock does. The
-  ring decoding is ported and tested (`nvenc_session::process_stats_buffer`, `Table::process_session_buffer`); only the
-  mapping and the timer are missing.
-- **Why:** the kernel mapping of a client's memory object and a 1 Hz callback that walks RM API objects under the RM
-  API lock need adapter work that this change does not take on.
+  the memory frees the session. `memdescMap` refuses a memory descriptor shorter than 0x3000 bytes (`INVALID_ARGUMENT`,
+  580.178.04 `mem_desc.c:1816`, 620.85.02 `:1501`), maps system memory through the OS and video memory through a BAR1
+  window, and answers `GENERIC` for any other address space (580.178.04 `:1942-1945`, 620.85.02 `:1626-1629`). The
+  mapping stays until the session is destructed. A version-1 session that is its GPU's only session registers a 1 Hz
+  callback on the GPU's timer (`osSchedule1HzCallback`, `:172-181`); a version-1 session whose destruction empties the
+  list removes it (`:239-245`). Each second the callback queues a work item that runs under the API and GPU locks
+  (`:440-478`) and decodes every version-1 session's ring of 256 submit and encode timestamps
+  (`_gpuNvEncSessionProcessBuffer`, `:250-398`, from a copy of the mapped bytes) into the session's average FPS and
+  latency, which `0x2080016d` and `0x2080016e` report.
+- **nvdriver:** the construction checks match stock: `hMem` lookup (`OBJECT_NOT_FOUND`, `INVALID_OBJECT_HANDLE`), the
+  size (`INVALID_ARGUMENT` below 0x3000 bytes, from the memory object's length) and the backing (`GENERIC` for a
+  virtual or register object). The session becomes a dependant of the very memory object it named, so freeing the
+  memory destructs the session first. The callback registration and removal follow stock's rules per GPU
+  (`nvenc_session::Table`). The kernel node runs one delayed work item (`nv_rs_nvenc_stats_pass`, `rmapi_node.c`)
+  under the RM API lock while any GPU's callback is registered: queued one second after the escape that registered it,
+  then one second after the end of each run, resting during a system suspend. Each run copies a version-1 session's
+  0x3000 bytes into a buffer allocated for the run, like stock's copy, through the pages' kernel mapping
+  (`OsMemory::kernel_read`, `nv_rs_rmapi_os_kernel_read`), and decodes them with the ported
+  `_gpuNvEncSessionProcessBuffer`. What remains different:
+  - No mapping is made at construction. The kernel mapping of the pages is made on the first read and kept with the
+    pages, so a mapping failure does not fail the allocation; the run skips the session instead, and its statistics
+    keep their last values. A read refused for another reason (a pending DMA unmap of the pages) is skipped the same
+    way, where stock always reads its mapping.
+  - A stats buffer in video memory is accepted, as stock maps it through BAR1, but nvdriver never reads it: such a
+    session reports FPS and latency 0.
+  - One work item serves all GPUs, and its period is one second plus the length of a run rather than the GPU timer's
+    1 Hz tick; the first run comes one second after the registering escape. The FPS is computed from the encoder's
+    timestamps, so the period changes which frames a run covers, not the rate it reports.
+  - A client's teardown removes its sessions in slot order; whether the last one removed is version 1, which decides
+    whether the callback is removed, follows that order rather than stock's free order.
+  - A session destructed because its memory was freed keeps its handle until it is freed itself, like nvdriver's other
+    dependants.
+- **Why:** the RM API keeps no kernel mapping per memory object for its lifetime; reading through the pages' existing
+  kernel mapping on each run avoids holding a second one, and nvdriver has no kernel BAR1 window for a client's video
+  memory. One delayed work item under the RM API lock is the pattern the node already uses for periodic work (RUSD
+  refresh, channel sampling).
 - **Stock's likely reason:** Guess: the encoder writes the timestamps itself, so a once a second pass is cheaper than a
-  control per frame.
+  control per frame; mapping at construction makes an unmappable buffer fail the allocation instead of every pass.
 - **Suspect it when:** `nvidia-smi encodersessions` or `nvidia-smi -q -d ENCODER_STATS` lists a session with an average
-  FPS and latency of 0 while it encodes; or a session stays listed after its process freed the stats memory but kept the
-  session object.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`construct_nvenc_session`, comment `stock divergence SD-281`),
-  `src/nvidia/src/rmapi/nvenc_session.rs`.
-- **Status:** open.
+  FPS and latency of 0 while it encodes (a stats buffer in video memory, or reads refused); or the averages stop
+  changing while the encode goes on (the work item stopped: check that `nv_rs_nvenc_stats_pass` keeps returning true).
+  The NVENC user-mode driver (libnvcuvid 580.178.04 and 620.85.02, static disassembly) allocates the buffer as
+  `NV01_MEMORY_SYSTEM` (0x3e), 0x3000 bytes, which nvdriver reads.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`construct_nvenc_session`, `GpuClasses::nvenc_stats_pass`, comments
+  `stock divergence SD-281`), `src/nvidia/src/rmapi/nvenc_session.rs`, `src/nvidia/kernel/rmapi_node.rs`
+  (`nv_rs_nvenc_stats_pass`), `kernel-open/nvidia/rmapi_node.c` (`nv_rs_nvenc_work`).
+- **Status:** open (narrowed: the stats-buffer pass runs; the differences above remain).
 
 ## Failed teardown
 

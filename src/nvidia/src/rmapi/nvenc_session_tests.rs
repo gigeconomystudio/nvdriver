@@ -22,7 +22,14 @@ fn alloc_params(codec: u32, h: u32, v: u32, version: u32, h_mem: u32) -> AllocPa
 fn table_with(sessions: &[(u32, u32, u32, u32)]) -> Table {
     let mut table: Table = Table::new();
     for &(client, handle, gpu, pid) in sessions {
-        let st = table.add(client, handle, gpu, pid, alloc_params(0, 1920, 1080, 0, 0));
+        let st = table.add(
+            client,
+            handle,
+            gpu,
+            pid,
+            alloc_params(0, 1920, 1080, 0, 0),
+            0,
+        );
         assert_eq!(st, status::OK);
     }
     table
@@ -111,7 +118,7 @@ fn sessions_get_increasing_ids_across_gpus_and_leave_on_free() {
     assert!(table.record(1, 0x10).is_none());
     // the counter is never reset, and a freed slot does not reorder the list
     assert_eq!(
-        table.add(3, 0x30, GPU, 300, alloc_params(1, 1280, 720, 0, 0)),
+        table.add(3, 0x30, GPU, 300, alloc_params(1, 1280, 720, 0, 0), 0),
         status::OK
     );
     assert_eq!(table.record(3, 0x30).unwrap().session_id, 4);
@@ -213,7 +220,7 @@ fn update_info_version_0_averages_like_stock() {
 fn update_info_refuses_more_than_60_and_keeps_version_1_statistics() {
     let mut table: Table = Table::new();
     assert_eq!(
-        table.add(1, 0x10, GPU, 1, alloc_params(0, 640, 480, 1, 0x99)),
+        table.add(1, 0x10, GPU, 1, alloc_params(0, 640, 480, 1, 0x99), 9),
         status::OK
     );
     let mut update = [0u8; 32];
@@ -308,7 +315,7 @@ fn session_info_copies_out_at_most_512_records() {
     let mut table: Table = Table::new();
     for handle in 0..513 {
         assert_eq!(
-            table.add(1, handle, GPU, 7, alloc_params(0, 1, 1, 0, 0)),
+            table.add(1, handle, GPU, 7, alloc_params(0, 1, 1, 0, 0), 0),
             status::OK
         );
     }
@@ -450,35 +457,147 @@ fn stats_buffer_pass_skips_inconsistent_entries() {
     assert_eq!((record, cursor), before);
 }
 
-#[test]
-fn version_1_sessions_are_the_stats_buffers_of_a_pass() {
-    let mut table: Table = Table::new();
-    assert_eq!(
-        table.add(1, 0x10, GPU, 1, alloc_params(0, 1920, 1080, 1, 0x50)),
-        status::OK
-    );
-    assert_eq!(
-        table.add(1, 0x11, GPU, 1, alloc_params(0, 1920, 1080, 0, 0x51)),
-        status::OK
-    );
-    let mut seen = Vec::new();
-    table.stats_buffers(GPU, |client, handle, h_mem| {
-        seen.push((client, handle, h_mem))
+/// One `stats_pass` over `table` that serves `buffer` for every read and records
+/// `(client, hMem, memory identity)` of each.
+fn pass_with(table: &mut Table, buffer: &[u8]) -> (bool, Vec<(u32, u32, u64)>) {
+    let mut reads = Vec::new();
+    let mut scratch = std::vec![0u8; STATS_BUFFER_BYTES];
+    let armed = table.stats_pass(&mut scratch, |client, h_mem, memory, out| {
+        reads.push((client, h_mem, memory));
+        out.copy_from_slice(buffer);
+        true
     });
-    assert_eq!(seen, [(1, 0x10, 0x50)]);
+    (armed, reads)
+}
+
+/// The 1 Hz callback of a GPU is registered by a `_VER_1` session that is the GPU's only one
+/// (`nvencsession.c` :172-181) and removed when a `_VER_1` session leaves the list empty
+/// (:239-245): a `_VER_1` session joining a `_VER_0` one registers nothing, and a list emptied
+/// by a `_VER_0` session keeps the callback.
+#[test]
+fn the_1hz_callback_follows_stocks_registration_rules() {
+    let v1 = alloc_params(0, 1920, 1080, 1, 0x50);
+    let v0 = alloc_params(0, 1920, 1080, 0, 0);
+    // a _VER_1 session alone registers; its free removes
+    let mut table: Table = Table::new();
+    assert!(!table.pass_armed());
+    assert_eq!(table.add(1, 0x10, GPU, 1, v1, 5), status::OK);
+    assert!(table.pass_armed());
+    table.remove(1, 0x10);
+    assert!(!table.pass_armed());
+    // after a _VER_0 session, a _VER_1 one registers nothing
+    assert_eq!(table.add(1, 0x11, GPU, 1, v0, 0), status::OK);
+    assert_eq!(table.add(1, 0x12, GPU, 1, v1, 5), status::OK);
+    assert!(!table.pass_armed());
+    table.remove_client(1);
+    // _VER_1 then _VER_0; the _VER_0 session freed last leaves the callback registered
+    assert_eq!(table.add(1, 0x13, GPU, 1, v1, 5), status::OK);
+    assert_eq!(table.add(1, 0x14, GPU, 1, v0, 0), status::OK);
+    table.remove(1, 0x13);
+    assert!(table.pass_armed());
+    table.remove(1, 0x14);
+    assert!(
+        table.pass_armed(),
+        "stock removes it only for a _VER_1 session"
+    );
+    // a GPU that leaves takes its callback along
+    table.remove_gpu(GPU, |_| false);
+    assert!(!table.pass_armed());
+    // client teardown removes the sessions one at a time
+    assert_eq!(table.add(2, 0x20, GPU, 2, v1, 6), status::OK);
+    assert_eq!(table.add(2, 0x21, OTHER_GPU, 2, v1, 7), status::OK);
+    assert!(table.pass_armed());
+    table.remove_client(2);
+    assert!(!table.pass_armed());
+}
+
+/// A pass reads every `_VER_1` session of each GPU whose callback runs, in list order, and leaves
+/// `_VER_0` sessions and GPUs without a callback alone; two passes a second apart give the
+/// second's FPS and latency.
+#[test]
+fn a_pass_reads_the_version_1_sessions_of_the_armed_gpus() {
+    let mut table: Table = Table::new();
+    let v1 = |h_mem| alloc_params(0, 1920, 1080, 1, h_mem);
+    assert_eq!(table.add(1, 0x10, GPU, 1, v1(0x50), 0x500), status::OK);
+    assert_eq!(
+        table.add(1, 0x11, GPU, 1, alloc_params(0, 1920, 1080, 0, 0x51), 0),
+        status::OK
+    );
+    assert_eq!(table.add(2, 0x20, GPU, 2, v1(0x60), 0x600), status::OK);
+    // OTHER_GPU's first session is _VER_0: its _VER_1 session registers no callback
+    assert_eq!(
+        table.add(3, 0x30, OTHER_GPU, 3, alloc_params(0, 1, 1, 0, 0), 0),
+        status::OK
+    );
+    assert_eq!(
+        table.add(3, 0x31, OTHER_GPU, 3, v1(0x70), 0x700),
+        status::OK
+    );
     let mut buffer = std::vec![0u8; STATS_BUFFER_BYTES];
     encode_frames(&mut buffer, 1..=30);
-    assert!(table.process_session_buffer(1, 0x10, &buffer));
+    let (armed, reads) = pass_with(&mut table, &buffer);
+    assert!(armed);
+    assert_eq!(reads, [(1, 0x50, 0x500), (2, 0x60, 0x600)]);
     encode_frames(&mut buffer, 31..=60);
-    assert!(table.process_session_buffer(1, 0x10, &buffer));
-    assert!(
-        !table.process_session_buffer(1, 0x11, &buffer),
-        "a version-0 session has none"
-    );
-    assert!(!table.process_session_buffer(1, 0x12, &buffer));
-    let record = table.record(1, 0x10).unwrap();
+    let _ = pass_with(&mut table, &buffer);
+    for handle in [0x10, 0x20] {
+        let record = table.record(handle >> 4, handle).unwrap();
+        assert_eq!(
+            (record.average_encode_fps, record.average_encode_latency),
+            (30, 7400),
+            "{handle:#x}"
+        );
+    }
+    for (client, handle) in [(1, 0x11), (3, 0x31)] {
+        let record = table.record(client, handle).unwrap();
+        assert_eq!(
+            (record.average_encode_fps, record.average_encode_latency),
+            (0, 0)
+        );
+    }
+    let mut stats = [0u8; SESSION_STATS_PARAMS_BYTES];
+    assert_eq!(table.encoder_stats(GPU, &mut stats), status::OK);
     assert_eq!(
-        (record.average_encode_fps, record.average_encode_latency),
-        (30, 7400)
+        [word(&stats, 0), word(&stats, 4), word(&stats, 8)],
+        [3, 20, 4933]
     );
+    // a failed read leaves the statistics
+    let mut scratch = std::vec![0u8; STATS_BUFFER_BYTES];
+    assert!(table.stats_pass(&mut scratch, |_, _, _, _| false));
+    assert_eq!(table.record(1, 0x10).unwrap().average_encode_fps, 30);
+    // without a registered callback a pass reads nothing
+    table.remove_gpu(GPU, |_| false);
+    let (armed, reads) = pass_with(&mut table, &buffer);
+    assert!(!armed);
+    assert!(reads.is_empty());
+}
+
+/// A `_VER_1` session depends on the very memory object it was made with (`refAddDependant`,
+/// :121-123): not on another handle, another client's object or a later object reusing the
+/// handle; a `_VER_0` session depends on nothing.
+#[test]
+fn a_version_1_session_depends_on_its_stats_buffer() {
+    let mut table: Table = Table::new();
+    assert_eq!(
+        table.add(1, 0x10, GPU, 1, alloc_params(0, 1, 1, 1, 0x50), 0x500),
+        status::OK
+    );
+    assert_eq!(
+        table.add(1, 0x11, GPU, 1, alloc_params(0, 1, 1, 0, 0x50), 0),
+        status::OK
+    );
+    assert!(table.has_dependants(1, 0x50, 0x500));
+    assert!(table.depends_on(1, 0x10, 0x50, 0x500));
+    assert!(!table.depends_on(1, 0x11, 0x50, 0x500), "_VER_0");
+    assert!(
+        !table.depends_on(1, 0x10, 0x50, 0x501),
+        "a later object on the handle"
+    );
+    assert!(!table.depends_on(2, 0x10, 0x50, 0x500), "another client");
+    assert!(!table.has_dependants(1, 0x51, 0x500));
+    table.remove(1, 0x10);
+    assert!(!table.has_dependants(1, 0x50, 0x500));
+    assert!(!table.is_empty());
+    table.remove(1, 0x11);
+    assert!(table.is_empty());
 }

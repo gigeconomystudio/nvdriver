@@ -16,11 +16,14 @@
 //! - `NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}` (`gpu/nvenc/nvencsessionctrl.c` A :32-189,
 //!   B :32-193; 620 only adds an assert to the vGPU RPC branch).
 //! - The 1 Hz stats-buffer pass of `NVA0BC_ALLOC_PARAMS_VER_1` sessions
-//!   (`_gpuNvEncSessionProcessBuffer`, `nvencsession.c` A/B :250-398): [`process_stats_buffer`].
-//!   nvdriver does not map the session's `hMem` or run the timer yet (stock divergence SD-281), so
-//!   those sessions keep FPS and latency 0.
+//!   (`_gpuNvEncSessionDataProcessingCallback` -> `_gpuNvEncSessionDataProcessing` ->
+//!   `_gpuNvEncSessionProcessBuffer`, `nvencsession.c` A/B :250-478): [`Table::stats_pass`] over
+//!   the GPUs whose callback runs ([`Table::pass_armed`]), [`process_stats_buffer`] per session.
+//!   The kernel node runs it once a second from a delayed work item while any GPU's callback runs
+//!   (`nv_rs_nvenc_stats_pass`); it reads `hMem` on each pass rather than through a mapping kept
+//!   for the session's life (stock divergence SD-281).
 
-use super::slab::{DefaultAlloc, RmAlloc, Slab};
+use super::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
 use super::status;
 use crate::le;
 use nv_rs_abi::NvStatus;
@@ -117,6 +120,10 @@ struct Session {
     version: u32,
     /// The stats buffer of a `_VER_1` session.
     h_mem: u32,
+    /// The identity of that memory object when the session was made (`memory::Table::object_id`):
+    /// the session is its dependant (`refAddDependant`), and a later object reusing the handle is
+    /// not its buffer.
+    memory: u64,
     record: Record,
     cursor: StatsCursor,
 }
@@ -127,6 +134,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `sessionCounter`: one counter for all GPUs, never reset.
     next_id: u32,
     next_seq: u64,
+    /// The GPUs whose 1 Hz callback is registered (`osSchedule1HzCallback`), in registration
+    /// order.
+    armed: DynVec<u32, A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -170,11 +180,17 @@ impl<A: RmAlloc> Table<A> {
             sessions: Slab::new(),
             next_id: 1,
             next_seq: 0,
+            armed: DynVec::new(),
         }
     }
 
     /// Appends the session `(client, handle)` of `gpu` (`listAppendNew` and the record fill,
-    /// :144-170). The caller has done the `hMem` lookup. `NO_MEMORY` when no slot is left.
+    /// :144-170). The caller has done the `hMem` lookup and passes the identity of that memory
+    /// object in `memory` (0 for a `_VER_0` session). `NO_MEMORY` when no slot is left.
+    ///
+    /// A `_VER_1` session that is now the GPU's only one registers the GPU's 1 Hz callback
+    /// (:172-181); one that joins other sessions does not, even when none of them is `_VER_1`.
+    /// Like stock, a failed registration does not fail the session.
     pub fn add(
         &mut self,
         client: u32,
@@ -182,6 +198,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         process_id: u32,
         params: AllocParams,
+        memory: u64,
     ) -> NvStatus {
         let session = Session {
             client,
@@ -190,6 +207,7 @@ impl<A: RmAlloc> Table<A> {
             seq: self.next_seq,
             version: params.version,
             h_mem: params.h_mem,
+            memory,
             record: Record {
                 process_id,
                 sub_process_id: 0,
@@ -207,7 +225,40 @@ impl<A: RmAlloc> Table<A> {
         }
         self.next_id = self.next_id.wrapping_add(1);
         self.next_seq += 1;
+        if params.has_stats_buffer() && self.count(gpu) == 1 && !self.is_armed(gpu) {
+            let _ = self.armed.try_push(gpu);
+        }
         status::OK
+    }
+
+    fn is_armed(&self, gpu: u32) -> bool {
+        self.armed.iter().any(|&armed| armed == gpu)
+    }
+
+    /// `osRemove1HzCallback` for `gpu`.
+    fn disarm(&mut self, gpu: u32) {
+        let Some(at) = self.armed.iter().position(|&armed| armed == gpu) else {
+            return;
+        };
+        let last = self.armed.len() - 1;
+        for i in at..last {
+            self.armed[i] = self.armed[i + 1];
+        }
+        let _ = self.armed.pop();
+        if self.armed.is_empty() {
+            self.armed.clear_and_free();
+        }
+    }
+
+    /// Whether any GPU's 1 Hz callback is registered: the kernel node keeps its pass running
+    /// while it is.
+    pub fn pass_armed(&self) -> bool {
+        !self.armed.is_empty()
+    }
+
+    /// Whether no session lives on any GPU.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.iter().flatten().next().is_none()
     }
 
     fn slot(&self, client: u32, handle: u32) -> Option<usize> {
@@ -221,16 +272,21 @@ impl<A: RmAlloc> Table<A> {
         self.sessions.as_mut_slice().get_mut(idx)?.as_mut()
     }
 
-    /// Drops every session `keep` refuses.
+    /// Drops every session `keep` refuses, one at a time as stock destructs them: a `_VER_1`
+    /// session that leaves its GPU's list empty removes the GPU's 1 Hz callback (:239-245).
     fn retain(&mut self, mut keep: impl FnMut(&Session) -> bool) {
         for idx in 0..self.sessions.len() {
-            if self.sessions.get(idx).is_some_and(|s| !keep(&s)) {
-                let _ = self.sessions.clear_slot(idx);
+            let Some(session) = self.sessions.get(idx).filter(|s| !keep(s)) else {
+                continue;
+            };
+            let _ = self.sessions.clear_slot(idx);
+            if session.version == ALLOC_PARAMS_VER_1 && self.count(session.gpu) == 0 {
+                self.disarm(session.gpu);
             }
         }
     }
 
-    /// `nvencsessionDestruct_IMPL`'s `listRemove` (:227-237).
+    /// `nvencsessionDestruct_IMPL`'s `listRemove` (:227-237) and callback removal (:239-245).
     pub fn remove(&mut self, client: u32, handle: u32) {
         self.retain(|s| s.client != client || s.handle != handle);
     }
@@ -240,9 +296,44 @@ impl<A: RmAlloc> Table<A> {
         self.retain(|s| s.client != client);
     }
 
-    /// The sessions of a GPU that left, except those of the clients `skip` names.
+    /// The sessions of a GPU that left, except those of the clients `skip` names. Its callback
+    /// goes with it once it has no session left.
     pub fn remove_gpu(&mut self, gpu: u32, mut skip: impl FnMut(u32) -> bool) {
         self.retain(|s| s.gpu != gpu || skip(s.client));
+        if self.count(gpu) == 0 {
+            self.disarm(gpu);
+        }
+    }
+
+    /// Whether the `_VER_1` session `candidate` of `client` has the memory object `(client,
+    /// memory)`, of identity `memory_id`, as its stats buffer: `refAddDependant` (:121-123), so
+    /// freeing the memory frees the session first.
+    pub fn depends_on(&self, client: u32, candidate: u32, memory: u32, memory_id: u64) -> bool {
+        self.buffer_users(client, memory, memory_id)
+            .any(|s| s.handle == candidate)
+    }
+
+    /// Whether some `_VER_1` session has `(client, memory)` of identity `memory_id` as its stats
+    /// buffer.
+    pub fn has_dependants(&self, client: u32, memory: u32, memory_id: u64) -> bool {
+        self.buffer_users(client, memory, memory_id)
+            .next()
+            .is_some()
+    }
+
+    /// The `_VER_1` sessions of `client` whose stats buffer is `memory` of identity `memory_id`.
+    fn buffer_users(
+        &self,
+        client: u32,
+        memory: u32,
+        memory_id: u64,
+    ) -> impl Iterator<Item = &Session> {
+        self.sessions.iter().flatten().filter(move |s| {
+            s.client == client
+                && s.version == ALLOC_PARAMS_VER_1
+                && s.h_mem == memory
+                && s.memory == memory_id
+        })
     }
 
     /// `listCount(&pGpu->nvencSessionList)`.
@@ -264,16 +355,11 @@ impl<A: RmAlloc> Table<A> {
     /// The sessions of `gpu` in allocation order, until `f` returns false.
     fn each_in_order(&self, gpu: u32, mut f: impl FnMut(&Session) -> bool) {
         let mut after: Option<u64> = None;
-        loop {
-            let next = self
-                .sessions
-                .iter()
-                .flatten()
-                .filter(|s| s.gpu == gpu && after.is_none_or(|a| s.seq > a))
-                .min_by_key(|s| s.seq);
-            let Some(session) = next else {
-                return;
-            };
+        while let Some(session) = self
+            .next_in_order(gpu, after)
+            .and_then(|idx| self.sessions.as_slice().get(idx))
+            .and_then(Option::as_ref)
+        {
             if !f(session) {
                 return;
             }
@@ -422,28 +508,50 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
-    /// Runs one stats-buffer pass of the `_VER_1` session `(client, handle)` over `buffer`, a
-    /// snapshot of its `hMem` ([`STATS_BUFFER_BYTES`]). False when there is no such session.
-    pub fn process_session_buffer(&mut self, client: u32, handle: u32, buffer: &[u8]) -> bool {
-        let Some(session) = self.session_mut(client, handle) else {
-            return false;
-        };
-        if session.version != ALLOC_PARAMS_VER_1 {
-            return false;
+    /// One run of the 1 Hz callbacks (`_gpuNvEncSessionDataProcessing`, :400-438): for every GPU
+    /// whose callback is registered, in registration order, every session of its list in list
+    /// order. A `_VER_1` session's stats buffer is copied into `buffer` ([`STATS_BUFFER_BYTES`])
+    /// by `read(client, hMem, memory identity, buffer)` and, when the copy succeeded, decoded into
+    /// its statistics ([`process_stats_buffer`]); a `_VER_0` session has no buffer and is left
+    /// alone (`pSessionStatsBuffer == NULL`, :268-273). Returns [`Self::pass_armed`].
+    pub fn stats_pass(
+        &mut self,
+        buffer: &mut [u8],
+        mut read: impl FnMut(u32, u32, u64, &mut [u8]) -> bool,
+    ) -> bool {
+        for at in 0..self.armed.len() {
+            let gpu = self.armed[at];
+            let mut after: Option<u64> = None;
+            while let Some(idx) = self.next_in_order(gpu, after) {
+                let Some(session) = self
+                    .sessions
+                    .as_mut_slice()
+                    .get_mut(idx)
+                    .and_then(Option::as_mut)
+                else {
+                    break;
+                };
+                after = Some(session.seq);
+                if session.version == ALLOC_PARAMS_VER_1
+                    && read(session.client, session.h_mem, session.memory, buffer)
+                {
+                    process_stats_buffer(&mut session.record, &mut session.cursor, buffer);
+                }
+            }
         }
-        process_stats_buffer(&mut session.record, &mut session.cursor, buffer);
-        true
+        self.pass_armed()
     }
 
-    /// `(client, handle, hMem)` of the `_VER_1` sessions of `gpu`, in list order: the buffers a
-    /// 1 Hz pass would read.
-    pub fn stats_buffers(&self, gpu: u32, mut f: impl FnMut(u32, u32, u32)) {
-        self.each_in_order(gpu, |s| {
-            if s.version == ALLOC_PARAMS_VER_1 {
-                f(s.client, s.handle, s.h_mem);
-            }
-            true
-        });
+    /// The slot of the session of `gpu` that follows the one of append order `after` (the first
+    /// with `None`).
+    fn next_in_order(&self, gpu: u32, after: Option<u64>) -> Option<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| s.as_ref().map(|s| (idx, s)))
+            .filter(|(_, s)| s.gpu == gpu && after.is_none_or(|a| s.seq > a))
+            .min_by_key(|(_, s)| s.seq)
+            .map(|(idx, _)| idx)
     }
 }
 

@@ -12320,6 +12320,57 @@ fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
     assert_eq!(free(PROGRAM, other, other), 0);
 }
 
+/// The NVENC stats work: every escape while a GPU's NVENC 1 Hz callback is registered asks for
+/// it (`nv_rs_nvenc_schedule`, which keeps a pending run's time), and `nv_rs_nvenc_stats_pass`
+/// asks to run again exactly while one is.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn nvenc_stats_work_runs_while_a_callback_is_registered() {
+    use nv_rs_core::rmapi::{escape, nvenc_session::AllocParams};
+
+    unsafe extern "C" {
+        fn nv_rs_test_nvenc_schedules() -> u32;
+    }
+    const PROGRAM: u64 = 0xdead_0aac;
+    const SUB: u32 = 0x2080_0aac;
+
+    let _engines = lock_test_engine_pool();
+    let test = test_rmapi_node();
+    let gpu = add_test_gpu(test.node, 0x5d, 0x1db5, 0x1400_00a1);
+    // SAFETY: the test owns the node, and no other reference into it lives here.
+    let client = unsafe { test_client(test.node, 0, PROGRAM, 0, SUB) };
+    let schedules = || unsafe { nv_rs_test_nvenc_schedules() };
+    let poke = || {
+        let mut free = test_block(16, &[(0, client), (8, 0x0bad_0bad)]);
+        // SAFETY: as above; the reference ends with the call.
+        unsafe { test_execute(test.node, PROGRAM, escape::RM_FREE, &mut free, &mut []) };
+    };
+    // SAFETY: as above; each reference ends with the call.
+    let pass = || unsafe { nv_rs_nvenc_stats_pass(test.node) };
+    let nvenc = || unsafe { &mut (*test.node).classes.nvenc };
+
+    assert!(!unsafe { nv_rs_nvenc_stats_pass(ptr::null_mut()) });
+    let before = schedules();
+    poke();
+    assert_eq!(schedules(), before, "no session, no work");
+    assert!(!pass());
+
+    // NVA0BC_ALLOC_PARAMETERS: codecType, hResolution, vResolution, version 1, hMem
+    let mut params = [0u8; 20];
+    for (at, value) in [(4, 1920), (8, 1080), (12, 1), (16, 0x0bad_0001)] {
+        nv_rs_core::le::idx::put_u32(&mut params, at, value);
+    }
+    assert_eq!(nvenc().add(client, 0x0aac_0001, gpu, 0, AllocParams::parse(&params), 7).0, 0);
+    poke();
+    assert_eq!(schedules(), before + 1);
+    // its stats buffer is not a memory object of the node: nothing is read, the work goes on
+    assert!(pass());
+    nvenc().remove(client, 0x0aac_0001);
+    assert!(!pass());
+    poke();
+    assert_eq!(schedules(), before + 1);
+}
+
 /// [`with_unlocked_scrub_wait`], most of it through whole RM_ALLOC and RM_FREE calls of two programs on a GPU with one
 /// free frame of video memory and a real scrub ring.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -15555,6 +15606,9 @@ unsafe extern "C" {
     fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
     fn nv_rs_uvm_trylock() -> bool;
     fn nv_rs_uvm_unlock();
+    /// Queues the NVENC stats work a second from now unless it is pending
+    /// (`rmapi_node.c`); the caller holds `nv_rs_rmapi_lock`.
+    fn nv_rs_nvenc_schedule();
 }
 
 /// After [`crate::ga10x::nv_rs_sample_channels`]: starts channels that did not start after a move, and gives programs in
@@ -16154,6 +16208,12 @@ unsafe fn execute(
             );
             // RUSD's CPU-RM sections as the escape left the memory
             crate::gsp_route::rusd_mem_refresh(&mut *node);
+        }
+        // a GPU's NVENC 1 Hz callback registered by this escape (or before it) runs from the
+        // node's NVENC work; a pending run keeps its time
+        #[cfg(not(nv_rs_edu_guest))]
+        if (&*node).classes.nvenc.pass_armed() {
+            nv_rs_nvenc_schedule();
         }
         #[cfg(not(nv_rs_edu_guest))]
         if value == 0 {
@@ -17739,6 +17799,24 @@ pub unsafe extern "C" fn nv_rs_rusd_refresh(node: *mut Node) -> u32 {
             return 0;
         }
         crate::gsp_route::rusd_refresh(&mut *node)
+    }
+}
+
+/// One run of the NVENC sessions' 1 Hz callbacks (`GpuClasses::nvenc_stats_pass`, stock
+/// `_gpuNvEncSessionDataProcessingWorkItem`, which runs with the API lock as this does); true
+/// while a GPU's callback is still registered, so the work runs again a second later.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvenc_stats_pass(node: *mut Node) -> bool {
+    // SAFETY: the caller holds the node lock, so no other reference into the node is live.
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        (&mut *node).classes.nvenc_stats_pass(&mut KernelOs)
     }
 }
 
