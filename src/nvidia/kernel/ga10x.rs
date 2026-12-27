@@ -2650,6 +2650,24 @@ impl Ga10xGpu {
         irq
     }
 
+    /// Runs `f`, a bring-up step that can do without GSP-RM's answers, with the requests it sends marked optional
+    /// (`Ga10xGsp::set_optional_rpcs`): one GSP-RM leaves unanswered is logged but takes no slot of the three unanswered
+    /// requests that give it up (`rpc_timed_out`), so the step cannot cost a later required request its place. `None`
+    /// without a transport.
+    fn optional_rpcs<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.gsp.is_null() {
+            return None;
+        }
+        // SAFETY: as in `transport_running`: a non-null `self.gsp` is this GPU's `Ga10xGsp`; one field is written
+        unsafe { (*self.gsp).set_optional_rpcs(true) };
+        let r = f(self);
+        if !self.gsp.is_null() {
+            // SAFETY: as above
+            unsafe { (*self.gsp).set_optional_rpcs(false) };
+        }
+        Some(r)
+    }
+
     /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
     /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
     /// of bring-up. Teardown reads `running` itself.
@@ -5098,9 +5116,9 @@ impl Ga10xGpu {
     /// firmware, stock divergence SD-3353; R620's 5 bytes on a GMCAPI 620 or later). As in stock, the fuse flag is
     /// cleared first, a zero-FB GPU does not ask, and a failure keeps the earlier values (`NV_ASSERT_OR_RETURN_VOID`),
     /// which are the zeroed GPU's at the first bring-up. GSP-RM 615 is not asked: its 4-byte layout is not known, so its
-    /// GPUs keep the zeroed values. Nor is a GSP-RM that has left so many requests unanswered that one more would give it
-    /// up (`Ga10xGsp::optional_rpc_allowed`): the statuses only decide P2P caps, which must not cost the GPU its
-    /// bring-up (`boot_transport_check`), so they keep the earlier values as after a failure.
+    /// GPUs keep the zeroed values. The statuses only decide P2P caps, so the request is optional ([`Self::optional_rpcs`]):
+    /// unanswered, it takes no slot of the three that give GSP-RM up, and it is not sent once GSP-RM has left a request
+    /// unanswered this boot; the statuses then keep their earlier values, as after a failure.
     ///
     /// [`PcieP2pLayout`]: nv_rs_core::rmapi::client::PcieP2pLayout
     #[inline(never)]
@@ -5119,11 +5137,12 @@ impl Ga10xGpu {
             PcieP2pLayout::R580
         };
         // SAFETY: as in `transport_running`: a non-null `self.gsp` is this GPU's `Ga10xGsp`; one field is read
-        if self.gsp.is_null() || !unsafe { (*self.gsp).optional_rpc_allowed() } {
+        let timeouts = if self.gsp.is_null() { u8::MAX } else { unsafe { (*self.gsp).rpc_timeouts() } };
+        if timeouts != 0 {
             ga10x_gsp::note(
                 self.pci,
-                b"PCIe P2P caps: not asked, one more unanswered request would give GSP-RM up\0",
-                0,
+                b"PCIe P2P caps: not asked, GSP-RM already left requests unanswered this boot (count)\0",
+                u64::from(timeouts),
                 0,
                 0,
                 0,
@@ -5132,7 +5151,11 @@ impl Ga10xGpu {
         }
         let mut p = PcieP2pCaps::request(layout);
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-        let rc = self.rm_control_with_copyback(c, s, PcieP2pCaps::CMD, &mut p[..layout.bytes()]);
+        let Some(rc) =
+            self.optional_rpcs(|g| g.rm_control_with_copyback(c, s, PcieP2pCaps::CMD, &mut p[..layout.bytes()]))
+        else {
+            return;
+        };
         let answered = match rc {
             Ok((0, true)) => PcieP2pCaps::from_reply(layout, &p),
             _ => None,
@@ -8230,8 +8253,8 @@ mod tests {
 
     /// Bring-up asks the 580 firmware for the GPU's PCIe P2P statuses once, with R580's 3 bytes and the switch flag a
     /// one-GPU mask has (`[1, 0, 0]`), and keeps what GSP-RM answers; a refusal or a reply without the parameters keeps
-    /// the zeroed values, and the fuse flag is cleared first. GSP-RM 615 is not asked, nor a GSP-RM that has left two
-    /// requests unanswered: a third would give it up and fail the bring-up. (The R620 request of a GMCAPI 620 or later
+    /// the zeroed values, and the fuse flag is cleared first. GSP-RM 615 is not asked, nor a GSP-RM that has left a
+    /// request unanswered this boot; the request is sent as optional and the mark is cleared after it. (The R620 request of a GMCAPI 620 or later
     /// is checked in `PcieP2pCaps`'s own tests; this transport answers R580 framing only.)
     #[test]
     fn bring_up_asks_gsp_rm_for_the_pcie_p2p_statuses() {
@@ -8258,7 +8281,7 @@ mod tests {
             (None, 0, Some(reply(3, refused)), &[1, 0, 0], none),
             (None, 0, Some(reply(0, 0)), &[1, 0, 0], none),
             (Some(615), 0, None, &[], none),
-            (None, 1, Some(reply(3, 0)), &[1, 0, 0], geforce),
+            (None, 1, None, &[], none),
             (None, 2, None, &[], none),
         ];
         for (gmc, timeouts, answer, request, expected) in cases {
@@ -8267,7 +8290,7 @@ mod tests {
             nv_rs_core::profile::select(gmc.map(|major| release(major).expect("compiled-in release")));
             crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                 gsp.gmc = gmc.is_some();
-                gsp.set_test_rpc_timeouts(timeouts);
+                gsp.set_rpc_timeouts_for_test(timeouts);
                 let caps = with_test_control_gpu(0x0007_0ab8, gsp, || {
                     let g = get(0x0007_0ab8).unwrap();
                     g.pcie_p2p.fuse_disabled = true;
@@ -8276,6 +8299,7 @@ mod tests {
                 });
                 let what = (gmc, timeouts, answer.as_ref().map(|r| r.len()));
                 assert_eq!(caps, expected, "{what:?}");
+                assert!(!gsp.optional_rpcs(), "the optional mark is cleared after the request: {what:?}");
                 if request.is_empty() {
                     assert_eq!(gsp.test_cmdq_writes(), 0, "not asked: {what:?}");
                     return;
