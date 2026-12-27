@@ -9713,7 +9713,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// buffer, as `_gpuNvEncSessionProcessBuffer` copies them into its own (:276-286), through
     /// the kernel mapping of the pages (`OsMemory::kernel_read`) rather than a mapping the session
     /// keeps; a buffer in video memory, or one that is no longer the memory the session was made
-    /// with, is not read and keeps its statistics (stock divergence SD-287). Without the local
+    /// with, is not read and keeps its statistics (stock divergence SD-3107). Without the local
     /// buffer the run changes nothing, as stock's does when its allocation fails (:276-281).
     /// Returns whether a callback is still registered; the caller runs again a second later
     /// while one is.
@@ -14382,7 +14382,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// list with the client's process id and becomes a dependant of the memory
     /// (`refAddDependant`, :121-123; [`Objects::depends_on`]). nvdriver reads the buffer on each
     /// 1 Hz pass instead of mapping it here, and cannot read video memory there (stock divergence
-    /// SD-287).
+    /// SD-3107).
     #[inline(never)]
     fn construct_nvenc_session(
         &mut self,
