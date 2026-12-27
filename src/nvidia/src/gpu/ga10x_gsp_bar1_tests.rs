@@ -861,6 +861,10 @@ fn bar1_roundtrip_probe_passing_trace_clears_phys4_before_flush_and_zeroes_both_
             ProbeOp::Bar0Read32(PROBE_PHYS),
             ProbeOp::FlushFb,
             ProbeOp::Bar1Read32(0),
+            ProbeOp::Bar0Write32(PROBE_PHYS, super::BAR1_PROBE_RECHECK),
+            ProbeOp::Bar0Read32(PROBE_PHYS),
+            ProbeOp::FlushFb,
+            ProbeOp::Bar1Read32(0),
             ProbeOp::Bar1Write32(4, PROBE_BAR1_PATTERN),
             ProbeOp::Bar1Read32(4),
             ProbeOp::Bar1Unmap,
@@ -932,6 +936,10 @@ fn bar1_roundtrip_probe_write32_failure_with_stale_phys4_aborts_unmaps_and_zeroe
                 ProbeOp::Bar0Read32(PROBE_PHYS),
                 ProbeOp::FlushFb,
                 ProbeOp::Bar1Read32(0),
+                ProbeOp::Bar0Write32(PROBE_PHYS, super::BAR1_PROBE_RECHECK),
+                ProbeOp::Bar0Read32(PROBE_PHYS),
+                ProbeOp::FlushFb,
+                ProbeOp::Bar1Read32(0),
                 ProbeOp::Bar1Write32(4, PROBE_BAR1_PATTERN),
                 ProbeOp::Bar1Unmap,
                 ProbeOp::Bar0Write32(PROBE_PHYS, 0),
@@ -980,6 +988,10 @@ fn bar1_roundtrip_probe_bar1_read_failures_abort_unmap_zero_and_skip_verify_read
             ProbeOp::Bar1Map(PROBE_VA, 0x1000),
             ProbeOp::Bar0Write32(PROBE_PHYS, PROBE_BAR0_PATTERN),
             ProbeOp::Bar0Write32(PROBE_PHYS + 4, 0),
+            ProbeOp::Bar0Read32(PROBE_PHYS),
+            ProbeOp::FlushFb,
+            ProbeOp::Bar1Read32(0),
+            ProbeOp::Bar0Write32(PROBE_PHYS, super::BAR1_PROBE_RECHECK),
             ProbeOp::Bar0Read32(PROBE_PHYS),
             ProbeOp::FlushFb,
             ProbeOp::Bar1Read32(0),
@@ -1078,6 +1090,87 @@ fn bar1_roundtrip_probe_does_not_write_through_a_window_that_maps_elsewhere() {
         ]
     );
     assert!(!io
+        .trace
+        .iter()
+        .any(|op| matches!(op, ProbeOp::Bar1Write32(..))));
+}
+
+#[test]
+fn bar1_roundtrip_probe_does_not_write_through_a_window_elsewhere_that_already_held_the_first_word()
+{
+    // a page BAR1 maps somewhere else that holds the first word (a probe cut short): it does not change when the word
+    // is changed through BAR0, so nothing is written through BAR1 and the probe fails
+    let mut io = RoundtripMock::new(0, 0x7777_7777);
+    io.bar1_elsewhere = Some(PROBE_BAR0_PATTERN);
+    let words = bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA);
+    assert_eq!(words, Ok((PROBE_BAR0_PATTERN, 0)));
+    assert!(!super::bar1_probe_words_ok(words.unwrap()));
+    assert_eq!((io.word0, io.word1), (0, 0));
+    assert_eq!(
+        io.trace,
+        [
+            ProbeOp::Bar1Map(PROBE_VA, 0x1000),
+            ProbeOp::Bar0Write32(PROBE_PHYS, PROBE_BAR0_PATTERN),
+            ProbeOp::Bar0Write32(PROBE_PHYS + 4, 0),
+            ProbeOp::Bar0Read32(PROBE_PHYS),
+            ProbeOp::FlushFb,
+            ProbeOp::Bar1Read32(0),
+            ProbeOp::Bar0Write32(PROBE_PHYS, super::BAR1_PROBE_RECHECK),
+            ProbeOp::Bar0Read32(PROBE_PHYS),
+            ProbeOp::FlushFb,
+            ProbeOp::Bar1Read32(0),
+            ProbeOp::Bar1Unmap,
+            ProbeOp::Bar0Write32(PROBE_PHYS, 0),
+            ProbeOp::Bar0Write32(PROBE_PHYS + 4, 0),
+        ]
+    );
+}
+
+#[test]
+fn bar1_roundtrip_probe_recheck_flush_failure_unmaps_and_zeroes_without_writing_through_bar1() {
+    struct SecondFlushFails(RoundtripMock, u32);
+    impl Bar1RoundtripIo for SecondFlushFails {
+        fn bar1_map(&mut self, va: u64, bytes: u64) -> i32 {
+            self.0.bar1_map(va, bytes)
+        }
+        fn bar1_unmap(&mut self) {
+            self.0.bar1_unmap()
+        }
+        fn bar1_read32(&mut self, offset: u64, value: &mut u32) -> i32 {
+            self.0.bar1_read32(offset, value)
+        }
+        fn bar1_write32(&mut self, offset: u64, value: u32) -> i32 {
+            self.0.bar1_write32(offset, value)
+        }
+        fn bar0_read32(&mut self, phys: u64) -> u32 {
+            self.0.bar0_read32(phys)
+        }
+        fn bar0_write32(&mut self, phys: u64, value: u32) {
+            self.0.bar0_write32(phys, value)
+        }
+        fn flush_fb(&mut self) -> Result<(), i32> {
+            self.1 += 1;
+            let _ = self.0.flush_fb();
+            if self.1 == 2 {
+                Err(-110)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let mut io = SecondFlushFails(RoundtripMock::new(0, 0), 0);
+    assert_eq!(
+        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA),
+        Err(-110)
+    );
+    assert_eq!((io.0.word0, io.0.word1), (0, 0));
+    assert_eq!(
+        io.0.trace.last(),
+        Some(&ProbeOp::Bar0Write32(PROBE_PHYS + 4, 0))
+    );
+    assert!(io.0.trace.contains(&ProbeOp::Bar1Unmap));
+    assert!(!io
+        .0
         .trace
         .iter()
         .any(|op| matches!(op, ProbeOp::Bar1Write32(..))));
