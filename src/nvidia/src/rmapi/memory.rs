@@ -3433,6 +3433,30 @@ pub trait OsMemory {
     }
     /// Kernel-mode `NvRmUnmapMemory` (`NVOS34`) for IO mappings (`ioremap`/`ioremap_wc`).
     fn kernel_unmap_io(&mut self, _address: u64) {}
+    /// Hardware: copies `bytes.len()` bytes from a kernel IO mapping ([`Self::kernel_map_video`]) at `address`
+    /// (`memcpy_fromio`), or answers `NOT_SUPPORTED` if unavailable.
+    fn kernel_copy_from_io(&mut self, _address: u64, _bytes: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    /// Copies `bytes.len()` bytes of video memory at `offset` into `bytes` through a read-only kernel BAR1 mapping
+    /// made for the copy and released after it in [`release_video_mapping`]'s order: the IO mapping first, then any
+    /// dynamic BAR1 window. Stock reads a video-memory buffer through the BAR1 mapping its `memdescMap` keeps.
+    fn kernel_read_video(&mut self, gpu: u32, offset: u64, bytes: &mut [u8]) -> NvStatus {
+        if bytes.is_empty() {
+            return status::OK;
+        }
+        let (address, cookie, _) =
+            match self.kernel_map_video_with_cookie(gpu, offset, bytes.len() as u64, true) {
+                Ok(mapped) => mapped,
+                Err(st) => return st,
+            };
+        let st = self.kernel_copy_from_io(address, bytes);
+        self.kernel_unmap_io(address);
+        if cookie != 0 {
+            self.unmap_video_cookie(gpu, address, cookie);
+        }
+        st
+    }
     /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
     /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {

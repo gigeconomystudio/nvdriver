@@ -122,6 +122,7 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_unmap_video(address: u64);
+    fn nv_rs_rmapi_os_kernel_copy_from_io(address: u64, bytes: *mut u8, length: usize) -> u32;
     fn nv_rs_rmapi_os_kernel_video_phys(
         gpu_id: u32,
         offset: u64,
@@ -1159,6 +1160,11 @@ impl OsMemory for KernelOs {
     }
     fn kernel_unmap_io(&mut self, address: u64) {
         unsafe { nv_rs_rmapi_os_kernel_unmap_io(address) }
+    }
+    fn kernel_copy_from_io(&mut self, address: u64, bytes: &mut [u8]) -> NvStatus {
+        // SAFETY: `address` is a live kernel IO mapping of at least `bytes.len()` bytes
+        // (`kernel_map_video_with_cookie`), and `bytes` is a live, writable buffer of that length.
+        NvStatus(unsafe { nv_rs_rmapi_os_kernel_copy_from_io(address, bytes.as_mut_ptr(), bytes.len()) })
     }
     fn cancel_kernel_event(&mut self, gpu: u32, client: u32, handle: u32) {
         #[cfg(not(nv_rs_edu_guest))]

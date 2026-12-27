@@ -37503,6 +37503,80 @@ fn nvenc_version_1_sessions_report_their_stats_buffer() {
     assert!(!node.classes.nvenc_stats_pass(&mut os));
 }
 
+/// A `_VER_1` session's stats buffer in video memory is read through a kernel BAR1 mapping, as
+/// stock reads the one its `memdescMap` makes through BAR1: the pass maps it, copies it, and
+/// releases the mapping and then its BAR1 window, and the session reports what it holds.
+#[test]
+fn nvenc_version_1_sessions_read_a_stats_buffer_in_video_memory() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let mut os = super::channel_tests::TestOs::default();
+    let (client, device, subdevice) = nvenc_client(&mut node, &who);
+    let (buffer, session) = (0xcafe_0401, 0xcafe_0402);
+    let st = nvenc_alloc_with_os(
+        &mut node,
+        &mut os,
+        &who,
+        [client, device, buffer],
+        0x3e,
+        &mut nvenc_sysmem_params(0x3000),
+    );
+    assert_eq!(st, 0);
+    // the test node has no video memory to allocate from: the buffer's record is made to hold
+    // 0x3000 contiguous bytes of it before the session names it
+    let mut object = node.classes.memory.remove(client, buffer).unwrap();
+    object.backing = super::memory::Backing::Video {
+        offset: 0x20_0000,
+        bytes: 0x3000,
+        page: 0x1000,
+        pte_kind: 0,
+        scatter_id: 0,
+    };
+    node.classes.memory.insert(object).unwrap();
+    let (phys, avail) = node.classes.memory.video_phys_at(&object, 0).unwrap();
+    assert_eq!((phys, avail), (0x20_0000, 0x3000));
+    let st = nvenc_alloc_with_os(
+        &mut node,
+        &mut os,
+        &who,
+        [client, subdevice, session],
+        CLASS_NVENC_SW_SESSION,
+        &mut nvenc_alloc_params(0, 1920, 1080, 1, buffer),
+    );
+    assert_eq!(st, 0);
+    // 1080p30: frame f submitted at f * 33.3 ms, encoded 1 ms after, done 7.4 ms after
+    let mut ring = std::vec![0u8; super::nvenc_session::STATS_BUFFER_BYTES];
+    let encode = |ring: &mut Vec<u8>, frames: core::ops::RangeInclusive<u32>| {
+        for frame in frames {
+            let submit = 1_000_000_000 + u64::from(frame) * 33_333_333;
+            let at = (frame as usize - 1) % 256;
+            let r1 = at * 16;
+            ring[r1..r1 + 4].copy_from_slice(&frame.to_le_bytes());
+            ring[r1 + 8..r1 + 16].copy_from_slice(&submit.to_le_bytes());
+            let r2 = 256 * 16 + at * 32;
+            for (off, value) in [(0, submit + 1_000_000), (16, submit + 7_400_000)] {
+                ring[r2 + off..r2 + off + 4].copy_from_slice(&frame.to_le_bytes());
+                ring[r2 + off + 8..r2 + off + 16].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    };
+    encode(&mut ring, 1..=30);
+    os.vram.insert(phys, ring.clone());
+    assert!(node.classes.nvenc_stats_pass(&mut os));
+    encode(&mut ring, 31..=60);
+    os.vram.insert(phys, ring.clone());
+    assert!(node.classes.nvenc_stats_pass(&mut os));
+    assert_eq!(
+        nvenc_counts(&mut node, &who, client, subdevice),
+        (1, [1, 30, 7400])
+    );
+    // every mapping went, IO mapping first, then its BAR1 window (`TestOs` checks the order)
+    assert!(os.io_maps.is_empty());
+    assert_eq!(os.cookies_released.len(), 2);
+}
+
 /// Freeing a client destructs its sessions in stock's free order, not in allocation order
 /// (`clientUpdatePendingFreeList`, `rs_server.c` :961-1013: depth first over each parent's
 /// children by handle, each prepended to the list), and the last session destructed decides the

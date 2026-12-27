@@ -2851,7 +2851,7 @@ Existing entries keep their original numbers.
   `stock divergence SD-253`.
 - **Status:** open.
 
-### SD-3107: an NVENC session's stats buffer is read on each pass, not mapped, and never from video memory
+### SD-3107: an NVENC session's stats buffer is read on each pass, not through a mapping kept for the session
 
 - **Stock:** `nvencsessionConstruct_IMPL` (580.178.04 and 620.85.02 `nvencsession.c:93-135`) looks up a
   `NVA0BC_ALLOC_PARAMS_VER_1` session's `hMem`, maps its first `NVENC_SESSION_INFO_SIZE_V1` (0x3000) bytes into the
@@ -2874,28 +2874,29 @@ Existing entries keep their original numbers.
   stock. The kernel node runs one delayed work item (`nv_rs_nvenc_stats_pass`, `rmapi_node.c`)
   under the RM API lock while any GPU's callback is registered: queued one second after the escape that registered it,
   then one second after the end of each run, resting during a system suspend. Each run copies a version-1 session's
-  0x3000 bytes into a buffer allocated for the run, like stock's copy, through the pages' kernel mapping
-  (`OsMemory::kernel_read`, `nv_rs_rmapi_os_kernel_read`), and decodes them with the ported
-  `_gpuNvEncSessionProcessBuffer`. What remains different:
-  - No mapping is made at construction. The kernel mapping of the pages is made on the first read and kept with the
-    pages, so a mapping failure does not fail the allocation; the run skips the session instead, and its statistics
-    keep their last values. A read refused for another reason (a pending DMA unmap of the pages) is skipped the same
-    way, where stock always reads its mapping.
-  - A stats buffer in video memory is accepted, as stock maps it through BAR1, but nvdriver never reads it: such a
-    session reports FPS and latency 0.
+  0x3000 bytes into a buffer allocated for the run, like stock's copy, and decodes them with the ported
+  `_gpuNvEncSessionProcessBuffer`. System memory is read through the pages' kernel mapping (`OsMemory::kernel_read`,
+  `nv_rs_rmapi_os_kernel_read`); video memory through a read-only kernel BAR1 mapping of each physically contiguous
+  piece (`OsMemory::kernel_read_video`: `kernel_map_video_with_cookie`, `memcpy_fromio`), released after the copy,
+  the IO mapping first and then any dynamic BAR1 window. What remains different:
+  - No mapping is made at construction. The kernel mapping of system pages is made on the first read and kept with
+    the pages; a video-memory buffer gets a BAR1 mapping for each run's copy, which takes BAR1 space for that copy
+    only. A mapping failure does not fail the allocation: the run skips the session instead, and its statistics keep
+    their last values. A read refused for another reason (a pending DMA unmap of the pages, no BAR1 space left for
+    the copy) is skipped the same way, where stock always reads its mapping.
   - One work item serves all GPUs, and its period is one second plus the length of a run rather than the GPU timer's
     1 Hz tick; the first run comes one second after the registering escape. The FPS is computed from the encoder's
     timestamps, so the period changes which frames a run covers, not the rate it reports.
   - A session destructed because its memory was freed keeps its handle until it is freed itself, like nvdriver's other
     dependants.
 - **Why:** the RM API keeps no kernel mapping per memory object for its lifetime; reading through the pages' existing
-  kernel mapping on each run avoids holding a second one, and nvdriver has no kernel BAR1 window for a client's video
-  memory. One delayed work item under the RM API lock is the pattern the node already uses for periodic work (RUSD
+  kernel mapping on each run avoids holding a second one, and a BAR1 mapping held only for a copy leaves BAR1 to
+  the clients between runs. One delayed work item under the RM API lock is the pattern the node already uses for periodic work (RUSD
   refresh, channel sampling).
 - **Stock's likely reason:** Guess: the encoder writes the timestamps itself, so a once a second pass is cheaper than a
   control per frame; mapping at construction makes an unmappable buffer fail the allocation instead of every pass.
 - **Suspect it when:** `nvidia-smi encodersessions` or `nvidia-smi -q -d ENCODER_STATS` lists a session with an average
-  FPS and latency of 0 while it encodes (a stats buffer in video memory, or reads refused); or the averages stop
+  FPS and latency of 0 while it encodes (reads refused, or no BAR1 space for a video-memory buffer); or the averages stop
   changing while the encode goes on (the work item stopped: check that `nv_rs_nvenc_stats_pass` keeps returning true).
   The NVENC user-mode driver (libnvcuvid 580.178.04 and 620.85.02, static disassembly) allocates the buffer as
   `NV01_MEMORY_SYSTEM` (0x3e), 0x3000 bytes, which nvdriver reads.

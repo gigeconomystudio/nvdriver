@@ -9711,9 +9711,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// `nvencsession.c` A/B :400-478; [`nvenc_session::Table::stats_pass`]). Each `_VER_1`
     /// session's first `NVENC_SESSION_INFO_SIZE_V1` bytes of `hMem` are copied into one local
     /// buffer, as `_gpuNvEncSessionProcessBuffer` copies them into its own (:276-286), through
-    /// the kernel mapping of the pages (`OsMemory::kernel_read`) rather than a mapping the session
-    /// keeps; a buffer in video memory, or one that is no longer the memory the session was made
-    /// with, is not read and keeps its statistics (stock divergence SD-3107). Without the local
+    /// the kernel mapping of system pages (`OsMemory::kernel_read`), or a read-only kernel BAR1
+    /// mapping of video memory made for the copy (`OsMemory::kernel_read_video`), rather than a
+    /// mapping the session keeps; a buffer that cannot be read, or that is no longer the memory the
+    /// session was made with, keeps its statistics (stock divergence SD-3107). Without the local
     /// buffer the run changes nothing, as stock's does when its allocation fails (:276-281).
     /// Returns whether a callback is still registered; the caller runs again a second later
     /// while one is.
@@ -9739,12 +9740,36 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let Some(object) = memory.find(client, h_mem) else {
                     return false;
                 };
-                let (Backing::System { pages, .. } | Backing::UserPages { pages, .. }) =
-                    object.backing
-                else {
-                    return false;
-                };
-                os.kernel_read(object.gpu, pages, 0, bytes) == status::OK
+                match object.backing {
+                    Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
+                        os.kernel_read(object.gpu, pages, 0, bytes) == status::OK
+                    }
+                    // stock reads it through the BAR1 mapping its `memdescMap` keeps; here one
+                    // mapping per run, of each physically contiguous piece
+                    Backing::Video { .. } => {
+                        let mut done = 0usize;
+                        while done < bytes.len() {
+                            let Some((phys, avail)) = memory.video_phys_at(&object, done as u64)
+                            else {
+                                return false;
+                            };
+                            let take =
+                                (bytes.len() - done).min(avail.min(usize::MAX as u64) as usize);
+                            if take == 0
+                                || os.kernel_read_video(
+                                    object.gpu,
+                                    phys,
+                                    &mut bytes[done..done + take],
+                                ) != status::OK
+                            {
+                                return false;
+                            }
+                            done += take;
+                        }
+                        true
+                    }
+                    _ => false,
+                }
             })
     }
 
@@ -14381,8 +14406,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// address space is `GENERIC`, A :1942-1945, B :1626-1629). The session then joins its GPU's
     /// list with the client's process id and becomes a dependant of the memory
     /// (`refAddDependant`, :121-123; [`Objects::depends_on`]). nvdriver reads the buffer on each
-    /// 1 Hz pass instead of mapping it here, and cannot read video memory there (stock divergence
-    /// SD-3107).
+    /// 1 Hz pass instead of mapping it here (stock divergence SD-3107).
     #[inline(never)]
     fn construct_nvenc_session(
         &mut self,

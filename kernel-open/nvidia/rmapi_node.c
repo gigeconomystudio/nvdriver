@@ -4068,6 +4068,7 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64
 u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32 *val_out);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
 void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
+u32 nv_rs_rmapi_os_kernel_copy_from_io(u64 address, u8 *bytes, size_t length);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length);
 void nv_rs_rmapi_os_sleep_us(u32 us);
@@ -10671,6 +10672,15 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
 {
     if (address)
         iounmap((void *)(unsigned long)address);
+}
+
+/* Copies `length` bytes from a kernel IO mapping made by nv_rs_rmapi_os_kernel_map_video. */
+u32 nv_rs_rmapi_os_kernel_copy_from_io(u64 address, u8 *bytes, size_t length)
+{
+    if (!address || !bytes)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    memcpy_fromio(bytes, (const void __iomem *)(unsigned long)address, length);
+    return 0;
 }
 
 /* Validates BAR1 extents and builds a page-aligned scatter table for mmap(). */

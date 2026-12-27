@@ -612,7 +612,17 @@ pub(super) struct TestOs {
     pub file_owner: u64,
     /// The caller's PID namespace view of global PIDs; empty: the init namespace.
     pub ns_pids: BTreeMap<u32, u32>,
+    /// Video memory a kernel BAR1 mapping reads: bytes from each start offset.
+    pub vram: BTreeMap<u64, Vec<u8>>,
+    /// Live kernel BAR1 mappings: `(address, offset, length)`.
+    pub io_maps: Vec<(u64, u64, u64)>,
+    /// The dynamic BAR1 cookies released, in order.
+    pub cookies_released: Vec<u64>,
 }
+
+/// Where the test's kernel BAR1 mappings start, and the cookie each holds.
+const TEST_IO_BASE: u64 = 0xffff_c900_0000_0000;
+const TEST_BAR1_COOKIE: u64 = 0x77;
 
 impl OsMemory for TestOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
@@ -765,6 +775,47 @@ impl OsMemory for TestOs {
         }
         self.stored.insert((pages, offset), bytes.to_vec());
         status::OK
+    }
+    /// A kernel BAR1 mapping of `[offset, offset + length)` holding a dynamic BAR1 cookie.
+    fn kernel_map_video_with_cookie(
+        &mut self,
+        _: u32,
+        offset: u64,
+        length: u64,
+        read_only: bool,
+    ) -> Result<(u64, u64, bool), NvStatus> {
+        assert!(read_only, "the test maps only to read");
+        let address = TEST_IO_BASE + offset;
+        self.io_maps.push((address, offset, length));
+        Ok((address, TEST_BAR1_COOKIE, true))
+    }
+    /// The bytes of [`Self::vram`] under a live mapping.
+    fn kernel_copy_from_io(&mut self, address: u64, bytes: &mut [u8]) -> NvStatus {
+        let Some(&(_, offset, length)) = self.io_maps.iter().find(|m| m.0 == address) else {
+            return status::INVALID_ADDRESS;
+        };
+        assert!(bytes.len() as u64 <= length);
+        let Some((start, data)) = self.vram.range(..=offset).next_back() else {
+            return status::INVALID_ADDRESS;
+        };
+        let at = (offset - start) as usize;
+        if at + bytes.len() > data.len() {
+            return status::INVALID_ADDRESS;
+        }
+        bytes.copy_from_slice(&data[at..at + bytes.len()]);
+        status::OK
+    }
+    fn kernel_unmap_io(&mut self, address: u64) {
+        let before = self.io_maps.len();
+        self.io_maps.retain(|m| m.0 != address);
+        assert_eq!(self.io_maps.len() + 1, before, "unmapped once");
+    }
+    fn unmap_video_cookie(&mut self, _: u32, address: u64, bar1_cookie: u64) {
+        assert!(
+            !self.io_maps.iter().any(|m| m.0 == address),
+            "the IO mapping goes before its BAR1 window"
+        );
+        self.cookies_released.push(bar1_cookie);
     }
     /// What was stored at `(pages, offset)` (by `kernel_write` or the test), when it is long
     /// enough; `NOT_SUPPORTED` otherwise, the default's answer.
