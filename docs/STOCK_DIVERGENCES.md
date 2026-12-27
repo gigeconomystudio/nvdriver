@@ -2877,9 +2877,6 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/nvenc_session.rs`.
 - **Status:** open.
 
-## Failed teardown
-
-
 ### SD-280 — Native RM reports an empty encoder list but does not enumerate live sessions
 
 - **Stock:** 580.178.04 `_nv057827rm` writes zero at `0x5c9c2f` when session reporting is disabled. With session reporting enabled, `0x5c9c50`–`0x5c9cae` returns the actual count for a null pointer or an empty list. The control ignores the count input in those two cases, but a user's call reaches it only with a list that the parameter copy accepts: `_nv026822rm` (`0x9a7a1`) and `_nv054260rm` (`0xa4e50`) return `INVALID_ARGUMENT` if only one of the count and the pointer is zero, or if the list is longer than 1 MiB (32,768 records). With a non-null pointer and active `A0BC` sessions, `_nv016121rm` (`0x5c9aa8`–`0x5c9b8f`) requires capacity 512 and returns the session records; a different capacity returns `INVALID_ARGUMENT`.
@@ -2889,6 +2886,9 @@ Existing entries keep their original numbers.
 - **Suspect it when:** NVML can query idle encoder sessions, then reports `Not Supported` while an encoder session is active on the same GPU.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-280`).
 - **Status:** **Closed** by #3099, which lists the live sessions on the CPU-RM side as stock does (SD-3099 has what remains).
+
+## Failed teardown
+
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
 - **Stock:** `kgspUnloadRm_IMPL` returns the failure of `kgspTeardown_HAL`, but `kgspDestruct_IMPL` frees the boot
   arguments, logs, RPC queues and boot image whatever it was (580.178.04 `kernel_gsp.c:4319-4430`). It keeps nothing
