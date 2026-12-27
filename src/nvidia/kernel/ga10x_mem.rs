@@ -1925,10 +1925,13 @@ impl Ga10xMem {
 /// When the client heap starts above the static prefix (an area above BAR1, or BAR1 stopping below the
 /// client heap) there is no static client page: the root switch is then verified through the
 /// page-table slot (`pt_slot_check`, a page of the area at the top of the slot), or, without a slot, by
-/// the dynamic BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed
-/// activation without a verified root fails this open instead of continuing without a client mapping.
+/// the dynamic BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`. After a failed
+/// activation the open then goes on only if the static fallback (all of BAR1 1:1 again) verified a
+/// client page; otherwise it fails with the old root put back, since the static prefix alone maps no
+/// client memory (`fw::Bar1RootCheck::continues_after_dyn_failure`).
 /// The extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure
-/// the tables go back (and dynamic BAR1 falls back cleanly to static 1:1 if its probe fails).
+/// the tables go back (and, with a static client page, dynamic BAR1 falls back cleanly to static 1:1 if
+/// its probe fails).
 #[inline(never)]
 pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
     let kind = fw::Bar1Invalidate::from_boot(g.boot_id());
@@ -1985,17 +1988,18 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
     };
     // `bar1_check(static_end)` needs a client page inside the static prefix. A client heap that
     // starts above the prefix has none: its root switch is verified through the page-table slot
-    // when the plan has one (so a failed dynamic activation can still fall back to static 1:1),
-    // else by `bar1_dyn_check` in `activate_dynamic_bar1`.
+    // when the plan has one, else by `bar1_dyn_check` in `activate_dynamic_bar1`. Without a static
+    // client page a failed dynamic activation fails the open closed unless the static fallback
+    // verifies a client page (only after a verified root: the page-table slot).
     let static_verify = fw::bar1_plan_has_static_client_probe(
         vram,
         static_end,
         g.mem.client_base,
         g.mem.client_last,
     );
-    let slot_verify = !static_verify && pt_slot != 0;
-    let root_verified = static_verify || slot_verify;
-    let dyn_verified = dyn_plan.is_some() && !root_verified;
+    let root_check = fw::Bar1RootCheck::choose(static_verify, pt_slot);
+    let slot_verify = root_check == fw::Bar1RootCheck::PtSlot;
+    let dyn_verified = dyn_plan.is_some() && root_check == fw::Bar1RootCheck::DynamicActivation;
     // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3.
     // Place them at the top of the internal pool so `int_floor + 0` stays free for aligned GR globals.
     let uppers: u64 = if g.mem.v3 { 3 } else { 2 };
@@ -2135,124 +2139,130 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
                     // page ownership tracked so GPU teardown can retry unlinking and reclaim.
                     g.dyn_bar1.deactivate_retaining_pt_pages();
                 }
-                if !root_verified {
-                    // Neither a static client page nor the page-table slot carried a boot
-                    // round-trip probe: fail the open closed instead of continuing with an
-                    // unverified client mapping. The root switch was deferred to this activation,
-                    // so put the saved `old` root back before returning; free our tables and
-                    // withdraw the early static BAR1 ceiling only once that restore + BAR1
-                    // invalidate succeeded. If either fails,
-                    // the tables stay allocated and the ceiling stays published (fail closed),
-                    // since the GPU may still walk the replacement root.
-                    if kind
-                        .restore_bar1_root(g, root, old, g.mem.info.fb_length)
-                        .is_ok()
-                    {
-                        if dyn_torn {
-                            g.mem.free(pd0, (n_pd0 as u64) << 12);
-                            g.mem.free(pd1, uppers << 12);
-                            if let Some(pt) = small {
-                                g.mem.free(pt, 0x1000);
-                            }
-                        }
-                        // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`;
-                        // the previous static 1:1 root is active and BAR1 was invalidated.
-                        unsafe { crate::rmapi_node::clear_bar1_static_state(g.gpu_id) };
+                // `client_page`: the static fallback mapped all of BAR1 1:1 again and a client page
+                // went both ways through it.
+                let mut client_page = false;
+                if root_check.may_fall_back() {
+                    if !dyn_torn {
                         crate::ga10x_gsp::error(
                             g.mem.regs.0,
-                            b"BAR1 dynamic init failed below the client heap; restored previous root (err, dyn_torn)\0",
-                            e as u64,
-                            dyn_torn as u64,
-                            0,
-                            0,
-                        );
-                    } else {
-                        crate::ga10x_gsp::error(
-                            g.mem.regs.0,
-                            b"BAR1 dynamic init failed below the client heap; root restore failed, keeping tables and static limit (err, static_mapped)\0",
+                            b"BAR1 dynamic init failed; teardown incomplete, keeping verified prefix (err, static_mapped)\0",
                             e as u64,
                             g.mem.bar1_mapped,
                             0,
                             0,
                         );
+                    } else {
+                        let mut writes_ok = true;
+                        let mut fb = static_end;
+                        while fb < vram {
+                            let pte = g.mem.pte(fb, false, 0, false, false);
+                            if g.mem.try_wr64(pd0 + (fb >> 21) * 16, pte).is_err()
+                                || g.mem.try_wr64(pd0 + (fb >> 21) * 16 + 8, 0).is_err()
+                            {
+                                writes_ok = false;
+                                break;
+                            }
+                            fb += 2 << 20;
+                        }
+                        let restored_hw = writes_ok
+                            && g.fb_flush().is_ok()
+                            && g.mem.invalidate_locked(|| kind.issue(g, root)).is_ok();
+                        if restored_hw {
+                            let upper_probe = fw::bar1_static_fallback_probe_va(
+                                g.mem.client_base,
+                                g.mem.client_last,
+                                static_end,
+                                vram,
+                            )
+                            .ok_or(EINVAL)
+                            .and_then(|va| {
+                                if fw::bar1_probe_words_ok(bar1_roundtrip_probe(g, va, va)?) {
+                                    Ok(())
+                                } else {
+                                    Err(EIO)
+                                }
+                            });
+                            match upper_probe {
+                                Ok(()) => {
+                                    client_page = true;
+                                    g.mem.bar1_mapped = vram;
+                                    crate::ga10x_gsp::error(
+                                        g.mem.regs.0,
+                                        b"BAR1 dynamic init failed; restored static 1:1 (err, static_mapped)\0",
+                                        e as u64,
+                                        g.mem.bar1_mapped,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                Err(probe_err) => {
+                                    crate::ga10x_gsp::error(
+                                        g.mem.regs.0,
+                                        b"BAR1 dynamic init failed; static restore check failed, keeping verified prefix (err, probe_err, static_mapped)\0",
+                                        e as u64,
+                                        probe_err as u64,
+                                        g.mem.bar1_mapped,
+                                        0,
+                                    );
+                                }
+                            }
+                        } else {
+                            crate::ga10x_gsp::error(
+                                g.mem.regs.0,
+                                b"BAR1 dynamic init failed; static restore failed, keeping verified prefix (err, static_mapped)\0",
+                                e as u64,
+                                g.mem.bar1_mapped,
+                                0,
+                                0,
+                            );
+                        }
                     }
-                    return Err(EINVAL);
                 }
-                if !dyn_torn {
+                if root_check.continues_after_dyn_failure(client_page) {
+                    return Ok(());
+                }
+                // Without a static client page the static prefix ends below the client heap: unless
+                // the fallback verified a client page, continuing would leave the GPU open with no
+                // BAR1 mapping of client memory (also when the page-table slot verified the root
+                // switch). Fail the open closed: put the saved `old` root back before returning;
+                // free our tables and withdraw the early static BAR1 ceiling only once that restore
+                // + BAR1 invalidate succeeded. If either fails, the tables stay allocated and the
+                // ceiling stays published (fail closed), since the GPU may still walk the
+                // replacement root.
+                if kind
+                    .restore_bar1_root(g, root, old, g.mem.info.fb_length)
+                    .is_ok()
+                {
+                    if dyn_torn {
+                        g.mem.free(pd0, (n_pd0 as u64) << 12);
+                        g.mem.free(pd1, uppers << 12);
+                        if let Some(pt) = small {
+                            g.mem.free(pt, 0x1000);
+                        }
+                    }
+                    // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`;
+                    // the previous static 1:1 root is active and BAR1 was invalidated.
+                    unsafe { crate::rmapi_node::clear_bar1_static_state(g.gpu_id) };
                     crate::ga10x_gsp::error(
                         g.mem.regs.0,
-                        b"BAR1 dynamic init failed; teardown incomplete, keeping verified prefix (err, static_mapped)\0",
+                        b"BAR1 dynamic init failed below the client heap; restored previous root (err, dyn_torn)\0",
                         e as u64,
-                        g.mem.bar1_mapped,
+                        dyn_torn as u64,
                         0,
                         0,
                     );
-                    return Ok(());
-                }
-                let mut writes_ok = true;
-                let mut fb = static_end;
-                while fb < vram {
-                    let pte = g.mem.pte(fb, false, 0, false, false);
-                    if g.mem.try_wr64(pd0 + (fb >> 21) * 16, pte).is_err()
-                        || g.mem.try_wr64(pd0 + (fb >> 21) * 16 + 8, 0).is_err()
-                    {
-                        writes_ok = false;
-                        break;
-                    }
-                    fb += 2 << 20;
-                }
-                let restored_hw =
-                    writes_ok && g.fb_flush().is_ok() && g.mem.invalidate_locked(|| kind.issue(g, root)).is_ok();
-                if restored_hw {
-                    let upper_probe = fw::bar1_static_fallback_probe_va(
-                        g.mem.client_base,
-                        g.mem.client_last,
-                        static_end,
-                        vram,
-                    )
-                    .ok_or(EINVAL)
-                    .and_then(|va| {
-                        let (got, back) = bar1_roundtrip_probe(g, va, va)?;
-                        if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
-                            Ok(())
-                        } else {
-                            Err(EIO)
-                        }
-                    });
-                    match upper_probe {
-                        Ok(()) => {
-                            g.mem.bar1_mapped = vram;
-                            crate::ga10x_gsp::error(
-                                g.mem.regs.0,
-                                b"BAR1 dynamic init failed; restored static 1:1 (err, static_mapped)\0",
-                                e as u64,
-                                g.mem.bar1_mapped,
-                                0,
-                                0,
-                            );
-                        }
-                        Err(probe_err) => {
-                            crate::ga10x_gsp::error(
-                                g.mem.regs.0,
-                                b"BAR1 dynamic init failed; static restore check failed, keeping verified prefix (err, probe_err, static_mapped)\0",
-                                e as u64,
-                                probe_err as u64,
-                                g.mem.bar1_mapped,
-                                0,
-                            );
-                        }
-                    }
                 } else {
                     crate::ga10x_gsp::error(
                         g.mem.regs.0,
-                        b"BAR1 dynamic init failed; static restore failed, keeping verified prefix (err, static_mapped)\0",
+                        b"BAR1 dynamic init failed below the client heap; root restore failed, keeping tables and static limit (err, static_mapped)\0",
                         e as u64,
                         g.mem.bar1_mapped,
                         0,
                         0,
                     );
                 }
-                Ok(())
+                Err(EINVAL)
             },
         )?;
     }
@@ -2366,7 +2376,7 @@ fn probe_passed(
     b: u64,
 ) -> Result<(), i32> {
     crate::ga10x_gsp::note(g.mem.regs.0, what, u64::from(got), u64::from(back), a, b);
-    if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
+    if fw::bar1_probe_words_ok((got, back)) {
         Ok(())
     } else {
         Err(EIO)
@@ -2381,7 +2391,7 @@ fn map_pt_slot(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) {
         return;
     };
     match probe {
-        Ok((0x6a10_2b1a, 0x51de_0ba1)) => g.mem.map_pt_wc(floor, bar1_va),
+        Ok(words) if fw::bar1_probe_words_ok(words) => g.mem.map_pt_wc(floor, bar1_va),
         other => {
             let (got, back) = other.unwrap_or((0, 0));
             crate::ga10x_gsp::error(
@@ -2396,8 +2406,8 @@ fn map_pt_slot(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) {
     }
 }
 
-/// Writes `0x6a10_2b1a` via BAR0 at `phys` and clears `phys + 4`, drains and flushes FB,
-/// reads back through `bar1_va`, writes `0x51de_0ba1` through `bar1_va + 4`, reads back via BAR0
+/// Writes `fw::BAR1_PROBE_WORDS.0` via BAR0 at `phys` and clears `phys + 4`, drains and flushes FB,
+/// reads back through `bar1_va`, writes `fw::BAR1_PROBE_WORDS.1` through `bar1_va + 4`, reads back via BAR0
 /// at `phys + 4` when all BAR1 ops succeed, always unmaps BAR1, and zeroes both words.
 #[inline(never)]
 fn bar1_roundtrip_probe(g: &mut Ga10xGpu, phys: u64, bar1_va: u64) -> Result<(u32, u32), i32> {
@@ -2486,7 +2496,7 @@ fn bar1_dyn_check(
     } else {
         Err(EIO)
     };
-    let snap = if !matches!(probe, Ok((0x6a10_2b1a, 0x51de_0ba1))) {
+    let snap = if !matches!(probe, Ok(words) if fw::bar1_probe_words_ok(words)) {
         capture_bar1_failure_diag(&g.mem, kind, top_pd_pa, root)
     } else {
         None
@@ -2501,7 +2511,7 @@ fn bar1_dyn_check(
         probe_phys,
         bar1_va,
     );
-    if got == 0x6a10_2b1a && back == 0x51de_0ba1 && !g.dyn_bar1.has_pinned_vram() {
+    if fw::bar1_probe_words_ok((got, back)) && !g.dyn_bar1.has_pinned_vram() {
         Ok(())
     } else {
         Err((EIO, snap))

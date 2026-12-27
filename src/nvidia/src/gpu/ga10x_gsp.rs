@@ -1595,8 +1595,62 @@ pub trait Bar1RoundtripIo {
     fn flush_fb(&mut self) -> Bar1Result;
 }
 
+/// The two words of a BAR1 boot round-trip probe: the first is written via BAR0 and read back through
+/// BAR1, the second written through BAR1 and read back via BAR0.
+pub const BAR1_PROBE_WORDS: (u32, u32) = (0x6a10_2b1a, 0x51de_0ba1);
+
+/// Whether a BAR1 boot round-trip probe read back both [`BAR1_PROBE_WORDS`].
+pub const fn bar1_probe_words_ok((got, back): (u32, u32)) -> bool {
+    got == BAR1_PROBE_WORDS.0 && back == BAR1_PROBE_WORDS.1
+}
+
+/// How `bar1_identity` verifies its BAR1 root switch on a hybrid (static prefix + dynamic) plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar1RootCheck {
+    /// A client page inside the static 1:1 prefix (`bar1_check`).
+    StaticClientPage,
+    /// No static client page: a page of the kernel-side area at the top of the page-table slot
+    /// (`pt_slot_check`).
+    PtSlot,
+    /// No static client page and no slot: the dynamic BAR1 round-trip check inside the activation.
+    DynamicActivation,
+}
+
+impl Bar1RootCheck {
+    /// The check for a plan with (`static_client_probe`) or without a static client page and a
+    /// page-table slot of `pt_slot` bytes (0 = none).
+    pub const fn choose(static_client_probe: bool, pt_slot: u64) -> Self {
+        if static_client_probe {
+            Self::StaticClientPage
+        } else if pt_slot != 0 {
+            Self::PtSlot
+        } else {
+            Self::DynamicActivation
+        }
+    }
+
+    /// Whether a failed dynamic BAR1 activation may try the static 1:1 fallback (all of BAR1 1:1
+    /// again, checked on a client page): only after a verified root switch.
+    pub const fn may_fall_back(self) -> bool {
+        !matches!(self, Self::DynamicActivation)
+    }
+
+    /// Whether the open goes on after a failed dynamic BAR1 activation whose static fallback did
+    /// (`fallback_client_page`) or did not verify a client page. A static client page keeps one
+    /// in the prefix either way. Without it the prefix ends below the client heap, so the GPU would
+    /// stay open with no BAR1 mapping of client memory unless the fallback verified one, even when
+    /// the page-table slot verified the root switch; with no verified root it fails closed.
+    pub const fn continues_after_dyn_failure(self, fallback_client_page: bool) -> bool {
+        match self {
+            Self::StaticClientPage => true,
+            Self::PtSlot => fallback_client_page,
+            Self::DynamicActivation => false,
+        }
+    }
+}
+
 /// Runs the BAR0 <-> BAR1 round-trip probe at `(phys, bar1_va)`:
-/// maps a 4 KiB BAR1 window, writes `0x6a10_2b1a` to `phys` and clears `phys + 4` via BAR0
+/// maps a 4 KiB BAR1 window, writes [`BAR1_PROBE_WORDS`]`.0` to `phys` and clears `phys + 4` via BAR0
 /// before draining PRAMIN and flushing FB, verifies all three BAR1 ops return `0`, always
 /// unmaps BAR1, and zeroes both words before returning.
 pub fn bar1_roundtrip_probe_with(
@@ -1607,7 +1661,7 @@ pub fn bar1_roundtrip_probe_with(
     if io.bar1_map(bar1_va, 0x1000) != 0 {
         return Err(EIO);
     }
-    io.bar0_write32(phys, 0x6a10_2b1a);
+    io.bar0_write32(phys, BAR1_PROBE_WORDS.0);
     io.bar0_write32(phys + 4, 0);
     let _ = io.bar0_read32(phys);
     if let Err(e) = io.flush_fb() {
@@ -1618,7 +1672,7 @@ pub fn bar1_roundtrip_probe_with(
     }
     let (mut got, mut flush) = (0u32, 0u32);
     let bar1_ok = io.bar1_read32(0, &mut got) == 0
-        && io.bar1_write32(4, 0x51de_0ba1) == 0
+        && io.bar1_write32(4, BAR1_PROBE_WORDS.1) == 0
         && io.bar1_read32(4, &mut flush) == 0;
     io.bar1_unmap();
     if !bar1_ok {
@@ -7256,6 +7310,15 @@ mod tests {
             bar1_dyn_probe_phys(0x4a6_0000, 0x26eb_fffff, cmp50hx.static_end, 64 * MIB),
             Some(0x4a6_0000)
         );
+        // No page-table slot and no client page in BAR1: a failed dynamic activation fails the
+        // open closed, and a static fallback would have no client page to check.
+        let check = Bar1RootCheck::choose(false, cmp50hx.dynamic_va_start - cmp50hx.static_end);
+        assert_eq!(check, Bar1RootCheck::DynamicActivation);
+        assert!(!check.may_fall_back());
+        assert_eq!(
+            bar1_static_fallback_probe_va(0x4a6_0000, 0x26eb_fffff, cmp50hx.static_end, 64 * MIB),
+            None
+        );
 
         // A 10 MiB BAR1 leaves only 7.9375 MiB of dynamic VA above the 2 MiB static prefix
         // (< 16 MiB minimum): still rejected.
@@ -7347,6 +7410,13 @@ mod tests {
             ),
             Some(256 * MIB)
         );
+        // The root switch is verified through the page-table slot; after a failed dynamic
+        // activation the open goes on only if the static fallback verifies a client page, which
+        // exists here inside BAR1.
+        let check = Bar1RootCheck::choose(false, bar1.dynamic_va_start - bar1.static_end);
+        assert_eq!(check, Bar1RootCheck::PtSlot);
+        assert!(check.continues_after_dyn_failure(true));
+        assert!(!check.continues_after_dyn_failure(false));
         // A failed dynamic activation can still fall back to static 1:1 on a client page in BAR1.
         assert_eq!(
             bar1_static_fallback_probe_va(
@@ -7365,6 +7435,43 @@ mod tests {
             .expect("old GA106 hybrid plan");
         assert_eq!(old.static_end, 132 * MIB);
         assert_eq!(old.dynamic_va_end - old.dynamic_va_start, 0x07bf_0000);
+    }
+
+    #[test]
+    fn bar1_root_check_goes_on_after_a_dynamic_failure_only_with_a_client_page() {
+        use Bar1RootCheck::{DynamicActivation, PtSlot, StaticClientPage};
+        const MIB: u64 = 1 << 20;
+
+        assert_eq!(Bar1RootCheck::choose(true, 16 * MIB), StaticClientPage);
+        assert_eq!(Bar1RootCheck::choose(true, 0), StaticClientPage);
+        assert_eq!(Bar1RootCheck::choose(false, 16 * MIB), PtSlot);
+        assert_eq!(Bar1RootCheck::choose(false, 0), DynamicActivation);
+
+        // A client page in the static prefix: the open goes on whatever the fallback found.
+        assert!(StaticClientPage.may_fall_back());
+        assert!(StaticClientPage.continues_after_dyn_failure(true));
+        assert!(StaticClientPage.continues_after_dyn_failure(false));
+        // Root verified through the page-table slot, but the prefix ends below the client heap:
+        // only a fallback that verified a client page keeps the GPU open.
+        assert!(PtSlot.may_fall_back());
+        assert!(PtSlot.continues_after_dyn_failure(true));
+        assert!(!PtSlot.continues_after_dyn_failure(false));
+        // No verified root: no fallback, the open fails closed.
+        assert!(!DynamicActivation.may_fall_back());
+        assert!(!DynamicActivation.continues_after_dyn_failure(true));
+        assert!(!DynamicActivation.continues_after_dyn_failure(false));
+    }
+
+    #[test]
+    fn bar1_probe_words_need_both_directions() {
+        assert!(bar1_probe_words_ok(BAR1_PROBE_WORDS));
+        assert!(bar1_probe_words_ok((0x6a10_2b1a, 0x51de_0ba1)));
+        assert!(!bar1_probe_words_ok((BAR1_PROBE_WORDS.0, 0)));
+        assert!(!bar1_probe_words_ok((0, BAR1_PROBE_WORDS.1)));
+        assert!(!bar1_probe_words_ok((
+            BAR1_PROBE_WORDS.1,
+            BAR1_PROBE_WORDS.0
+        )));
     }
 
     #[test]
