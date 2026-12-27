@@ -598,6 +598,29 @@ fn export_pin_defers_the_scrub_until_unpin() {
     assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
 }
 
+/// A UVM pin (`Table::pin_object`) keeps the frames after the user handle is freed.
+/// The unpin that drops the last reference scrubs them, as the free would have: the
+/// next grant waits for that seq and is Clean only then.
+#[test]
+fn uvm_pin_scrubs_the_frames_at_unpin() {
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    let pin = table.pin_object(1, 1).unwrap();
+    assert!(table.remove(1, 1).is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert!(engine.submitted.is_empty());
+    table.unpin_object(pin, &mut memory::NoOs, &mut engine);
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+    assert_clean_at(grant(&mut table, &mut engine).unwrap(), 0);
+    assert_eq!(engine.waits, [1]);
+}
+
 /// A later free drops a span whose seq has already completed.
 #[test]
 fn free_drops_a_finished_span() {
