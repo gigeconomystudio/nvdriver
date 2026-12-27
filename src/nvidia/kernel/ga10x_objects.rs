@@ -98,6 +98,11 @@ struct Tsg {
     privileged: bool,
     engine: u32,
     vas: u32,
+    /// Where `vas` resolves ([`Tsg::vas_owner`]): the client it is a handle of and that client's `Device` the group
+    /// was made under, whose default VA space a `0` stands for. Set when the group is made; a hand-over to a
+    /// duplicate's handle does not move it (`Objects::tsg_hand_over`). `0`: the record's own client and handle.
+    vas_client: u32,
+    vas_anchor: u32,
     mthd_size: u32,
     mthd: [u64; 2],
     ctx_promoted: bool,
@@ -139,6 +144,12 @@ fn promotion_may_own_backing(reply: Result<u32, (i32, bool)>) -> bool {
 }
 
 impl Tsg {
+    /// `(client, anchor)` to resolve `vas` with (`resolve_space_id`'s client and the object whose ancestor `Device`
+    /// stands for a `0`).
+    fn vas_owner(&self) -> (u32, u32) {
+        if self.vas_client != 0 { (self.vas_client, self.vas_anchor) } else { (self.client, self.handle) }
+    }
+
     fn is_empty(&self) -> bool {
         self.handle == 0 && self.ctx_map_root == 0
     }
@@ -202,6 +213,11 @@ struct Chan {
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
     vas: u32,
+    /// Where `vas` resolves when it is not a handle of the channel's own client ([`Chan::vas_owner`]): inherited from
+    /// a group whose record is another client's (a duplicated channel group, `tsg_dup`), the group's client and
+    /// `Device`. `0`: the channel's own client, with the channel as the object whose device's default `0` names.
+    vas_client: u32,
+    vas_anchor: u32,
     chid: u32,
     inst: u64,
     /// Kernel-owned method buffer for standalone Device-parented channels (`0` when TSG-owned).
@@ -267,6 +283,14 @@ struct Chan {
     /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` (bit 4) of the allocation flags (`KernelChannel::runqueue`,
     /// `kernel_channel.c:227`): which of its engine's PBDMAs the channel runs on.
     runqueue: u32,
+}
+
+impl Chan {
+    /// `(client, anchor)` to resolve `vas` with: a group's VA space inherited from another client's record resolves in
+    /// that client ([`Chan::vas_client`]), anything else in the channel's own.
+    fn vas_owner(&self) -> (u32, u32) {
+        if self.vas_client != 0 { (self.vas_client, self.vas_anchor) } else { (self.client, self.handle) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -631,6 +655,8 @@ impl Objects {
                 (m.group_client, m.group_tsg) = (to.client, to.handle);
             }
         }
+        // `vas` stays a handle of the client the group was made in
+        (self.tsg[t].vas_client, self.tsg[t].vas_anchor) = self.tsg[t].vas_owner();
         self.tsg[t].client = to.client;
         self.tsg[t].handle = to.handle;
         // the duplicate's own group object has no error context (`tsg_error_context`)
@@ -1911,6 +1937,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.internal_tsg_slot = 0;
     c.engine = 0;
     c.vas = 0;
+    (c.vas_client, c.vas_anchor) = (0, 0);
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.err = 0;
@@ -2167,6 +2194,8 @@ pub(crate) fn tsg_alloc(
         t.privileged = admin;
         t.engine = engine;
         t.vas = vas;
+        // the group's `Device`: it outlasts the group's handle, which a hand-over may give up
+        (t.vas_client, t.vas_anchor) = (client, parent);
         t.mthd_size = size;
         t.mthd = [0; 2];
         t.ctx_promoted = false;
@@ -2431,14 +2460,17 @@ pub(crate) fn channel_alloc(
         let share_vas = share.map_or(0, |s| s.vas);
         // a share of the channel's own (client) TSG
         let subctx = share.filter(|s| tsg_idx.is_some() && s.tsg == parent).map(|s| s.id);
-        let chan_vas = if share_vas != 0 {
-            share_vas
+        let (chan_vas, vas_owner) = if share_vas != 0 {
+            (share_vas, None)
         } else if chan_vas_key != 0 {
-            chan_vas_key
+            (chan_vas_key, None)
         } else if let Some(t) = tsg_idx {
-            g.objs.tsg[t].vas
+            // the group's VA space, by its handle in the client the group was made in, which a duplicate's channel
+            // does not share (stock binds the channel to the group's `OBJVASPACE` itself, `kchannelConstruct`)
+            let owner = g.objs.tsg[t].vas_owner();
+            (g.objs.tsg[t].vas, (owner.0 != client).then_some(owner))
         } else {
-            0
+            (0, None)
         };
         g.objs.next_chan_seq += 1;
         let alloc_seq = g.objs.next_chan_seq;
@@ -2453,6 +2485,7 @@ pub(crate) fn channel_alloc(
         c.internal_tsg_slot = 0;
         c.engine = chan_engine;
         c.vas = chan_vas;
+        (c.vas_client, c.vas_anchor) = vas_owner.unwrap_or((0, 0));
         c.chid = chid;
         c.inst = inst;
         c.own_mthd = own_mthd;
@@ -3081,6 +3114,7 @@ pub(crate) fn gr_object_alloc(
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
     let tsg_handle = g.objs.chan[c].tsg;
     let ch_vas = g.objs.chan[c].vas;
+    let ch_vas_owner = g.objs.chan[c].vas_owner();
     let t = if tsg_handle == 0 {
         let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
         let ts = g.objs.free_tsg_slot().ok_or(ENOSPC)?;
@@ -3091,6 +3125,7 @@ pub(crate) fn gr_object_alloc(
         lt.privileged = g.objs.chan[c].privileged;
         lt.engine = g.objs.chan[c].engine;
         lt.vas = ch_vas;
+        (lt.vas_client, lt.vas_anchor) = ch_vas_owner;
         lt.mthd = [0, 0];
         lt.mthd_size = 0;
         lt.ctx_promoted = false;
@@ -3382,12 +3417,13 @@ pub(crate) fn media_object_alloc(
     params: &mut [u8],
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
-    let (chid, eng_type, chan_vas, has_ctx_backing, ctx_promoted) = {
+    let (chid, eng_type, chan_vas, vas_client, has_ctx_backing, ctx_promoted) = {
         let ch = &g.objs.chan[c];
         (
             ch.chid,
             ch.engine,
             ch.vas,
+            ch.vas_owner().0,
             ch.flcn_ctx_pa != 0,
             ch.flcn_ctx_promoted,
         )
@@ -3402,7 +3438,7 @@ pub(crate) fn media_object_alloc(
         if sz > FLCN_CTX_VA_STRIDE {
             return Ok(ST_OUT_OF_RANGE);
         }
-        let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
+        let vas_root = vas_root(g, vas_client, chan_vas).unwrap_or(0);
         let retrying_retained = has_ctx_backing;
         let (pa, vas_root, va, sz) = if retrying_retained {
             let ch = &g.objs.chan[c];
@@ -3593,7 +3629,8 @@ pub(crate) fn set_space_running(
             }
             let (client, handle) = (ch.client, ch.handle);
             let unsure = ch.alloc_pending || ch.host_retired;
-            match space_of(client, ch.vas, handle) {
+            let (vas_client, vas_anchor) = ch.vas_owner();
+            match space_of(vas_client, ch.vas, vas_anchor) {
                 other if other != space && other != 0 => continue,
                 other if other == space && !unsure => {}
                 _ if run => continue,
@@ -4553,9 +4590,13 @@ pub(crate) fn channel_info(
 }
 
 /// The VA space handle `client`'s channel `handle` is bound to (`Chan::vas`: a `FERMI_VASPACE_A`, a `Device` standing
-/// for its default VA space, or `0` for its device's default), `None` when the channel is not on `g`.
-pub(crate) fn chan_vas(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u32> {
-    g.objs.chan(client, handle).map(|c| g.objs.chan[c].vas)
+/// for its default VA space, or `0` for its device's default) with what it resolves in ([`Chan::vas_owner`]: the
+/// client and the object whose device a `0` names), `None` when the channel is not on `g`.
+pub(crate) fn chan_vas(g: &Ga10xGpu, client: u32, handle: u32) -> Option<(u32, u32, u32)> {
+    g.objs.chan(client, handle).map(|c| {
+        let (vas_client, anchor) = g.objs.chan[c].vas_owner();
+        (vas_client, g.objs.chan[c].vas, anchor)
+    })
 }
 
 /// UVM_REGISTER_CHANNEL: the channel as UVM's fault handler keys it (`nvGpuOpsRetainChannel` and its helpers,
@@ -6450,6 +6491,35 @@ pub(crate) mod tests {
             obj_free(g, 1, 3);
             assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
             assert_eq!(g.objs.tsg_error_context(2, 0x30), 0);
+        });
+    }
+
+    /// A channel that takes its group's VA space resolves it in the client the group was made in: under a duplicate's
+    /// handle the handle is not the channel's client's (stock binds the group's `OBJVASPACE` itself), also once the group
+    /// has moved to the duplicate's handle. A channel of the group's own client resolves in its own client, as before.
+    #[test]
+    fn a_channel_under_a_duplicated_group_resolves_the_groups_va_space_in_the_groups_client() {
+        let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        let alloc = fw::function::GSP_RM_ALLOC;
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok), (alloc, &ok)], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            // client 1's group with VA space 0x77, made under its device 0xde1
+            (g.objs.tsg[0].vas, g.objs.tsg[0].vas_client, g.objs.tsg[0].vas_anchor) = (0x77, 1, 0xde1);
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            let channel = |g: &mut Ga10xGpu, client: u32, parent: u32, object: u32, userd_mem: u32| {
+                let mut user = [0; 0x170];
+                fw::wr32(&mut user, channel_layout(g).h_userd_memory, userd_mem).unwrap();
+                channel_alloc(g, client, parent, object, 0xc56f, &mut user, 0x10_0000, false,
+                              0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
+            };
+            assert_eq!(channel(g, 1, 3, 2, 4), Ok(0));
+            assert_eq!(chan_vas(g, 1, 2), Some((1, 0x77, 2)), "the group's own client");
+            assert_eq!(channel(g, 2, 0x30, 0x20, 4), Ok(0));
+            assert_eq!(chan_vas(g, 2, 0x20), Some((1, 0x77, 0xde1)), "a duplicate's channel");
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0), "moved to the duplicate's handle");
+            assert_eq!(channel(g, 2, 0x30, 0x21, 6), Ok(0));
+            assert_eq!(chan_vas(g, 2, 0x21), Some((1, 0x77, 0xde1)), "after the hand-over");
         });
     }
 

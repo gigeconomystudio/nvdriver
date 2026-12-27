@@ -14657,10 +14657,11 @@ pub(crate) fn ga10x_retain_into(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
-    let vas = objs::chan_vas(g, client, object)?;
-    // the RM VA space the channel runs in: its bound VA space, or its device's default one (kchannelConstruct)
+    let (vas_client, vas, anchor) = objs::chan_vas(g, client, object)?;
+    // the RM VA space the channel runs in: its bound VA space, or its device's default one (kchannelConstruct), in the
+    // client its handle is of (a duplicated group's, `objs::Chan::vas_owner`)
     // SAFETY: plain values; the caller (UVM_REGISTER_CHANNEL) holds `nv_rs_rmapi_node_lock`, which guards the node.
-    let space = unsafe { crate::rmapi_node::uvm_rm_channel_space_id(client, vas, object) };
+    let space = unsafe { crate::rmapi_node::uvm_rm_channel_space_id(vas_client, vas, anchor) };
     let st = nv_rs_core::uvm::va_space::verify_channel_va_space(registered, (m.gpu, space));
     if st != nv_rs_core::uvm::status::OK {
         trace(
