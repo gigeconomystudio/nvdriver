@@ -7107,7 +7107,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         self.exports.purge_owner(owner);
         // The file's mmap record and its last VMA are gone: its BAR1 map frames are free.
-        self.classes.memory.release_cpu_map_pins(owner);
+        self.classes.memory.release_cpu_map_pins(owner, engine);
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;

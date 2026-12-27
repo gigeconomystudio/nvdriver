@@ -4417,7 +4417,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// The device file `owner` was released, with its mmap record and its last VMA: its
     /// CPU map pins end. A scatter chain no object or pin holds any more is released.
-    pub fn release_cpu_map_pins(&mut self, owner: u64) {
+    pub fn release_cpu_map_pins(&mut self, owner: u64, _engine: &mut dyn Engine) {
         for i in 0..self.cpu_map_pins.len() {
             if !self.cpu_map_pins[i].is_some_and(|(o, _, _)| o == owner) {
                 continue;
@@ -11254,7 +11254,7 @@ mod tests {
         table.commit_cpu_map_pin(slot, 42, 7, eviction_video(0, 0xc000));
         table.unpin_export(7, partial);
         assert_eq!(pick(&mut table), None);
-        table.release_cpu_map_pins(42);
+        table.release_cpu_map_pins(42, &mut crate::rmapi::channel::NoEngine);
         assert_eq!(pick(&mut table), Some(b));
         table
             .add_mapping(Mapping {
@@ -11727,11 +11727,11 @@ mod tests {
             0x00e0_0000
         );
         // Another file's release changes nothing.
-        table.release_cpu_map_pins(0x66);
+        table.release_cpu_map_pins(0x66, &mut crate::rmapi::channel::NoEngine);
         assert!(table.has_backing_ref(5, backing));
         assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
         // The release of the file: the chain and its frames are free.
-        table.release_cpu_map_pins(0x55);
+        table.release_cpu_map_pins(0x55, &mut crate::rmapi::channel::NoEngine);
         assert!(!table.has_backing_ref(5, backing));
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
