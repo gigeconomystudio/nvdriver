@@ -9,6 +9,28 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::mmu::init::{Key, Registry, RegistryRead};
+/// The size of the buffer a registry key's name is NUL-terminated in ([`key_name`]).
+pub(crate) const KEY_NAME_BYTES: usize = 64;
+
+/// `name` NUL-terminated in `buf`, as the registry reads take a key: `None` when it does not fit with its NUL. The
+/// name ends at its first NUL, as `CStr::from_bytes_until_nul` ends it. That function is not called here: it is not
+/// `#[inline]`, so where LLVM does not inline it the module links the precompiled `core` body, which is not built with
+/// the kernel's return-thunk flags, and the module gate refuses its bare `ret` (`no_naked_ret_under_rethunk`).
+pub(crate) fn key_name<'b>(name: &[u8], buf: &'b mut [u8; KEY_NAME_BYTES]) -> Option<&'b CStr> {
+    if name.len() >= buf.len() {
+        return None;
+    }
+    nv_rs_core::le::idx::zero(&mut buf[name.len()..]);
+    nv_rs_core::le::idx::copy(&mut buf[..name.len()], name);
+    let mut end = 0;
+    while buf[end] != 0 {
+        end += 1;
+    }
+    // SAFETY: `buf[name.len()]` is 0, so the loop stops in bounds at the first NUL; `buf[..=end]` ends with it and
+    // holds no other.
+    Some(unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=end]) })
+}
+
 unsafe extern "C" {
     fn nv_rs_registry_write(
         context: *mut c_void,
@@ -128,13 +150,8 @@ impl LinuxRegistry {
     /// nonzero executed status requires real NBSI fallback at the outer call.
     pub fn read_base(&mut self, parent: &PfSoftware, key: Key) -> Result<RegistryRead, Error> {
         self.validate_parent(parent)?;
-        let name = key.name().as_bytes();
-        let mut buffer = [0u8; 64];
-        if name.len() >= buffer.len() {
-            return Err(Error::Key);
-        }
-        nv_rs_core::le::idx::copy(&mut buffer[..name.len()], name);
-        let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
+        let mut buffer = [0u8; KEY_NAME_BYTES];
+        let name = key_name(key.name().as_bytes(), &mut buffer).ok_or(Error::Key)?;
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));
         Ok(result)
@@ -390,5 +407,21 @@ impl<'a, 'p, 'n> CompleteDwordRegistry<'a, 'p, 'n> {
         } else {
             self.nbsi.read_dword_nbsi(self.parent, key)
         }
+    }
+}
+
+#[cfg(test)]
+mod key_name_tests {
+    use super::{key_name, KEY_NAME_BYTES};
+
+    #[test]
+    fn key_name_ends_at_the_first_nul_and_refuses_a_name_without_room_for_one() {
+        let mut buf = [0xffu8; KEY_NAME_BYTES];
+        assert_eq!(key_name(b"RMNvLink", &mut buf).unwrap().to_bytes(), b"RMNvLink");
+        assert_eq!(key_name(b"ab\0cd", &mut buf).unwrap().to_bytes(), b"ab");
+        assert_eq!(key_name(b"", &mut buf).unwrap().to_bytes(), b"");
+        let longest = [b'k'; KEY_NAME_BYTES - 1];
+        assert_eq!(key_name(&longest, &mut buf).unwrap().to_bytes(), &longest[..]);
+        assert!(key_name(&[b'k'; KEY_NAME_BYTES], &mut buf).is_none());
     }
 }
