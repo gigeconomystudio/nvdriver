@@ -4219,7 +4219,8 @@ pub(crate) fn rc_triggered(
     let found = g.objs.rc_channel(rc);
     // every channel of the scope is of this one's client (a TSG's members are)
     let (client, tsg) = match found {
-        Some(c) => (g.objs.chan[c].client, g.objs.chan[c].tsg),
+        // the group by the key the channel keeps (none once that group is released: its handle may name another)
+        Some(c) => g.objs.chan_group(&g.objs.chan[c]),
         // freed while the record waited (`Ga10xGsp::release_rc_notify`): stock handled the record with the channel
         // still there, so everything but that channel's own write and wakes is made
         // the group by the handle it is known by now; the freed channel's own wake below keeps its own client
@@ -6375,6 +6376,62 @@ pub(crate) mod tests {
                 assert!(!rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
                 assert!(!rc_reaches_tsg(&g.objs, &rc, 1, 3));
                 g.pop_rc_notify();
+            });
+        });
+    }
+
+    /// A TSG-scope record of a live member whose group was released goes to that member alone: a new group made under
+    /// the released handle is not its group, so none of the new group's members is woken.
+    #[test]
+    fn a_tsg_record_of_a_member_of_a_released_group_wakes_no_new_group_of_its_handle() {
+        use crate::ga10x_gsp::RcNotify;
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                g.runlist_valid[1] = true;
+                let seed = |g: &mut Ga10xGpu, slot: usize, chid: u32, seq: u64, err_ctxdma: u32| {
+                    g.objs.test_seed_chan(slot, 1, 3, 0xc36f_0000 + chid, chid);
+                    let ch = &mut g.objs.chan[slot];
+                    (ch.tsg, ch.alloc_seq, ch.err_ctxdma) = (3, seq, err_ctxdma);
+                    (ch.group_client, ch.group_tsg) = (1, 3);
+                };
+                // group (1, 3) with member X; the group goes, X stays
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                seed(g, 0, 10, 1, 0xa001);
+                obj_free(g, 1, 3);
+                assert!(g.objs.chan[0].group_released);
+                // a new group under the same handle, with member Y
+                g.objs.test_seed_tsg(1, 1, 3, 2);
+                seed(g, 1, 20, 2, 0xb001);
+                let mut rc = RcNotify {
+                    chid: 10,
+                    info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+                    scope: RC_NOTIFIER_SCOPE_TSG,
+                    engine: 1,
+                    tsg_limit: u64::MAX,
+                    ..RcNotify::default()
+                };
+                let woken = core::cell::RefCell::new([(0u32, 0u32); 4]);
+                let n = core::cell::Cell::new(0usize);
+                let push = |client: u32, what: u32| {
+                    woken.borrow_mut()[n.get()] = (client, what);
+                    n.set(n.get() + 1);
+                };
+                let outcome = rc_triggered(
+                    g,
+                    &mut rc,
+                    |_, client, ctxdma, _| {
+                        push(client, ctxdma);
+                        0
+                    },
+                    |_, client, channel| {
+                        push(client, channel);
+                        0
+                    },
+                );
+                assert!(matches!(outcome, RcOutcome::NotifySubdevices));
+                assert_eq!(&woken.borrow()[..n.get()], &[(1, 0xa001)], "X alone, not the new group's Y");
             });
         });
     }
