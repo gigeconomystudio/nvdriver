@@ -1790,20 +1790,27 @@ Existing entries keep their original numbers.
   `NOT_SUPPORTED`). With the opt-in `force_p2p` bit `0x800` (`force_p2p=0x811`) a pair of GSP-RM GPUs on the GA10x
   backend (`ga10x_gsp=1`, the default; `GpuTable::bar1_remap_route`) gets P2P there anyway: the first peer map maps the owner's whole window (`[bar1_phys, bar1_phys + bar1_mapped)`) into the
   accessing GPU's DMA space with `dma_map_resource` (`nv_rs_pci_map_peer_mmio`, after the helper of PR #3240), and
-  the PTEs get that IOVA plus the offset. One mapping per accessing GPU and window, kept until the accessing GPU ends
-  (any end, also an unconfirmed one) or the owner is removed, and at module unload. A refused mapping is remembered
-  and not retried until the accessing GPU ends. A GPU not behind a translating IOMMU keeps the physical address. The
-  caps (0x127 `0x47`, 0x12b matrix), `NV50_P2P` and UVM's link type report P2P for such a pair before any mapping is
-  tried. Without the bit nothing changes.
+  the PTEs get that IOVA plus the offset. One mapping per accessing GPU and window. Since the IOVA sits in the
+  accessing GPU's page tables, it is unmapped only when nothing there can use it: when the accessing GPU ends with its
+  DMA confirmed stopped, and at module unload. An accessing GPU that ends without that confirmation keeps its
+  mappings for good, like its other DMA mappings (`dma_leaked`). A removed owner only retires its windows: no new
+  address comes from them, and each mapping stays until its accessing GPU ends. Either way the IOMMU never gives a
+  freed IOVA to another mapping that a stale peer PTE would then reach. A refused mapping is remembered and not retried
+  until the accessing GPU ends. A GPU not behind a translating IOMMU keeps the physical address. The caps (0x127
+  `0x47`, 0x12b matrix), `NV50_P2P` and nvdriver's UVM report P2P for such a pair before any mapping is tried. Stock
+  UVM on nvdriver's UVM interface (`nv_rs_uvm_iface_get_p2p_caps`) does not: its peer setup and external PTEs take the
+  mailbox and peer-ID route, which such a pair does not have, so it gets no PCIe link there. Without the bit nothing
+  changes.
 - **Why:** one mapping per pair needs no per-allocation IOVA bookkeeping and no change to the peer-map paths; the
   IOVA space is ample (the window is aligned like its size, so the IOMMU can use large pages). The opt-in stays until
   the path is measured on hardware.
 - **Stock's likely reason:** stock maps what a memory descriptor needs and nothing more, so no peer BAR stays
   reachable after its last user. *(guess)*
 - **Suspect it when:** with `force_p2p=0x811` behind an IOMMU, `canAccessPeer` is 1 but a peer copy or map fails
-  (the log has `P2P: peer BAR1 not mapped through the IOMMU`, and the peer map returns `INVALID_STATE`), AMD-Vi or
-  DMAR faults name a GPU and an address inside a logged `P2P: peer BAR1 mapped through the IOMMU` range after its
-  peer ended or was removed, or IOVA space or IOMMU page tables run short with many GPUs.
+  (the log has `P2P: peer BAR1 not mapped through the IOMMU`, and the peer map returns `INVALID_STATE`); a peer map
+  fails after the peer was removed and added again while the accessing GPU stayed up (the retired window gives no
+  address); the log has `P2P: peer BAR1 IOMMU mapping kept` (an unconfirmed end); peer access works with nvdriver's
+  UVM but not with stock UVM loaded on top; or IOVA space or IOMMU page tables run short with many GPUs.
 - **Code:** `src/nvidia/src/rmapi/peer_iova.rs` (`PeerIovaTable`), `src/nvidia/kernel/peer_iova.rs`,
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_peer_bar1`), `src/nvidia/src/rmapi/system.rs` (`pcie_p2p_remap_pair`),
   `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_map_peer_mmio`), `src/nvidia/kernel/ga10x.rs` (`end_with_restore`,

@@ -2184,20 +2184,6 @@ pub(crate) unsafe fn pcie_p2p_remap_allowed(gpu_a: u32, gpu_b: u32) -> bool {
     unsafe { RMAPI_NODE_PTR.as_ref() }.is_some_and(|node| node.gpus.pcie_p2p_remap_pair(gpu_a, gpu_b))
 }
 
-/// Returns `true` when `gpu_a` and `gpu_b` have PCIe P2P by either path: raw BAR ([`pcie_p2p_allowed`]) or BAR1
-/// through the IOMMU ([`pcie_p2p_remap_allowed`]).
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn pcie_p2p_reachable(gpu_a: u32, gpu_b: u32) -> bool {
-    // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, as both callees require.
-    unsafe { pcie_p2p_allowed(gpu_a, gpu_b) || pcie_p2p_remap_allowed(gpu_a, gpu_b) }
-}
-
-#[cfg(nv_rs_edu_guest)]
-#[allow(dead_code)]
-pub(crate) unsafe fn pcie_p2p_reachable(_gpu_a: u32, _gpu_b: u32) -> bool {
-    false
-}
-
 /// Whether `gpu_id` sits behind a translating IOMMU (probe-time `nv_rs_dev_has_translating_iommu`); `false` for a GPU
 /// the table does not know.
 #[cfg(not(nv_rs_edu_guest))]
@@ -11458,6 +11444,72 @@ impl Drop for TestRmapiNode {
             drop(std::boxed::Box::from_raw(self.node));
         }
     }
+}
+
+/// Stock UVM's P2P caps (`nv_rs_uvm_iface_get_p2p_caps`) ask [`pcie_p2p_allowed`], the raw-BAR gate: a pair of GA10x
+/// GPUs behind a translating IOMMU that only the `force_p2p` 0x800 remap reaches has no PCIe link for stock UVM, whose
+/// peer setup and external PTEs take the mailbox and peer-ID route (stock divergence SD-3566); the remap gate itself
+/// opens.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_pair_only_the_iommu_remap_reaches_has_no_pcie_p2p_for_stock_uvm() {
+    use nv_rs_core::rmapi::gpu::GpuFacts;
+    use nv_rs_abi::{CardInfo, PciInfo};
+    use nv_rs_core::rmapi::system::Gpu;
+    let test_node = test_rmapi_node();
+    // SAFETY: the test owns this node and is the only user of `RMAPI_NODE_PTR` while it lives.
+    let node = unsafe { &mut *test_node.node };
+    let pci_id = (0x2204u32 << 16) | 0x10de;
+    let mut ids = [0u32; 2];
+    for (i, bus) in [0x41u8, 0x61].into_iter().enumerate() {
+        let gpu_id = u32::from(bus) << 8;
+        node.gpus
+            .add(Gpu {
+                card: CardInfo {
+                    valid: 0,
+                    pci_info: PciInfo {
+                        domain: 0,
+                        bus,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2204,
+                    },
+                    gpu_id,
+                    interrupt_line: 0,
+                    reg_address: 0,
+                    reg_size: 0,
+                    fb_address: 0,
+                    fb_size: 0,
+                    minor_number: i as u32,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(0x1720_00a1, pci_id, pci_id, 0xa1)),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpus.set_translating_iommu(gpu_id, true);
+        ids[i] = gpu_id;
+    }
+    node.gpus.force_p2p =
+        nv_rs_core::rmapi::client::FORCE_P2P_DEFAULT | nv_rs_core::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT;
+    node.gpus.bar1_remap_route = true;
+    let [a, b] = ids;
+    // SAFETY: the test holds the only reference to the node the gates read.
+    unsafe {
+        assert!(pcie_p2p_remap_allowed(a, b));
+        assert!(!pcie_p2p_allowed(a, b));
+        assert!(!pcie_p2p_allowed(b, a));
+    }
+    // without the translating IOMMU the raw gate opens, and stock UVM gets the PCIe link as before
+    for id in ids {
+        node.gpus.set_translating_iommu(id, false);
+    }
+    // SAFETY: as above.
+    unsafe { assert!(pcie_p2p_allowed(a, b)) };
 }
 
 /// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle)` maps the object there and returns the

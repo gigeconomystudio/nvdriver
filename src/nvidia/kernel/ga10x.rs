@@ -7772,10 +7772,11 @@ fn end_with_restore(
                     s.retire_gpu(h.into_raw());
                 }
             }
-            // its windows into peers' BAR1 leave its IOMMU domain, also when its DMA was not confirmed stopped: a
-            // stray access then faults instead of reaching a peer's memory (stock divergence SD-3566)
-            crate::peer_iova::local_ends(gpu_id);
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
+            // its windows into peers' BAR1 leave its IOMMU domain once its DMA is confirmed stopped; otherwise they
+            // stay mapped like its other DMA mappings, so that no IOVA a stray access may use goes to another mapping
+            // (stock divergence SD-3566)
+            crate::peer_iova::local_ends(gpu_id, stopped && !dma_leaked);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
@@ -7859,7 +7860,8 @@ fn end_with_restore(
         }
     }
     if removing {
-        // its BAR1 may go to another device: no other GPU's IOMMU domain keeps a window into it (SD-3566)
+        // no new peer address comes from its BAR1; other GPUs' windows into it stay until they end, since their page
+        // tables may still hold addresses there (SD-3566)
         crate::peer_iova::owner_removed(gpu_id);
     }
     result
@@ -7893,7 +7895,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
             }
-            crate::peer_iova::local_ends(gpu_id);
+            crate::peer_iova::local_ends(gpu_id, false);
             s.pci_token.store(0, Ordering::Relaxed);
             s.dma_leaked.store(true, Ordering::Relaxed);
             s.state.store(QUARANTINED, Ordering::Release);

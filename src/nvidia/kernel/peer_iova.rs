@@ -47,6 +47,17 @@ impl PeerWindowMapper for DmaApi {
         Ok(dma)
     }
 
+    fn keep(&mut self, w: &PeerWindow, iova: u64) {
+        crate::ga10x_gsp::error(
+            w.local_dev as *mut c_void,
+            b"P2P: peer BAR1 IOMMU mapping kept, the GPU's DMA was not confirmed stopped (gpu, peer, iova, size)\0",
+            u64::from(w.local),
+            u64::from(w.owner),
+            iova,
+            w.size,
+        );
+    }
+
     fn unmap(&mut self, w: &PeerWindow, iova: u64) {
         let local = w.local_dev as *mut c_void;
         // SAFETY: the table gives a mapping up no later than its accessing GPU ends ([`local_ends`]), while that GPU's
@@ -98,16 +109,20 @@ fn bar1_bus_addr_with(local: u32, owner: u32, vram_off: u64, len: u64, translati
     table().bus_addr(&mut DmaApi, &window, translating, vram_off, len)
 }
 
-/// GPU `gpu` ends (its slot leaves `ACTIVE`): the windows it accessed leave its IOMMU domain, since its engines no
-/// longer use them and its lease goes. The mappings of its own BAR1 in other GPUs' domains stay while it only ends,
-/// for page tables of theirs that may still point there; [`owner_removed`] takes them.
-pub(crate) fn local_ends(gpu: u32) {
-    table().release_local(&mut DmaApi, gpu);
+/// GPU `gpu` ends (its slot leaves `ACTIVE`), before its lease goes: the windows it accessed leave its IOMMU domain
+/// when its DMA was confirmed stopped (`dma_stopped`), since nothing of its page tables is in use then. Otherwise they
+/// stay mapped for good, like its other DMA mappings, so that the IOMMU gives none of their IOVAs to another mapping a
+/// stray access of its would then reach. The mappings of its own BAR1 in other GPUs' domains stay while it only ends,
+/// for page tables of theirs that may still point there.
+pub(crate) fn local_ends(gpu: u32, dma_stopped: bool) {
+    table().release_local(&mut DmaApi, gpu, dma_stopped);
 }
 
-/// GPU `gpu` is removed: no other GPU's IOMMU domain keeps a window into its BAR1, which may go to another device.
+/// GPU `gpu` is removed: no new peer address comes from its BAR1. The windows other GPUs mapped stay until each of
+/// them ends ([`local_ends`]), since their page tables may still hold addresses there: unmapping one now would free its
+/// IOVA for another mapping of theirs.
 pub(crate) fn owner_removed(gpu: u32) {
-    table().release_owner(&mut DmaApi, gpu);
+    table().retire_owner(gpu);
 }
 
 /// Module unload, after every GPU ended: nothing may stay mapped.
@@ -185,16 +200,33 @@ mod tests {
             assert!(bar1_bus_addr_with(B, A, 0, 0x1000, true).is_some());
             assert_eq!(counts().0, 2);
             // B only ends: A keeps its mapping of B's window, B's own goes
-            local_ends(B);
+            local_ends(B, true);
             assert_eq!(counts(), (2, 1, 0xb000, IOVA));
             assert_eq!(table().len(), 1);
-            // B is removed: A's mapping of B's BAR goes too, on A's device
+            // B is removed: A's page tables may still use its window, so the mapping stays, but gives no new address
             owner_removed(B);
+            assert_eq!(counts(), (2, 1, 0xb000, IOVA));
+            assert_eq!(table().len(), 1);
+            assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_none());
+            // A's end unmaps it, on A's device
+            local_ends(A, true);
             assert_eq!(counts(), (2, 2, 0xa000, IOVA));
             assert!(table().is_empty());
             assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_some());
             release_all();
             assert_eq!(counts().1, 3);
+        });
+    }
+
+    #[test]
+    fn an_end_without_dma_confirmed_stopped_unmaps_nothing() {
+        with_pair(|| {
+            assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_some());
+            local_ends(A, false);
+            assert_eq!(counts().1, 0);
+            assert!(table().is_empty());
+            release_all();
+            assert_eq!(counts().1, 0);
         });
     }
 
@@ -205,7 +237,7 @@ mod tests {
             assert_eq!(bar1_bus_addr_with(A, B, 0, 0x1000, true), None);
             assert_eq!(bar1_bus_addr_with(A, B, 0x1000, 0x1000, true), None);
             assert_eq!(counts().0, 1);
-            local_ends(A);
+            local_ends(A, true);
             assert_eq!(counts().1, 0);
             nv_rs_test_peer_mmio_reset(0);
             assert_eq!(bar1_bus_addr_with(A, B, 0, 0x1000, true), Some(IOVA));

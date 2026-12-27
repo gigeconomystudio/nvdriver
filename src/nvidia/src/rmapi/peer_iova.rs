@@ -3,8 +3,14 @@
 //! A GPU whose PCIe requests an IOMMU translates cannot reach another GPU's BAR at its CPU physical address: the
 //! peer's window has to be mapped into the accessing GPU's IOMMU domain first (Linux `dma_map_resource`), as stock's
 //! `nv_dma_map_peer` does (open-gpu-kernel-modules `kernel-open/nvidia/nv-dma.c`). This table keeps one such mapping
-//! per accessing GPU and peer window, made on first use and released when the accessing GPU ends (or the owner is
-//! removed). It holds no lock of its own: the kernel keeps it under the RM API node lock.
+//! per accessing GPU and peer window, made on first use. It holds no lock of its own: the kernel keeps it under the RM
+//! API node lock.
+//!
+//! A mapping's bus address (IOVA) goes into the accessing GPU's page tables, so it is unmapped only once nothing there
+//! can use it: when the accessing GPU ends with its DMA confirmed stopped. Until then the IOMMU must not hand the
+//! IOVA to another mapping of that GPU, which a stale peer PTE would then reach. So a removed owner only retires its
+//! windows (no new addresses from them), and an accessing GPU whose DMA was not confirmed stopped keeps its mappings,
+//! as its other DMA mappings are kept then.
 
 /// The window of `owner`'s BAR that `local` accesses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +46,8 @@ impl PeerWindow {
 pub struct PeerIovaMap {
     pub window: PeerWindow,
     pub iova: Option<u64>,
+    /// The owner was removed: no new address comes from the window, but the mapping stays until `local` ends.
+    pub retired: bool,
 }
 
 /// Makes and removes the mappings; the kernel's goes through the Linux DMA API.
@@ -48,6 +56,8 @@ pub trait PeerWindowMapper {
     fn map(&mut self, window: &PeerWindow) -> Result<u64, i32>;
     /// Unmaps a mapping that `map` made.
     fn unmap(&mut self, window: &PeerWindow, iova: u64);
+    /// A mapping that `map` made stays mapped for good: its accessing GPU ended without its DMA confirmed stopped.
+    fn keep(&mut self, _window: &PeerWindow, _iova: u64) {}
 }
 
 /// Windows the table holds at most; a window past them is refused (no P2P through it).
@@ -74,7 +84,7 @@ impl PeerIovaTable {
     ///
     /// Without a translating IOMMU in front of the accessing GPU (`translating` false) that is the CPU physical address,
     /// and nothing is mapped. Otherwise the window is mapped on first use and the address is in the mapping; `None` when
-    /// the mapping failed (now or before) or the table is full.
+    /// the mapping failed (now or before), the owner was removed ([`Self::retire_owner`]) or the table is full.
     pub fn bus_addr<M: PeerWindowMapper>(
         &mut self,
         mapper: &mut M,
@@ -91,6 +101,7 @@ impl PeerIovaTable {
             return window.phys.checked_add(off);
         }
         let base = match self.find(window) {
+            Some(map) if map.retired => return None,
             Some(map) => map.iova?,
             None => {
                 let slot = self.slots.iter().position(Option::is_none)?;
@@ -98,6 +109,7 @@ impl PeerIovaTable {
                 self.slots[slot] = Some(PeerIovaMap {
                     window: *window,
                     iova,
+                    retired: false,
                 });
                 iova?
             }
@@ -114,15 +126,53 @@ impl PeerIovaTable {
             .copied()
     }
 
-    /// Unmaps and forgets every window `local` accesses: it ends, and its engines no longer use them. The number of
-    /// mappings unmapped.
-    pub fn release_local<M: PeerWindowMapper>(&mut self, mapper: &mut M, local: u32) -> usize {
-        self.release_where(mapper, |window| window.local == local)
+    /// Forgets every window `local` accesses: it ends. With its DMA confirmed stopped (`dma_stopped`) nothing of its
+    /// page tables is in use any more, and each mapping is unmapped; otherwise each stays mapped for good
+    /// ([`PeerWindowMapper::keep`]), so that no other mapping of `local` gets an IOVA a stray access of its may still
+    /// use. The number of mappings unmapped.
+    pub fn release_local<M: PeerWindowMapper>(
+        &mut self,
+        mapper: &mut M,
+        local: u32,
+        dma_stopped: bool,
+    ) -> usize {
+        let mut unmapped = 0;
+        for slot in self.slots.iter_mut() {
+            let Some(map) = *slot else {
+                continue;
+            };
+            if map.window.local != local {
+                continue;
+            }
+            *slot = None;
+            match map.iova {
+                Some(iova) if dma_stopped => {
+                    mapper.unmap(&map.window, iova);
+                    unmapped += 1;
+                }
+                Some(iova) => mapper.keep(&map.window, iova),
+                None => {}
+            }
+        }
+        unmapped
     }
 
-    /// Unmaps and forgets every window of `owner`'s BAR: it is removed, and its BAR may go to another device.
-    pub fn release_owner<M: PeerWindowMapper>(&mut self, mapper: &mut M, owner: u32) -> usize {
-        self.release_where(mapper, |window| window.owner == owner)
+    /// `owner` is removed: its windows give no new address. A mapped one stays until its accessing GPU ends
+    /// ([`Self::release_local`]), since that GPU's page tables may still hold addresses in it; a failed one goes. The
+    /// number of mappings retired.
+    pub fn retire_owner(&mut self, owner: u32) -> usize {
+        let mut retired = 0;
+        for slot in self.slots.iter_mut() {
+            match slot {
+                Some(map) if map.window.owner == owner && map.iova.is_some() => {
+                    map.retired = true;
+                    retired += 1;
+                }
+                Some(map) if map.window.owner == owner => *slot = None,
+                _ => {}
+            }
+        }
+        retired
     }
 
     /// Unmaps and forgets every window (module unload).
@@ -271,7 +321,7 @@ mod tests {
         assert_eq!(table.bus_addr(&mut m, &w, true, 0x1000, 0x1000), None);
         assert_eq!(m.maps.len(), 1);
         // nothing to unmap, but the entry goes
-        assert_eq!(table.release_local(&mut m, 1), 0);
+        assert_eq!(table.release_local(&mut m, 1, true), 0);
         assert!(m.unmaps.is_empty() && table.is_empty());
         m.fail = None;
         assert_eq!(
@@ -315,18 +365,76 @@ mod tests {
         for w in [ab, ba, cb] {
             assert!(table.bus_addr(&mut m, &w, true, 0, 0x1000).is_some());
         }
-        assert_eq!(table.release_local(&mut m, 2), 1);
+        assert_eq!(table.release_local(&mut m, 2, true), 1);
         assert_eq!(m.unmaps, [(ba, 0x20_0000_0000)]);
         assert_eq!(
             table.find(&ab).and_then(|map| map.iova),
             Some(0x10_0000_0000)
         );
         assert!(table.find(&ba).is_none());
-        // removing an owner unmaps every window of its BAR, whoever accessed it
-        assert_eq!(table.release_owner(&mut m, 2), 2);
-        assert_eq!(m.unmaps[1..], [(ab, 0x10_0000_0000), (cb, 0x30_0000_0000)]);
+        assert_eq!(table.release_local(&mut m, 1, true), 1);
+        assert_eq!(m.unmaps[1..], [(ab, 0x10_0000_0000)]);
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn a_removed_owner_retires_its_windows_until_each_accessing_gpu_ends() {
+        let (mut table, mut m) = (PeerIovaTable::new(), Recorder::default());
+        let (ab, cb, ba) = (window(1, 2), window(3, 2), window(2, 1));
+        for w in [ab, cb, ba] {
+            assert!(table.bus_addr(&mut m, &w, true, 0, 0x1000).is_some());
+        }
+        let failed = window(4, 2);
+        m.fail = Some(-12);
+        assert_eq!(table.bus_addr(&mut m, &failed, true, 0, 0x1000), None);
+        m.fail = None;
+        // the page tables of GPUs 1 and 3 may still hold addresses in owner 2's windows: nothing is unmapped, so the
+        // IOMMU cannot give those IOVAs to another mapping of theirs; no new address comes from them
+        assert_eq!(table.retire_owner(2), 2);
+        assert!(m.unmaps.is_empty());
+        assert!(table.find(&failed).is_none());
+        assert_eq!(table.bus_addr(&mut m, &ab, true, 0, 0x1000), None);
+        assert_eq!(m.maps.len(), 4);
+        // the other direction is not the removed owner's window
+        assert_eq!(
+            table.bus_addr(&mut m, &ba, true, 0, 0x1000),
+            Some(0x30_0000_0000)
+        );
+        // each accessing GPU's end unmaps its own
+        assert_eq!(table.release_local(&mut m, 1, true), 1);
+        assert_eq!(m.unmaps, [(ab, 0x10_0000_0000)]);
+        assert_eq!(table.release_local(&mut m, 3, true), 1);
+        assert_eq!(m.unmaps[1..], [(cb, 0x20_0000_0000)]);
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn an_end_without_dma_confirmed_stopped_keeps_the_mappings_mapped() {
+        #[derive(Default)]
+        struct Keeps(Recorder, Vec<(PeerWindow, u64)>);
+        impl PeerWindowMapper for Keeps {
+            fn map(&mut self, window: &PeerWindow) -> Result<u64, i32> {
+                self.0.map(window)
+            }
+            fn unmap(&mut self, window: &PeerWindow, iova: u64) {
+                self.0.unmap(window, iova)
+            }
+            fn keep(&mut self, window: &PeerWindow, iova: u64) {
+                self.1.push((*window, iova));
+            }
+        }
+        let (mut table, mut m) = (PeerIovaTable::new(), Keeps::default());
+        let (ab, ac) = (window(1, 2), window(1, 3));
+        for w in [ab, ac] {
+            assert!(table.bus_addr(&mut m, &w, true, 0, 0x1000).is_some());
+        }
+        // a stray access of GPU 1 may still use them: they are not unmapped, and not held either
+        assert_eq!(table.release_local(&mut m, 1, false), 0);
+        assert!(m.0.unmaps.is_empty());
+        assert_eq!(m.1, [(ab, 0x10_0000_0000), (ac, 0x20_0000_0000)]);
         assert!(table.is_empty());
-        assert_eq!(table.release_local(&mut m, 1), 0);
+        assert_eq!(table.release_all(&mut m), 0);
+        assert!(m.0.unmaps.is_empty());
     }
 
     #[test]
