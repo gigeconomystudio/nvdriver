@@ -2916,7 +2916,9 @@ Existing entries keep their original numbers.
 - **nvdriver:** a version-1 session checks `hMem` like stock (`OBJECT_NOT_FOUND`, `INVALID_OBJECT_HANDLE`) and joins
   the list, but nothing is mapped or read: its FPS and latency stay 0. As on stock, a memory object smaller than
   0x3000 bytes fails the allocation with `INVALID_ARGUMENT`, and the session is a dependant of `hMem`, so freeing that
-  memory frees the session. A version-0
+  memory destructs the session: it leaves the list and its controls answer `RESOURCE_LOST`. Unlike stock, which
+  frees the dependant with its handle, the session keeps its handle until it is freed itself or its client goes, like
+  nvdriver's other dependants. A version-0
   session is complete: `NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}` sets its statistics as stock does. The
   ring decoding is ported and tested (`nvenc_session::process_stats_buffer`, `Table::process_session_buffer`); only the
   mapping and the timer are missing.
@@ -2925,8 +2927,8 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** Guess: the encoder writes the timestamps itself, so a once a second pass is cheaper than a
   control per frame.
 - **Suspect it when:** `nvidia-smi encodersessions` or `nvidia-smi -q -d ENCODER_STATS` lists a session with an average
-  FPS and latency of 0 while it encodes; or a session stays listed after its process freed the stats memory but kept the
-  session object.
+  FPS and latency of 0 while it encodes; or a client that freed a session's stats memory cannot allocate at the
+  session's handle again before freeing the session.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`construct_nvenc_session`, comment `stock divergence SD-3099`),
   `src/nvidia/src/rmapi/nvenc_session.rs`.
 - **Status:** **Closed** by #3107: the 1 Hz pass runs (SD-3107 has what remains).
