@@ -296,7 +296,7 @@ impl GpuTable {
             && !self.has_translating_iommu(gpu_b)
     }
     /// Whether `gpu_a` and `gpu_b` may use PCIe P2P through the owner's BAR1 window mapped into the accessing GPU's
-    /// IOMMU domain (stock divergence SD-3520): `force_p2p` has Read/Write and the opt-in
+    /// IOMMU domain (stock divergence SD-3566): `force_p2p` has Read/Write and the opt-in
     /// [`crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT`], and both GPUs run GSP-RM, whose GA10x route has that
     /// path. Whether the mapping can be made is known only on first use; a refused mapping fails the peer map.
     pub fn pcie_p2p_remap_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {

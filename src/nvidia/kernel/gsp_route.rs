@@ -14734,7 +14734,7 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
 /// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
 ///
 /// Where a translating IOMMU refuses raw-BAR P2P, two GA10x GPUs with the `force_p2p` opt-in bit 0x800 get the
-/// window as mapped into `local`'s IOMMU domain instead (stock divergence SD-3520, [`crate::peer_iova`]).
+/// window as mapped into `local`'s IOMMU domain instead (stock divergence SD-3566, [`crate::peer_iova`]).
 #[inline(never)]
 pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
     if !ga10x_gpu(local) && !ga10x_gpu(owner) {

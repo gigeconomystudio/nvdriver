@@ -1818,7 +1818,7 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
-/* The peer BAR1 IOMMU mapping (pci_adapter.c, SD-3520): hands out one fixed IOVA, or fails with the errno set by
+/* The peer BAR1 IOMMU mapping (pci_adapter.c, SD-3566): hands out one fixed IOVA, or fails with the errno set by
  * nv_rs_test_peer_mmio_reset; counts calls and records the device and address of the last one. */
 static int peer_mmio_fail;
 static u32 peer_mmio_maps, peer_mmio_unmaps;

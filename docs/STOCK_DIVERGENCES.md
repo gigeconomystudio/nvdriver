@@ -1779,7 +1779,7 @@ Existing entries keep their original numbers.
   in `src/nvidia/kernel/rmapi_engine.rs`.
 - **Status:** open. The write was not run on a card.
 
-### SD-3520: GA10x PCIe P2P behind a translating IOMMU maps the peer's whole BAR1 window once per GPU pair
+### SD-3566: GA10x PCIe P2P behind a translating IOMMU maps the peer's whole BAR1 window once per GPU pair
 
 - **Stock:** on GA10x stock's PCIe P2P is mailbox P2P; BAR1 P2P (`kbusGetBar1P2PDmaInfo_GH100`, 620.85.02
   `kern_bus_gh100.c`) is Hopper and later. Every peer BAR it programs into a GPU goes through `osIovaMap` ->

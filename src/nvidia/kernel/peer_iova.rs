@@ -1,4 +1,4 @@
-//! PCIe P2P between GA10x GPUs behind a translating IOMMU (stock divergence SD-3520): the owner's BAR1 window mapped
+//! PCIe P2P between GA10x GPUs behind a translating IOMMU (stock divergence SD-3566): the owner's BAR1 window mapped
 //! into the accessing GPU's IOMMU domain through the Linux DMA API, kept in [`nv_rs_core::rmapi::peer_iova`]'s table.
 //!
 //! The table lives under the RM API node lock: every entry point here is called with it held.

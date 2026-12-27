@@ -7773,7 +7773,7 @@ fn end_with_restore(
                 }
             }
             // its windows into peers' BAR1 leave its IOMMU domain, also when its DMA was not confirmed stopped: a
-            // stray access then faults instead of reaching a peer's memory (stock divergence SD-3520)
+            // stray access then faults instead of reaching a peer's memory (stock divergence SD-3566)
             crate::peer_iova::local_ends(gpu_id);
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
@@ -7859,7 +7859,7 @@ fn end_with_restore(
         }
     }
     if removing {
-        // its BAR1 may go to another device: no other GPU's IOMMU domain keeps a window into it (SD-3520)
+        // its BAR1 may go to another device: no other GPU's IOMMU domain keeps a window into it (SD-3566)
         crate::peer_iova::owner_removed(gpu_id);
     }
     result

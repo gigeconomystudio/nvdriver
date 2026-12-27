@@ -3301,7 +3301,7 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     }
 
     // Behind a translating IOMMU a pair of GSP-RM GPUs gets the object only with the opt-in `force_p2p` bit 0x800
-    // (BAR1 through the IOMMU, stock divergence SD-3520); a pair with a pre-GSP GPU never does.
+    // (BAR1 through the IOMMU, stock divergence SD-3566); a pair with a pre-GSP GPU never does.
     assert_eq!(free(&mut node, client, client, 0x5005), 0);
     let gpu0_id = crate::inventory::CardInventory::card(&node.gpus, 0)
         .unwrap()

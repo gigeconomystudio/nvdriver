@@ -2859,7 +2859,7 @@ void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *p)
  * dma_map_resource (approach of the nv_rs_pci_map_peer_bar1 helper in nvdriver PR #3240). The range must lie inside
  * `owner`'s BAR1 resource. *dma gets the bus address of its first byte. 0; -EINVAL for bad arguments or a range
  * outside BAR1; -ENODEV when either device is removed; -EIO when the DMA API refuses the mapping. Process context:
- * takes `local`'s access mutex. Stock divergence SD-3520. */
+ * takes `local`'s access mutex. Stock divergence SD-3566. */
 int nv_rs_pci_map_peer_mmio(struct nv_rs_pci *local, struct nv_rs_pci *owner, u64 phys, u64 size, u64 *dma)
 {
     struct pci_dev *peer;

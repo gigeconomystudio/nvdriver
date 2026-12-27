@@ -1,4 +1,4 @@
-//! The IOMMU mappings of a peer GPU's BAR1 window for PCIe P2P (stock divergence SD-3520).
+//! The IOMMU mappings of a peer GPU's BAR1 window for PCIe P2P (stock divergence SD-3566).
 //!
 //! A GPU whose PCIe requests an IOMMU translates cannot reach another GPU's BAR at its CPU physical address: the
 //! peer's window has to be mapped into the accessing GPU's IOMMU domain first (Linux `dma_map_resource`), as stock's

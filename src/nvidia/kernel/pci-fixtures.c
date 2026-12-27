@@ -28,7 +28,7 @@ int main(void){
  CHECK(!lease->timer_irq.held&&second_lease->timer_irq.held);
  nv_rs_pci_timer_irq_unlock(second_lease,second_flags);
  CHECK(!second_lease->timer_irq.held);
- /* A peer's BAR1 window maps into the accessing GPU's DMA space, only inside the peer's BAR1 (SD-3520). */
+ /* A peer's BAR1 window maps into the accessing GPU's DMA space, only inside the peer's BAR1 (SD-3566). */
  {
   u64 dma=7,bar=second.start;
   CHECK(nv_rs_pci_map_peer_mmio(NULL,second_lease,bar,4096,&dma)==-EINVAL);

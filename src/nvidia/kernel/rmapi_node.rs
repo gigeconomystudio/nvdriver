@@ -2177,7 +2177,7 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
 }
 
 /// Returns `true` when `gpu_a` and `gpu_b` may use PCIe P2P through the owner's BAR1 window mapped into the accessing
-/// GPU's IOMMU domain (`force_p2p` bit 0x800, both GPUs on GSP-RM; stock divergence SD-3520).
+/// GPU's IOMMU domain (`force_p2p` bit 0x800, both GPUs on GSP-RM; stock divergence SD-3566).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn pcie_p2p_remap_allowed(gpu_a: u32, gpu_b: u32) -> bool {
     // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, which keeps the node and its GPU table in place.
