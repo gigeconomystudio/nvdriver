@@ -8531,6 +8531,52 @@ fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
     assert_eq!(offset, hole);
 }
 
+/// The RM free of a mapped video object stages no scrub while the record on FILE can
+/// still reach the frames. The release of FILE zeros them before they are free again.
+#[test]
+fn video_map_frames_are_zeroed_at_the_gpu_file_release() {
+    const FILE: u64 = 0xf11e;
+    const V: u32 = 0x5c00_0090;
+    let mut world = World::new();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    assert_eq!(world.alloc(DEVICE, V, memory::CLASS_VIDEO, &video).0, 0);
+    let backing = world.node.classes.memory.find(client, V).unwrap().backing;
+    let Backing::Video { offset, bytes, .. } = backing else {
+        panic!("video memory");
+    };
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, DEVICE);
+    put(&mut map, 8, V);
+    map[24..32].copy_from_slice(&bytes.to_le_bytes());
+    put(&mut map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, 0));
+    // Armed after the grant: this engine has no scrub semaphore to fence a grant on.
+    assert!(world.node.classes.memory.arm_scrub(GPU));
+    assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+    let zeros = |world: &World| {
+        world
+            .engine
+            .log
+            .iter()
+            .filter(|line| line.starts_with("zero "))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(world.free(V), 0);
+    assert_eq!(zeros(&world), Vec::<String>::new());
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(zeros(&world), [format!("zero {offset:x} {bytes:x}")]);
+    assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+}
+
 /// A map of one page of a video object and a UVM pin both outlive the RM free. The
 /// record on FILE holds the whole backing: the unpin does not zero the object under
 /// that map, and the release of FILE zeros all of it, once.

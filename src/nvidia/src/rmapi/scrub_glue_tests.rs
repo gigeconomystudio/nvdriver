@@ -651,6 +651,58 @@ fn cpu_map_pin_defers_the_uvm_unpin_scrub_to_the_file_release() {
     assert_eq!(engine.waits, [1]);
 }
 
+/// The free of a handle whose frames user BAR1 maps still pin stages no scrub. The
+/// release of another file changes nothing; the release of the last file that maps the
+/// frames scrubs them, and the next grant waits for that seq and is Clean only then.
+#[test]
+fn cpu_map_pin_scrubs_the_frames_at_file_release() {
+    const FILE: u64 = 0xf11e;
+    const OTHER: u64 = 0x7777;
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    for owner in [FILE, OTHER] {
+        let slot = table.reserve_cpu_map_pin().unwrap();
+        table.commit_cpu_map_pin(slot, owner, 7, frame_backing());
+    }
+    assert!(table.remove(1, 1).is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    table.release_cpu_map_pins(0x5555, &mut engine);
+    table.release_cpu_map_pins(OTHER, &mut engine);
+    assert!(engine.submitted.is_empty());
+    assert!(table.has_backing_ref(7, frame_backing()));
+    table.release_cpu_map_pins(FILE, &mut engine);
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+    assert_clean_at(grant(&mut table, &mut engine).unwrap(), 0);
+    assert_eq!(engine.waits, [1]);
+}
+
+/// A file released while the object it maps is still live leaves the frames to the
+/// free of that object, which scrubs them.
+#[test]
+fn cpu_map_pin_of_a_live_object_leaves_the_scrub_to_its_free() {
+    const FILE: u64 = 0xf11e;
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    let slot = table.reserve_cpu_map_pin().unwrap();
+    table.commit_cpu_map_pin(slot, FILE, 7, frame_backing());
+    table.release_cpu_map_pins(FILE, &mut engine);
+    assert!(engine.submitted.is_empty());
+    assert!(table.remove(1, 1).is_some());
+    assert!(channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+}
+
 /// A later free drops a span whose seq has already completed.
 #[test]
 fn free_drops_a_finished_span() {
