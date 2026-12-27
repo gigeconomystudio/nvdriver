@@ -6973,9 +6973,13 @@ fn nvlink_ports(lib: &nvlink_core::CoreLib, except: Option<usize>) -> nvlink_cor
 /// at the same GPU instance; each such GPU not in the library joins ([`nvlink_core::register_loaded`]) with its
 /// instance and UUID. `instance_of` gives an attached GPU's instance. Stock registers at StateLoad itself; here
 /// StateLoad runs at boot without the RM API node lock, so the GPU joins at the first operation after it (stock
-/// divergence SD-304).
-fn nvlink_library_sync(lib: &mut nvlink_core::CoreLib, instance_of: &dyn Fn(u32) -> Option<u32>) {
-    let mut t = nvlink_ports(lib, None);
+/// divergence SD-304). A leaving GPU's peers are sent their mask updates through `t`, which keeps each one's
+/// transport error for [`nvlink_ports_after`].
+fn nvlink_library_sync(
+    lib: &mut nvlink_core::CoreLib,
+    t: &mut nvlink_core::Routed<NvlinkPorts>,
+    instance_of: &dyn Fn(u32) -> Option<u32>,
+) {
     for d in 0..nvlink_core::MAX_DEVICES {
         if !lib.is_device(d) {
             continue;
@@ -6984,7 +6988,7 @@ fn nvlink_library_sync(lib: &mut nvlink_core::CoreLib, instance_of: &dyn Fn(u32)
         let keep = get(dev.gpu_id).is_some_and(|g| g.nvlink_loaded && g.nvlink.present)
             && instance_of(dev.gpu_id) == Some(dev.instance);
         if !keep {
-            let _ = lib.remove_gpu(&mut t, d);
+            let _ = lib.remove_gpu(t, d);
         }
     }
     for s in SLOTS.iter() {
@@ -7020,6 +7024,23 @@ fn nvlink_library_sync(lib: &mut nvlink_core::CoreLib, instance_of: &dyn Fn(u32)
     }
 }
 
+/// The transport for an operation after [`nvlink_library_sync`] sent its requests through `synced`: every device of
+/// the library as it is now, and a device that is still the same GPU keeps the transport error the reconciliation met,
+/// so the operation sends it nothing more. A full command queue or a lost transport is not an unanswered request
+/// ([`Ga10xGpu::nvlink_boot_budget_spent`] does not see it), so without this the operation would try that GPU again.
+fn nvlink_ports_after(
+    lib: &nvlink_core::CoreLib,
+    synced: &nvlink_core::Routed<NvlinkPorts>,
+) -> nvlink_core::Routed<NvlinkPorts> {
+    let mut t = nvlink_ports(lib, None);
+    for d in 0..nvlink_core::MAX_DEVICES {
+        if t.ports.0[d] != 0 && t.ports.0[d] == synced.ports.0[d] {
+            t.transport_error[d] = synced.transport_error[d];
+        }
+    }
+    t
+}
+
 /// Runs `op` on the per-node library with every member's GSP-RM as its transport, after [`nvlink_library_sync`];
 /// nothing unless `ga10x_nvlink=train`. The caller holds the RM API node lock and no reference to a [`Ga10xGpu`] it
 /// uses across the call. `None` when nothing ran.
@@ -7032,8 +7053,9 @@ fn nvlink_library<R>(
     }
     let mut guard = NvlinkLibGuard::acquire();
     let r = guard.lib(true).map(|lib| {
-        nvlink_library_sync(lib, instance_of);
-        let mut t = nvlink_ports(lib, None);
+        let mut synced = nvlink_ports(lib, None);
+        nvlink_library_sync(lib, &mut synced, instance_of);
+        let mut t = nvlink_ports_after(lib, &synced);
         let r = op(lib, &mut t);
         for d in lib.registered() {
             // a CAPS or STATUS query sends one SYNC each time (the bridge filter, common_nvlinkapi.c :271, :889):
@@ -9608,6 +9630,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// GPU `gpu_id` as a GA102 whose StateLoad completed with four links (NVLink 3.1), ready to join the library.
+    fn nvlink_test_loaded(gpu_id: u32) -> &'static mut Ga10xGpu {
+        let g = crate::ga10x::get(gpu_id).unwrap();
+        g.test_set_ga102();
+        let mut st = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
+        st.present = true;
+        st.ip_ver_nvlink = nvlink_gsp_ctrl::version::V3_1;
+        st.discovered = nvlink_gsp::LinkMask([0xf, 0]);
+        st.enabled = st.discovered;
+        st.bridge_sensable = st.discovered;
+        st.pci_device_id = 0x2204_10de;
+        st.ip_ver_dlpl = [6; nvlink_core::MAX_LINKS];
+        g.nvlink = st;
+        g.nvlink_loaded = true;
+        g
+    }
+
     /// Off `train`, no library operation runs; a GPU whose budget is spent joins but is sent nothing.
     #[test]
     fn nvlink_library_sends_nothing_off_train_or_over_budget() {
@@ -9615,18 +9654,7 @@ pub(crate) mod tests {
         let gpu_id = 0x0007_020b;
         let writes = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
             crate::ga10x::with_test_control_gpu(gpu_id, &mut *gsp, || {
-                let g = crate::ga10x::get(gpu_id).unwrap();
-                g.test_set_ga102();
-                let mut st = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
-                st.present = true;
-                st.ip_ver_nvlink = nvlink_gsp_ctrl::version::V3_1;
-                st.discovered = nvlink_gsp::LinkMask([0xf, 0]);
-                st.enabled = st.discovered;
-                st.bridge_sensable = st.discovered;
-                st.pci_device_id = 0x2204_10de;
-                st.ip_ver_dlpl = [6; nvlink_core::MAX_LINKS];
-                g.nvlink = st;
-                g.nvlink_loaded = true;
+                let g = nvlink_test_loaded(gpu_id);
                 assert_eq!(nvlink_discovery(gpu_id, &|_| Some(0)), None);
                 assert_eq!(nvlink_p2p_caps(&[gpu_id], &|_| Some(0)), None);
                 param.to(c"train");
@@ -9640,6 +9668,45 @@ pub(crate) mod tests {
             gsp.test_cmdq_writes()
         });
         assert_eq!(writes, 0);
+    }
+
+    /// A transport error that the library's reconciliation met on a GPU (here its peer mask update when the other GPU
+    /// left) holds for the operation that follows in the same call: the operation sends that GPU nothing more. A lost
+    /// transport (or a full command queue) is not an unanswered request, so the budget guard alone would not stop a
+    /// second request.
+    #[test]
+    fn nvlink_library_keeps_reconciliations_transport_errors_for_the_operation() {
+        let _param = NvlinkParam::set(c"train");
+        let (a, b) = (0x0007_020e, 0x0007_020f);
+        // a lost transport: every request fails with ENODEV before anything is written, and counts no timeout
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_two_test_control_gpus(a, b, gsp, || {
+                nvlink_test_loaded(a);
+                nvlink_test_loaded(b);
+                let both = |id: u32| Some(u32::from(id == b));
+                assert_eq!(nvlink_library(&both, |_, _| ()), Some(()));
+                assert_eq!(nvlink_members(), [(a, 0), (b, 1)]);
+                {
+                    // b has links to a, so a's departure clears b's mask to it on b's GSP-RM
+                    let mut guard = NvlinkLibGuard::acquire();
+                    let lib = guard.lib(false).unwrap();
+                    let d = lib.device_of_gpu(b).unwrap();
+                    lib.devices[d].peer_link_masks[0] = 0x3;
+                }
+                let only_b = |id: u32| (id == b).then_some(1);
+                let seen = nvlink_library(&only_b, |lib, t| {
+                    let d = lib.device_of_gpu(b).unwrap();
+                    let before = t.transport_error[d];
+                    let st = nvlink_core::CoreTransport::control(t, d, 0x2080_3039, &mut [0u8; 176]);
+                    (before, st, t.sent[d])
+                });
+                assert_eq!(nvlink_members(), [(b, 1)]);
+                // the reconciliation's ENODEV, and the operation's request refused without reaching the transport
+                assert_eq!(seen, Some((Some(crate::ga10x_gsp::ENODEV), nvlink_core::NV_ERR_GENERIC, 0)));
+                nvlink_leave(b, core::ptr::null_mut());
+                assert!(nvlink_members().is_empty());
+            })
+        });
     }
 
     /// StateLoad stops at its first transport error, whichever control it is: nothing after it is sent, one
