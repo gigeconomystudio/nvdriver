@@ -50,6 +50,7 @@ pub mod node;
 pub mod nvenc_session;
 pub mod nvml_ctrl;
 pub mod pid_info;
+pub mod power_log;
 pub mod providers;
 pub mod r620_translate;
 pub mod rusd;
