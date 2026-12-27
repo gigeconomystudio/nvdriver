@@ -3376,7 +3376,8 @@ impl Ga10xGsp {
     }
 
     /// The group known as `from` is known as `to` now (its record moved to a duplicate's handle when `from` went): the
-    /// queued records of its freed channels follow it ([`GoneChannel::group_client`]).
+    /// queued records of its freed channels follow it ([`GoneChannel::group_client`]). `to` is `(0, 0)` when the
+    /// group is gone: they then reach no group, whatever takes the handle later.
     pub(crate) fn regroup_rc_notify(&mut self, from: (u32, u32), to: (u32, u32)) {
         let head = self.rc_notify_head;
         if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {

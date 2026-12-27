@@ -2002,6 +2002,9 @@ fn release_gr_backing(
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     // no duplicate outlives the group's record: a later group under the same handle is not the one they named
     let (client, handle) = (g.objs.tsg[i].client, g.objs.tsg[i].handle);
+    // nor do the queued records of its freed channels: the group has no member left, and a later group or
+    // duplicate under the handle is not theirs
+    g.regroup_rc_notify((client, handle), (0, 0));
     for d in g.objs.tsg_dup.iter_mut() {
         if !d.is_empty() && (d.src_client, d.src_handle) == (client, handle) {
             *d = TsgDup {
@@ -6256,6 +6259,55 @@ pub(crate) mod tests {
                 assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (4, 0x40));
                 assert!(rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
                 assert!(!rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                g.pop_rc_notify();
+            });
+        });
+    }
+
+    /// A queued record of a group whose last handle went reaches no group, also when the handle is reused for a
+    /// duplicate of another group: the record does not resolve the freed handle again.
+    #[test]
+    fn a_queued_record_of_a_freed_group_reaches_no_group_that_reuses_its_handle() {
+        use crate::ga10x_gsp::RcNotify;
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        let tsg_rc = |chid: u32| RcNotify {
+            chid,
+            info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+            scope: RC_NOTIFIER_SCOPE_TSG,
+            handler_615: true,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.test_push_rc_notify(tsg_rc(11)); // names A's channel under its duplicate (2, 0x30)
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                // group A (1, 3) duplicated as (2, 0x30); group B (4, 0x40) with a channel made before the record
+                g.objs.test_seed_tsg(0, 1, 3, 1);
+                g.objs.test_seed_tsg(1, 4, 0x40, 2);
+                assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+                for (slot, client, tsg, chid, seq) in [(0usize, 2u32, 0x30u32, 11u32, 1u64), (1, 4, 0x40, 20, 2)] {
+                    g.objs.test_seed_chan(slot, client, tsg, 0xc36f_0000 + chid, chid);
+                    g.objs.chan[slot].tsg = tsg;
+                    g.objs.chan[slot].alloc_seq = seq;
+                    (g.objs.chan[slot].group_client, g.objs.chan[slot].group_tsg) = g.objs.group_key(client, tsg);
+                }
+                // A's duplicate and its channel go, then A's last handle
+                obj_free(g, 2, 0x30);
+                let c = g.objs.chan[0];
+                queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&g.objs, &c));
+                g.objs.chan[0].handle = 0;
+                assert_eq!(g.peek_rc_notify().unwrap().gone.group_tsg, 3);
+                obj_free(g, 1, 3);
+                assert_eq!(g.objs.tsg_record(1, 3), None);
+                let rc = g.peek_rc_notify().unwrap();
+                assert_eq!((rc.gone.client, rc.gone.tsg), (2, 0x30), "its own client and handle are kept");
+                assert_eq!((rc.gone.group_client, rc.gone.group_tsg), (0, 0));
+                // B is duplicated into the freed handle: the record still reaches neither
+                assert_eq!(tsg_dup(g, 4, 0x40, 1, 3), Ok(()));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 1, 3));
+                assert!(!rc_reaches_tsg(&g.objs, &rc, 4, 0x40));
+                assert_eq!(g.objs.next_tsg_member(rc.gone.group_client, rc.gone.group_tsg, 0, u64::MAX), None);
                 g.pop_rc_notify();
             });
         });
