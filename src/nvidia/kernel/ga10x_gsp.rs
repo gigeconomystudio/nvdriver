@@ -1136,6 +1136,9 @@ pub(crate) struct Ga10xGsp {
     /// The requests sent now are optional ([`Self::set_optional_rpcs`]): bring-up does without their answers, so one left
     /// unanswered is not counted in `rpc_timeouts` and takes no slot from the requests GSP-RM must answer.
     optional_rpcs: bool,
+    /// Optional requests left unanswered so far: not counted in `rpc_timeouts`, but a step that would ask GSP-RM again
+    /// ([`Self::any_unanswered`]) does not.
+    optional_timeouts: u8,
     /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`, too many RPC timeouts): no RPC is sent any more
     /// (`_kgspRpcSanityCheck` returns `NV_ERR_RESET_REQUIRED`).
     pub fatal: bool,
@@ -3438,6 +3441,22 @@ impl Ga10xGsp {
         self.rpc_timeouts = n;
     }
 
+    /// Whether GSP-RM has left any request unanswered, optional or not: an opt-in step that may ask again (NVLink's
+    /// polled status, the NVLink library's operations) then sends nothing more, so a GSP-RM gone quiet costs one wait.
+    pub(crate) fn any_unanswered(&self) -> bool {
+        self.rpc_timeouts != 0 || self.optional_timeouts != 0
+    }
+
+    /// Optional requests left unanswered so far ([`Self::any_unanswered`]).
+    pub(crate) fn optional_timeouts(&self) -> u8 {
+        self.optional_timeouts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_optional_timeouts_for_test(&mut self, n: u8) {
+        self.optional_timeouts = n;
+    }
+
     /// Marks the requests sent from now on as optional, or no longer ([`Ga10xGsp::optional_rpcs`]; bring-up's
     /// `Ga10xGpu::optional_rpcs` sets it around a step it can do without).
     pub(crate) fn set_optional_rpcs(&mut self, optional: bool) {
@@ -3456,6 +3475,7 @@ impl Ga10xGsp {
     /// step bring-up can do without never spends a slot of the requests it needs.
     fn rpc_timed_out(&mut self) {
         if self.optional_rpcs {
+            self.optional_timeouts = self.optional_timeouts.saturating_add(1);
             self.error(
                 b"optional request unanswered: not counted toward giving GSP-RM up (count so far)\0",
                 u64::from(self.rpc_timeouts),
@@ -7191,6 +7211,7 @@ fn an_optional_request_left_unanswered_is_not_counted() {
             gsp.rpc_timed_out();
         }
         assert_eq!((gsp.rpc_timeouts(), gsp.fatal), (0, false), "optional: none counted, GSP-RM not given up");
+        assert!(gsp.any_unanswered(), "but seen by a step that would ask again");
         gsp.set_optional_rpcs(false);
         gsp.rpc_timed_out();
         assert_eq!((gsp.rpc_timeouts(), gsp.fatal), (1, false), "a required one counts");
