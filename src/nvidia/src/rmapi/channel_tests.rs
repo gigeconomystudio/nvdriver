@@ -8227,6 +8227,71 @@ fn volta_channel_map_stays_inside_userd_memory() {
     assert_eq!(world.os.video_maps.len(), 3);
 }
 
+/// A channel's USERD map pins the client memory object that holds the USERD, not the map's window inside
+/// it: closing the mapping file while that object lives scrubs nothing, and after the object's free the
+/// file release scrubs the whole object once. A window pin matched no backing, so its release scrubbed
+/// and freed live USERD storage.
+#[test]
+fn a_channel_userd_map_pins_its_memory_object_not_the_window() {
+    const FILE: u64 = 0xf11e;
+    let mut world = World::new();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
+    world.compute_group(TSG, SHARE);
+    let userd = world.node.classes.memory.find(client, USERD).unwrap();
+    let backing = userd.backing;
+    let Backing::Video { offset, bytes, .. } = backing else {
+        panic!("USERD is video memory");
+    };
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = userd.size - 0x200;
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert!(world.node.classes.memory.arm_scrub(GPU));
+    assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+    let map = |world: &mut World| {
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, CH0);
+        put(&mut map, 24, 0x200);
+        put(&mut map, 48, 17);
+        let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!((rc, word(&reply, 40)), (0, 0));
+    };
+    let zeros = |world: &World| {
+        world
+            .engine
+            .log
+            .iter()
+            // scrubs (`video_scrub_sync_zero`), not instance-block clears (`zero <block>+<offset>`)
+            .filter(|line| line.starts_with("zero ") && !line.contains('+'))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    map(&mut world);
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(
+        zeros(&world),
+        Vec::<String>::new(),
+        "the mapping file's release scrubbed USERD of a live channel"
+    );
+    assert!(world.node.classes.memory.find(client, USERD).is_some());
+    // The map outlives the object: the object's free leaves the frames to the file release.
+    map(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(USERD), 0);
+    assert_eq!(zeros(&world), Vec::<String>::new());
+    assert!(world.node.classes.memory.has_backing_ref(GPU, backing));
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(zeros(&world), [format!("zero {offset:x} {bytes:x}")]);
+    assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+}
+
 fn user_video_map_status<A: super::slab::RmAlloc>(
     node: &mut ControlNode<8, 256, A>,
     os: &mut dyn OsMemory,

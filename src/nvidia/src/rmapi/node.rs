@@ -1911,6 +1911,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         }
         let mut userd_block = None;
+        // The backing a user BAR1 map pins: the mapped object's own, or for a channel's USERD the client
+        // memory object that holds it (the map's window is no backing of its own); driver-owned USERD none.
+        let mut userd_backing = None;
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -1949,13 +1952,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 gpu,
                                 size,
                                 backing:
-                                    Backing::Video {
+                                    backing @ Backing::Video {
                                         offset: base,
                                         scatter_id: 0,
                                         ..
                                     },
                                 ..
                             }) if channel.userd_memory != 0 && gpu == channel.gpu => {
+                                userd_backing = Some(backing);
                                 memory::userd_map_bytes(channel.userd & !0x1ff, base, size)
                             }
                             _ => 0,
@@ -2138,7 +2142,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let read_only = (flags & 3) == 1;
                 // A user BAR1 map leaves a record on the device file that outlives the unmap
                 // and the free; its pin slot is taken before the OS makes it.
-                let pin = if is_kernel || userd_block.is_some() {
+                let pin_backing = if target.kind == Kind::Channel {
+                    userd_backing
+                } else {
+                    Some(object.backing)
+                };
+                let pin = if is_kernel || userd_block.is_some() || pin_backing.is_none() {
                     None
                 } else {
                     match self.classes.memory.reserve_cpu_map_pin() {
@@ -2162,13 +2171,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         .map_video_scatter_with_cookie(object.gpu, extents, read_only, descriptor)
                     {
                         Ok((address, cookie, owner)) => {
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes.memory.commit_cpu_map_pin(
-                                    slot,
-                                    owner,
-                                    object.gpu,
-                                    object.backing,
-                                );
+                            if let (Some(slot), Some(backing), true) =
+                                (pin, pin_backing, owner != 0)
+                            {
+                                self.classes
+                                    .memory
+                                    .commit_cpu_map_pin(slot, owner, object.gpu, backing);
                             }
                             (address, 0, cookie, cookie != 0)
                         }
@@ -2207,13 +2215,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             // of the mapped pages alone is not the object's backing, so the
                             // last free or unpin of the object would scrub under the map and
                             // free the rest before the record ends.
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes.memory.commit_cpu_map_pin(
-                                    slot,
-                                    owner,
-                                    object.gpu,
-                                    object.backing,
-                                );
+                            if let (Some(slot), Some(backing), true) =
+                                (pin, pin_backing, owner != 0)
+                            {
+                                self.classes
+                                    .memory
+                                    .commit_cpu_map_pin(slot, owner, object.gpu, backing);
                             }
                             (address, 0, cookie, cookie != 0)
                         }
