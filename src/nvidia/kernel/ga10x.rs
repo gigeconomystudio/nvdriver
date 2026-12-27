@@ -2650,6 +2650,24 @@ impl Ga10xGpu {
         irq
     }
 
+    /// Runs `f`, a bring-up step that can do without GSP-RM's answers, with the requests it sends marked optional
+    /// (`Ga10xGsp::set_optional_rpcs`): one GSP-RM leaves unanswered is logged but takes no slot of the three unanswered
+    /// requests that give it up (`rpc_timed_out`), so the step cannot cost a later required request its place. `None`
+    /// without a transport.
+    fn optional_rpcs<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.gsp.is_null() {
+            return None;
+        }
+        // SAFETY: as in `transport_running`: a non-null `self.gsp` is this GPU's `Ga10xGsp`; one field is written
+        unsafe { (*self.gsp).set_optional_rpcs(true) };
+        let r = f(self);
+        if !self.gsp.is_null() {
+            // SAFETY: as above
+            unsafe { (*self.gsp).set_optional_rpcs(false) };
+        }
+        Some(r)
+    }
+
     /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
     /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
     /// of bring-up. Teardown reads `running` itself.
@@ -4642,8 +4660,9 @@ impl Ga10xGpu {
             }
         }
         // The probe shares boot's GSP-RM transport, whose third unanswered request gives GSP-RM up
-        // (`rpc_timed_out`). It stops at its first transport error, so it can add at most one; it runs only while
-        // none has been counted, so an optional diagnostic can never be the request that fails the boot.
+        // (`rpc_timed_out`). Its requests are optional (`optional_rpcs`): one left unanswered is not counted, so the
+        // probe takes no slot from the requests boot needs. It also runs only while none has been counted (a GSP-RM
+        // that already left one unanswered is not asked for a diagnostic) and stops at its first transport error.
         if self.gsp.is_null() {
             return None;
         }
@@ -4684,7 +4703,7 @@ impl Ga10xGpu {
             }
         }
         let mut log = Log(self.pci);
-        Some(nvlink_gsp::run_probe(layout, &mut Gsp(self), pb.get(), &mut log))
+        self.optional_rpcs(|g| nvlink_gsp::run_probe(layout, &mut Gsp(g), pb.get(), &mut log))
     }
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
     /// semaphore does not. Without the address of the channel RAM the answer is yes. `seen` collects the status bits of
@@ -8819,6 +8838,20 @@ mod tests {
             assert_eq!(report, None, "{counted}");
             assert_eq!(writes, 0, "{counted}");
         }
+    }
+
+    /// `optional_rpcs` marks the requests of its step only: set while the step runs, cleared after it.
+    #[test]
+    fn optional_rpcs_marks_only_the_requests_of_its_step() {
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let inside = crate::ga10x::with_test_control_gpu(0x0007_0205, &mut *gsp, || {
+                let g = crate::ga10x::get(0x0007_0205).unwrap();
+                // SAFETY: the test GPU's transport is `gsp`, live for the closure
+                g.optional_rpcs(|g| unsafe { (*g.gsp).optional_rpcs() })
+            });
+            assert_eq!(inside, Some(true));
+            assert!(!gsp.optional_rpcs());
+        });
     }
 
     #[test]
