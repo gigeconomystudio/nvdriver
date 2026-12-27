@@ -750,6 +750,8 @@ struct RoundtripMock {
     bar1_write4_rc: i32,
     bar1_read4_rc: i32,
     bar1_write4_mutates_on_err: bool,
+    /// a BAR1 window that maps somewhere other than `phys`: its first word reads this instead
+    bar1_elsewhere: Option<u32>,
     word1_cleared_before_flush: Option<bool>,
     trace: Vec<ProbeOp>,
 }
@@ -766,6 +768,7 @@ impl RoundtripMock {
             bar1_write4_rc: 0,
             bar1_read4_rc: 0,
             bar1_write4_mutates_on_err: false,
+            bar1_elsewhere: None,
             word1_cleared_before_flush: None,
             trace: Vec::new(),
         }
@@ -787,7 +790,7 @@ impl Bar1RoundtripIo for RoundtripMock {
         match offset {
             0 => {
                 if self.bar1_read0_rc == 0 {
-                    *value = self.word0;
+                    *value = self.bar1_elsewhere.unwrap_or(self.word0);
                 }
                 self.bar1_read0_rc
             }
@@ -1045,4 +1048,37 @@ fn activate_with_failure_diag_skips_diag_and_recover_on_success() {
     );
     assert_eq!(res, Ok(()));
     assert_eq!(events, ["activate"]);
+}
+
+#[test]
+fn bar1_roundtrip_probe_does_not_write_through_a_window_that_maps_elsewhere() {
+    // the page-table slot check: `bar1_va` is not `phys`, and a root switch that did not take leaves BAR1 mapping other
+    // memory there, whose first word is not the BAR0 word; nothing may be written through it
+    let mut io = RoundtripMock::new(0, 0x7777_7777);
+    io.bar1_elsewhere = Some(0x0bad_cafe);
+    assert_eq!(
+        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA),
+        Ok((0x0bad_cafe, 0))
+    );
+    assert!(!super::bar1_probe_words_ok((0x0bad_cafe, 0)));
+    assert_eq!(io.word0, 0);
+    assert_eq!(io.word1, 0);
+    assert_eq!(
+        io.trace,
+        [
+            ProbeOp::Bar1Map(PROBE_VA, 0x1000),
+            ProbeOp::Bar0Write32(PROBE_PHYS, PROBE_BAR0_PATTERN),
+            ProbeOp::Bar0Write32(PROBE_PHYS + 4, 0),
+            ProbeOp::Bar0Read32(PROBE_PHYS),
+            ProbeOp::FlushFb,
+            ProbeOp::Bar1Read32(0),
+            ProbeOp::Bar1Unmap,
+            ProbeOp::Bar0Write32(PROBE_PHYS, 0),
+            ProbeOp::Bar0Write32(PROBE_PHYS + 4, 0),
+        ]
+    );
+    assert!(!io
+        .trace
+        .iter()
+        .any(|op| matches!(op, ProbeOp::Bar1Write32(..))));
 }

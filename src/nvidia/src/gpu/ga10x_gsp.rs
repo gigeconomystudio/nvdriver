@@ -1651,8 +1651,10 @@ impl Bar1RootCheck {
 
 /// Runs the BAR0 <-> BAR1 round-trip probe at `(phys, bar1_va)`:
 /// maps a 4 KiB BAR1 window, writes [`BAR1_PROBE_WORDS`]`.0` to `phys` and clears `phys + 4` via BAR0
-/// before draining PRAMIN and flushing FB, verifies all three BAR1 ops return `0`, always
-/// unmaps BAR1, and zeroes both words before returning.
+/// before draining PRAMIN and flushing FB, reads the first word through BAR1 and, only when it came through, writes
+/// the second word through BAR1 (so a BAR1 that maps elsewhere is never written), verifies every BAR1 op returns `0`,
+/// always unmaps BAR1, and zeroes both words before returning. A first word that did not come through returns
+/// `Ok((got, 0))`.
 pub fn bar1_roundtrip_probe_with(
     io: &mut impl Bar1RoundtripIo,
     phys: u64,
@@ -1671,14 +1673,23 @@ pub fn bar1_roundtrip_probe_with(
         return Err(e);
     }
     let (mut got, mut flush) = (0u32, 0u32);
-    let bar1_ok = io.bar1_read32(0, &mut got) == 0
-        && io.bar1_write32(4, BAR1_PROBE_WORDS.1) == 0
-        && io.bar1_read32(4, &mut flush) == 0;
+    let read_ok = io.bar1_read32(0, &mut got) == 0;
+    // Only a window that showed the BAR0 word is written through: `bar1_va` need not be `phys` (the page-table slot
+    // check), so a BAR1 that maps somewhere else, such as a root switch that did not take, must not be written.
+    let mapped_here = read_ok && got == BAR1_PROBE_WORDS.0;
+    let bar1_ok = read_ok
+        && (!mapped_here
+            || (io.bar1_write32(4, BAR1_PROBE_WORDS.1) == 0 && io.bar1_read32(4, &mut flush) == 0));
     io.bar1_unmap();
     if !bar1_ok {
         io.bar0_write32(phys, 0);
         io.bar0_write32(phys + 4, 0);
         return Err(EIO);
+    }
+    if !mapped_here {
+        io.bar0_write32(phys, 0);
+        io.bar0_write32(phys + 4, 0);
+        return Ok((got, 0));
     }
     let back = io.bar0_read32(phys + 4);
     io.bar0_write32(phys, 0);
