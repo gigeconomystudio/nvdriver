@@ -103,6 +103,20 @@ const char *nv_rs_ga10x_nvlink(void)
     return ga10x_nvlink ? ga10x_nvlink : "off";
 }
 
+/* Off by default while it is checked on hardware: stock sends this remap at every boot (nvlink_ce.rs state_load). */
+static bool ga10x_ce_remap;
+module_param(ga10x_ce_remap, bool, 0444);
+MODULE_PARM_DESC(ga10x_ce_remap, "GA102-GA107 on GSP-RM: send the copy-engine PCE-LCE remap stock's CE StateLoad "
+                 "sends at boot (the DECOMP PCE config query, then the class DB, hub PCE masks, sysmem link mask, "
+                 "the map, the class DB again); a failure is logged and the boot goes on (default: 0, experimental). "
+                 "See docs/MODULE_PARAMETERS.md");
+
+bool nv_rs_ga10x_ce_remap(void);
+bool nv_rs_ga10x_ce_remap(void)
+{
+    return ga10x_ce_remap;
+}
+
 /* The per-node NVLink core library's lock (ga10x.rs, ga10x_nvlink=train): stock's top-level core-library lock
  * (nvlink_lib_top_lock_acquire, a semaphore, nvlink_linux.c), held for a whole library operation, which also covers
  * stock's per-link locks. Taken under the RM API node lock, never the other way round; it may sleep (each GSP-RM
