@@ -24363,9 +24363,9 @@ mod tests {
         drop(param);
         // the refused CORE_CALLBACK, then an unanswered one that ends the library's requests to the GPU (no SYNC, and
         // no link and clock info: the status query answers as for a lost reply); the P2P caps query then finds the
-        // GPU's budget spent and sends nothing
+        // GPU's budget spent and sends nothing. Both are optional requests: the unanswered one is not counted.
         assert_eq!(sent, [(0x2080_0a24, 64), (0x2080_0a24, 64)]);
-        assert_eq!(timeouts, 1);
+        assert_eq!(timeouts, 0);
         assert_eq!(status_st, nv_rs_core::rmapi::status::INVALID_STATE.0);
     }
 
