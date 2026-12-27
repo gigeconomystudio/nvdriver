@@ -32,6 +32,10 @@ pub const ATTACH_ALL_PROBED: u32 = 0xffff;
 pub const FORCE_P2P_DEFAULT: u32 = 0x11;
 /// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
+/// Opt-in bit in `force_p2p` (`0x811`): a pair of GSP-RM GPUs that a translating IOMMU keeps from raw-BAR PCIe P2P
+/// gets it through the owner's BAR1 window mapped into the accessing GPU's IOMMU domain (`dma_map_resource`, stock
+/// divergence SD-3520). Without it such a pair has no PCIe P2P, as before.
+pub const FORCE_P2P_IOMMU_REMAP_BIT: u32 = 0x800;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
@@ -795,8 +799,8 @@ pub trait SystemView {
     fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
         false
     }
-    /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
-    /// and neither peer sits behind a translating IOMMU).
+    /// Whether PCIe P2P is permitted between `gpu_a` and `gpu_b`: raw-BAR P2P (`force_p2p` enabled and neither peer
+    /// behind a translating IOMMU), or with `force_p2p` bit [`FORCE_P2P_IOMMU_REMAP_BIT`] BAR1 P2P through the IOMMU.
     fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
         (self.force_p2p() & FORCE_P2P_DEFAULT) != 0
     }

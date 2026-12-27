@@ -4722,7 +4722,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
                     } else {
                         0
                     };
-                    let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
+                    let ok = crate::rmapi_node::pcie_p2p_reachable(g_a, g_b);
                     match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
                         Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),
                         None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl, ok),

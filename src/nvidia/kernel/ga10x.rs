@@ -7772,6 +7772,9 @@ fn end_with_restore(
                     s.retire_gpu(h.into_raw());
                 }
             }
+            // its windows into peers' BAR1 leave its IOMMU domain, also when its DMA was not confirmed stopped: a
+            // stray access then faults instead of reaching a peer's memory (stock divergence SD-3520)
+            crate::peer_iova::local_ends(gpu_id);
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
@@ -7855,6 +7858,10 @@ fn end_with_restore(
             result = Err(EIO);
         }
     }
+    if removing {
+        // its BAR1 may go to another device: no other GPU's IOMMU domain keeps a window into it (SD-3520)
+        crate::peer_iova::owner_removed(gpu_id);
+    }
     result
 }
 
@@ -7886,6 +7893,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
             }
+            crate::peer_iova::local_ends(gpu_id);
             s.pci_token.store(0, Ordering::Relaxed);
             s.dma_leaked.store(true, Ordering::Relaxed);
             s.state.store(QUARANTINED, Ordering::Release);
@@ -7957,6 +7965,8 @@ pub(crate) fn end_all() {
             let _ = end(s.gpu_id.load(Ordering::Relaxed), true);
         }
     }
+    // each end above released its own; a GPU that did not end here (asleep, quarantined) leaves none behind either
+    crate::peer_iova::release_all();
 }
 
 pub(crate) fn status_to_errno(st: u32) -> i32 {

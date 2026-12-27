@@ -295,6 +295,23 @@ impl GpuTable {
             && !self.has_translating_iommu(gpu_a)
             && !self.has_translating_iommu(gpu_b)
     }
+    /// Whether `gpu_a` and `gpu_b` may use PCIe P2P through the owner's BAR1 window mapped into the accessing GPU's
+    /// IOMMU domain (stock divergence SD-3520): `force_p2p` has Read/Write and the opt-in
+    /// [`crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT`], and both GPUs run GSP-RM, whose GA10x route has that
+    /// path. Whether the mapping can be made is known only on first use; a refused mapping fails the peer map.
+    pub fn pcie_p2p_remap_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        let gsp = |gpu_id| self.facts(gpu_id).is_some_and(GpuFacts::uses_gsp_rm);
+        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && (self.force_p2p & crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT) != 0
+            && gpu_a != gpu_b
+            && gsp(gpu_a)
+            && gsp(gpu_b)
+    }
+    /// Whether `gpu_a` and `gpu_b` have PCIe P2P by either path: raw BAR ([`Self::pcie_p2p_allowed_pair`]) or BAR1
+    /// through the IOMMU ([`Self::pcie_p2p_remap_pair`]). Without the opt-in bit it is the raw answer.
+    pub fn pcie_p2p_reachable_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_allowed_pair(gpu_a, gpu_b) || self.pcie_p2p_remap_pair(gpu_a, gpu_b)
+    }
 }
 
 impl GpuTable {
@@ -862,7 +879,7 @@ impl SystemView for GpuTable {
             .is_some_and(|chip| !chip.id.has_p2p_mailbox())
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+        self.pcie_p2p_reachable_pair(gpu_a, gpu_b)
     }
     fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
         self.gpus

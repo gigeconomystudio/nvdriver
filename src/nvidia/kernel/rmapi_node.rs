@@ -2176,6 +2176,36 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
+/// Returns `true` when `gpu_a` and `gpu_b` may use PCIe P2P through the owner's BAR1 window mapped into the accessing
+/// GPU's IOMMU domain (`force_p2p` bit 0x800, both GPUs on GSP-RM; stock divergence SD-3520).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_p2p_remap_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, which keeps the node and its GPU table in place.
+    unsafe { RMAPI_NODE_PTR.as_ref() }.is_some_and(|node| node.gpus.pcie_p2p_remap_pair(gpu_a, gpu_b))
+}
+
+/// Returns `true` when `gpu_a` and `gpu_b` have PCIe P2P by either path: raw BAR ([`pcie_p2p_allowed`]) or BAR1
+/// through the IOMMU ([`pcie_p2p_remap_allowed`]).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_p2p_reachable(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, as both callees require.
+    unsafe { pcie_p2p_allowed(gpu_a, gpu_b) || pcie_p2p_remap_allowed(gpu_a, gpu_b) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn pcie_p2p_reachable(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
+/// Whether `gpu_id` sits behind a translating IOMMU (probe-time `nv_rs_dev_has_translating_iommu`); `false` for a GPU
+/// the table does not know.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn has_translating_iommu(gpu_id: u32) -> bool {
+    // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, which keeps the node and its GPU table in place.
+    unsafe { RMAPI_NODE_PTR.as_ref() }.is_some_and(|node| node.gpus.has_translating_iommu(gpu_id))
+}
+
 /// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
 /// reciprocal active NVLink 2.0 links or via allowed raw-BAR PCIe P2P.
 #[cfg(not(nv_rs_edu_guest))]
