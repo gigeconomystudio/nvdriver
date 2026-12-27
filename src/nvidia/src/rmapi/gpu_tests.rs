@@ -3317,6 +3317,15 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     );
     node.gpus.force_p2p =
         crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT;
+    // with `ga10x_gsp=0` (`gsp_bringup`) there is no BAR1 mapping to give: the raw answer stands
+    node.gpus.bar1_remap_route = false;
+    assert!(!node.gpus.pcie_p2p_remap_pair(gpu0_id, gpu1_id));
+    assert!(!node.gpus.pcie_p2p_reachable_pair(gpu0_id, gpu1_id));
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5006, CLASS_P2P, &mut rev).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.bar1_remap_route = true;
     assert!(!node.gpus.pcie_p2p_allowed_pair(gpu0_id, gpu1_id));
     assert!(node.gpus.pcie_p2p_reachable_pair(gpu0_id, gpu1_id));
     assert_eq!(

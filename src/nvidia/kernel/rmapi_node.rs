@@ -17476,7 +17476,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
         if !valid(node) {
             return EINVAL;
         }
-        (&mut *node).gpus.force_p2p = force_p2p;
+        let gpus = &mut (&mut *node).gpus;
+        gpus.force_p2p = force_p2p;
+        // only the GA10x backend maps a peer's BAR1 into an IOMMU domain (stock divergence SD-3566)
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            gpus.bar1_remap_route = crate::ga10x::gsp_enabled();
+        }
         0
     }
 }

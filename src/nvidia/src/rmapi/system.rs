@@ -94,6 +94,9 @@ pub struct GpuTable {
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
     pub force_p2p: u32,
+    /// Whether GSP-RM GPUs run on the split-RM GA10x backend (module parameter `ga10x_gsp`, default on), the only
+    /// one that can map a peer's BAR1 window into a GPU's IOMMU domain (stock divergence SD-3566).
+    pub bar1_remap_route: bool,
     pub props: SystemProps,
 }
 
@@ -122,6 +125,7 @@ impl GpuTable {
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
+            bar1_remap_route: false,
             props: SystemProps::new(),
         }
     }
@@ -297,11 +301,14 @@ impl GpuTable {
     }
     /// Whether `gpu_a` and `gpu_b` may use PCIe P2P through the owner's BAR1 window mapped into the accessing GPU's
     /// IOMMU domain (stock divergence SD-3566): `force_p2p` has Read/Write and the opt-in
-    /// [`crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT`], and both GPUs run GSP-RM, whose GA10x route has that
-    /// path. Whether the mapping can be made is known only on first use; a refused mapping fails the peer map.
+    /// [`crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT`], and both GPUs run GSP-RM on the GA10x backend
+    /// ([`Self::bar1_remap_route`]), the one with that path; a GPU that `ga10x_gsp=0` sends down `gsp_bringup` has no
+    /// mapping to give, so the pair keeps the raw answer. Whether the mapping can be made is known only on first use;
+    /// a refused mapping fails the peer map.
     pub fn pcie_p2p_remap_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         let gsp = |gpu_id| self.facts(gpu_id).is_some_and(GpuFacts::uses_gsp_rm);
-        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+        self.bar1_remap_route
+            && (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
             && (self.force_p2p & crate::rmapi::client::FORCE_P2P_IOMMU_REMAP_BIT) != 0
             && gpu_a != gpu_b
             && gsp(gpu_a)

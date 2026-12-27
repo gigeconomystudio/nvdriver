@@ -1787,8 +1787,8 @@ Existing entries keep their original numbers.
   `NVreg_DmaRemapPeerMmio=1`), per memory descriptor, and is unmapped with that descriptor's IOVA mapping.
 - **nvdriver:** GA10x peer access goes through the owner's BAR1 identity window (`ga10x_peer_bar1`) at the raw CPU
   physical address, and a translating IOMMU on either GPU refuses it (`pcie_p2p_allowed_pair`: caps 0, `NV50_P2P`
-  `NOT_SUPPORTED`). With the opt-in `force_p2p` bit `0x800` (`force_p2p=0x811`) a pair of GSP-RM GPUs gets P2P there
-  anyway: the first peer map maps the owner's whole window (`[bar1_phys, bar1_phys + bar1_mapped)`) into the
+  `NOT_SUPPORTED`). With the opt-in `force_p2p` bit `0x800` (`force_p2p=0x811`) a pair of GSP-RM GPUs on the GA10x
+  backend (`ga10x_gsp=1`, the default; `GpuTable::bar1_remap_route`) gets P2P there anyway: the first peer map maps the owner's whole window (`[bar1_phys, bar1_phys + bar1_mapped)`) into the
   accessing GPU's DMA space with `dma_map_resource` (`nv_rs_pci_map_peer_mmio`, after the helper of PR #3240), and
   the PTEs get that IOVA plus the offset. One mapping per accessing GPU and window, kept until the accessing GPU ends
   (any end, also an unconfirmed one) or the owner is removed, and at module unload. A refused mapping is remembered
