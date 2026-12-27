@@ -2851,7 +2851,7 @@ Existing entries keep their original numbers.
   `stock divergence SD-253`.
 - **Status:** open.
 
-### SD-287: an NVENC session's stats buffer is not mapped, and no 1 Hz pass reads it
+### SD-3099: an NVENC session's stats buffer is not mapped, and no 1 Hz pass reads it
 
 - **Stock:** `nvencsessionConstruct_IMPL` (580.178.04 and 620.85.02 `nvencsession.c:93-135`) looks up a
   `NVA0BC_ALLOC_PARAMS_VER_1` session's `hMem`, maps its first `NVENC_SESSION_INFO_SIZE_V1` (0x3000) bytes into the
@@ -2860,8 +2860,9 @@ Existing entries keep their original numbers.
   version-1 session's ring of 256 submit and encode timestamps (`_gpuNvEncSessionProcessBuffer`, `:250-398`) into the
   session's average FPS and latency, which `0x2080016d` and `0x2080016e` report.
 - **nvdriver:** a version-1 session checks `hMem` like stock (`OBJECT_NOT_FOUND`, `INVALID_OBJECT_HANDLE`) and joins
-  the list, but nothing is mapped or read: its FPS and latency stay 0. A memory object smaller than 0x3000 bytes is
-  accepted. Freeing `hMem` leaves the session in the list until the session object or its client is freed. A version-0
+  the list, but nothing is mapped or read: its FPS and latency stay 0. As on stock, a memory object smaller than
+  0x3000 bytes fails the allocation with `INVALID_ARGUMENT`, and the session is a dependant of `hMem`, so freeing that
+  memory frees the session. A version-0
   session is complete: `NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}` sets its statistics as stock does. The
   ring decoding is ported and tested (`nvenc_session::process_stats_buffer`, `Table::process_session_buffer`); only the
   mapping and the timer are missing.
@@ -2872,12 +2873,22 @@ Existing entries keep their original numbers.
 - **Suspect it when:** `nvidia-smi encodersessions` or `nvidia-smi -q -d ENCODER_STATS` lists a session with an average
   FPS and latency of 0 while it encodes; or a session stays listed after its process freed the stats memory but kept the
   session object.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`construct_nvenc_session`, comment `stock divergence SD-287`),
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`construct_nvenc_session`, comment `stock divergence SD-3099`),
   `src/nvidia/src/rmapi/nvenc_session.rs`.
 - **Status:** open.
 
 ## Failed teardown
 
+
+### SD-280 — Native RM reports an empty encoder list but does not enumerate live sessions
+
+- **Stock:** 580.178.04 `_nv057827rm` writes zero at `0x5c9c2f` when session reporting is disabled. With session reporting enabled, `0x5c9c50`–`0x5c9cae` returns the actual count for a null pointer or an empty list. The control ignores the count input in those two cases, but a user's call reaches it only with a list that the parameter copy accepts: `_nv026822rm` (`0x9a7a1`) and `_nv054260rm` (`0xa4e50`) return `INVALID_ARGUMENT` if only one of the count and the pointer is zero, or if the list is longer than 1 MiB (32,768 records). With a non-null pointer and active `A0BC` sessions, `_nv016121rm` (`0x5c9aa8`–`0x5c9b8f`) requires capacity 512 and returns the session records; a different capacity returns `INVALID_ARGUMENT`.
+- **nvdriver:** Native `0x2080016e` writes zero to the count if that GPU has no live `A0BC` objects, whatever count and pointer the caller passes. The check of a user's list before that is the one of stock. With a live object it returns `NOT_SUPPORTED` for both count-only queries and requests for records.
+- **Why:** Native RM does not implement the session record list. A count of zero would give applications the wrong result on a GPU with a live encoder session.
+- **Stock's likely reason:** Guess: a count-only query lets applications check occupancy without allocating a record buffer.
+- **Suspect it when:** NVML can query idle encoder sessions, then reports `Not Supported` while an encoder session is active on the same GPU.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-280`).
+- **Status:** **Closed** by #3099, which lists the live sessions on the CPU-RM side as stock does (SD-3099 has what remains).
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
 - **Stock:** `kgspUnloadRm_IMPL` returns the failure of `kgspTeardown_HAL`, but `kgspDestruct_IMPL` frees the boot
   arguments, logs, RPC queues and boot image whatever it was (580.178.04 `kernel_gsp.c:4319-4430`). It keeps nothing

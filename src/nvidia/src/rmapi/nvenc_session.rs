@@ -17,7 +17,7 @@
 //!   B :32-193; 620 only adds an assert to the vGPU RPC branch).
 //! - The 1 Hz stats-buffer pass of `NVA0BC_ALLOC_PARAMS_VER_1` sessions
 //!   (`_gpuNvEncSessionProcessBuffer`, `nvencsession.c` A/B :250-398): [`process_stats_buffer`].
-//!   nvdriver does not map the session's `hMem` or run the timer yet (stock divergence SD-287), so
+//!   nvdriver does not map the session's `hMem` or run the timer yet (stock divergence SD-3099), so
 //!   those sessions keep FPS and latency 0.
 
 use super::slab::{DefaultAlloc, RmAlloc, Slab};
@@ -119,6 +119,9 @@ struct Session {
     version: u32,
     /// The stats buffer of a `_VER_1` session.
     h_mem: u32,
+    /// That buffer's memory object identity (`memory_id32`, 0: none): the session is its dependant
+    /// (`refAddDependant`, :125-135), and a later object reusing the handle is not its buffer.
+    h_mem_id: u32,
     record: Record,
     cursor: StatsCursor,
 }
@@ -201,6 +204,7 @@ impl<A: RmAlloc> Table<A> {
             next: None,
             version: params.version,
             h_mem: params.h_mem,
+            h_mem_id: 0,
             record: Record {
                 process_id,
                 sub_process_id: 0,
@@ -277,6 +281,37 @@ impl<A: RmAlloc> Table<A> {
                 let _ = self.unlink(idx);
             }
         }
+    }
+
+    /// Records the identity of the memory object a `_VER_1` session's `hMem` named at construction.
+    pub fn bind_stats_memory(&mut self, client: u32, handle: u32, memory_id: u32) {
+        let slot = self
+            .in_order()
+            .find(|(_, s)| s.client == client && s.handle == handle)
+            .map(|(idx, _)| idx);
+        if let Some(session) = slot.and_then(|idx| self.at_mut(idx)) {
+            session.h_mem_id = memory_id;
+        }
+    }
+
+    /// Whether the session `(client, handle)` is a dependant of the memory object `(client, memory)` whose identity
+    /// is `memory_id`: freeing that memory frees the session (`refAddDependant`, :125-135).
+    pub fn depends_on_memory(&self, client: u32, handle: u32, memory: u32, memory_id: u32) -> bool {
+        memory_id != 0
+            && self.in_order().any(|(_, s)| {
+                s.client == client
+                    && s.handle == handle
+                    && s.h_mem == memory
+                    && s.h_mem_id == memory_id
+            })
+    }
+
+    /// Whether any session is a dependant of the memory object `(client, memory)` whose identity is `memory_id`.
+    pub fn any_on_memory(&self, client: u32, memory: u32, memory_id: u32) -> bool {
+        memory_id != 0
+            && self
+                .in_order()
+                .any(|(_, s)| s.client == client && s.h_mem == memory && s.h_mem_id == memory_id)
     }
 
     /// `nvencsessionDestruct_IMPL`'s `listRemove` (:227-237).

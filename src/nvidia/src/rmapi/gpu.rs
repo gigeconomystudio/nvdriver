@@ -14326,8 +14326,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// `hMem` must name a memory object of the client (`memGetByHandle`: `OBJECT_NOT_FOUND` for no
     /// object, `INVALID_OBJECT_HANDLE` for one that is not memory), then the session joins its
     /// GPU's list with the client's process id. Stock maps the first `NVENC_SESSION_INFO_SIZE_V1`
-    /// bytes of `hMem`, makes the session a dependant of it and starts a 1 Hz pass over it; nvdriver
-    /// does none of that yet (stock divergence SD-287).
+    /// bytes of `hMem` (`memdescMap`: `INVALID_ARGUMENT` for a shorter object), makes the session a
+    /// dependant of it, so freeing the memory frees the session, and starts a 1 Hz pass over it;
+    /// nvdriver checks the length and keeps the dependency, but does not read the buffer yet
+    /// (stock divergence SD-3099).
     #[inline(never)]
     fn construct_nvenc_session(
         &mut self,
@@ -14352,6 +14354,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 status::OBJECT_NOT_FOUND
             };
         }
+        // `memdescMap(.., 0, NVENC_SESSION_INFO_SIZE_V1, ..)`: `Offset + Size <= memdescGetSize`
+        // (mem_desc.c :1501).
+        if alloc.has_stats_buffer()
+            && self
+                .classes
+                .memory
+                .find(object.client, alloc.h_mem)
+                .is_some_and(|m| m.size < nvenc_session::STATS_BUFFER_BYTES as u64)
+        {
+            return status::INVALID_ARGUMENT;
+        }
         let gpu = self
             .classes
             .find(object.client, object.parent)
@@ -14367,6 +14380,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let st = self.child(object, Kind::BinaryApi);
         if st != status::OK {
             self.classes.nvenc.remove(object.client, object.handle);
+            return st;
+        }
+        if alloc.has_stats_buffer() {
+            let memory_id = memory_id32(self.classes.memory.object_id(object.client, alloc.h_mem));
+            self.classes
+                .nvenc
+                .bind_stats_memory(object.client, object.handle, memory_id);
         }
         st
     }
@@ -15605,6 +15625,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         } else {
             0
         };
+        // A `_VER_1` NVENC session depends on its stats buffer (`refAddDependant`, nvencsession.c :125-135).
+        if self.classes.nvenc.any_on_memory(client, handle, memory_id) {
+            return true;
+        }
         if memory_id != 0
             && self.classes.ctxdmas_live != 0
             && self.classes.entries().any(|entry| {
@@ -15661,6 +15685,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 return true;
             }
+        }
+        // A `_VER_1` NVENC session depends on the stats buffer it named at construction.
+        if candidate.class == CLASS_NVENC_SW_SESSION
+            && self.classes.nvenc.depends_on_memory(
+                client,
+                candidate.handle,
+                object.handle,
+                memory_id32(self.classes.memory.object_id(client, object.handle)),
+            )
+        {
+            return true;
         }
         // A context DMA depends on its memory (context_dma.c `ctxdmaConstruct`), so freeing the
         // memory frees the context DMA and, through it, a channel naming it as notifier. Only the

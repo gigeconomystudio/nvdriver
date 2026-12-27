@@ -37284,7 +37284,7 @@ fn nvenc_session_version_1_needs_a_memory_object() {
     node.gpu_open(0).unwrap();
     let who = caller(0, false, 1);
     let (client, device, subdevice) = nvenc_client(&mut node, &who);
-    let (res, memory) = alloc_for_client(&mut node, &who, client, device, 0x70, &[0; 24]);
+    let (res, memory) = nvenc_stats_memory(&mut node, &who, client, device, STATS_V1_BYTES);
     assert_eq!(res, 0);
     for (h_mem, want) in [
         (0xbad, status::OBJECT_NOT_FOUND),
@@ -37326,6 +37326,115 @@ fn nvenc_session_version_1_needs_a_memory_object() {
         &nvenc_alloc_params(0, 1920, 1080, 0, 0xbad),
     );
     assert_eq!(res, 0);
+}
+
+/// `NVENC_SESSION_INFO_SIZE_V1`.
+const STATS_V1_BYTES: u64 = super::nvenc_session::STATS_BUFFER_BYTES as u64;
+
+/// A `0x70` memory object of `bytes` (sized from the word at +8 of its 24-byte parameters).
+fn nvenc_stats_memory(
+    node: &mut Node,
+    who: &Caller,
+    client: u32,
+    device: u32,
+    bytes: u64,
+) -> (u32, u32) {
+    let mut params = [0u8; 24];
+    params[8..16].copy_from_slice(&bytes.to_le_bytes());
+    let (res, memory) = alloc_for_client(node, who, client, device, 0x70, &params);
+    if res == 0 {
+        assert_eq!(
+            node.classes.memory.find(client, memory).map(|m| m.size),
+            Some(bytes)
+        );
+    }
+    (res, memory)
+}
+
+/// `NV_ESC_RM_FREE` of `(client, parent, object)`: its status.
+fn nvenc_free(node: &mut Node, who: &Caller, client: u32, parent: u32, object: u32) -> u32 {
+    let call = Call {
+        caller: *who,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    let mut request = [0u8; 16];
+    request[0..4].copy_from_slice(&client.to_le_bytes());
+    request[4..8].copy_from_slice(&parent.to_le_bytes());
+    request[8..12].copy_from_slice(&object.to_le_bytes());
+    let (result, reply) = escape_call(node, &call, &request, &mut Vec::new());
+    assert_eq!(result, 0);
+    word(&reply, 12)
+}
+
+/// Stock maps `NVENC_SESSION_INFO_SIZE_V1` bytes of a `_VER_1` session's `hMem` (`memdescMap`:
+/// `INVALID_ARGUMENT` for a shorter object) and makes the session a dependant of it: freeing the
+/// memory frees the session, and it leaves the GPU's list.
+#[test]
+fn nvenc_session_version_1_needs_a_whole_stats_buffer_and_goes_with_it() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let (client, device, subdevice) = nvenc_client(&mut node, &who);
+    let (res, short) = nvenc_stats_memory(&mut node, &who, client, device, STATS_V1_BYTES - 0x1000);
+    assert_eq!(res, 0);
+    let session = |node: &mut Node, h_mem| {
+        alloc_for_client(
+            node,
+            &who,
+            client,
+            subdevice,
+            CLASS_NVENC_SW_SESSION,
+            &nvenc_alloc_params(0, 1920, 1080, 1, h_mem),
+        )
+    };
+    assert_eq!(session(&mut node, short).0, status::INVALID_ARGUMENT.0);
+
+    let (res, buffer) = nvenc_stats_memory(&mut node, &who, client, device, STATS_V1_BYTES);
+    assert_eq!(res, 0);
+    let (res, first) = session(&mut node, buffer);
+    assert_eq!(res, 0);
+    let (res, second) = session(&mut node, buffer);
+    assert_eq!(res, 0);
+    let listed = |node: &mut Node| {
+        let mut info = [0u8; 16];
+        info[0..4].copy_from_slice(&512u32.to_le_bytes());
+        info[8..16].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+        let mut table = std::vec![0u8; 512 * 32];
+        let st = nvenc_control(
+            node,
+            &who,
+            [client, subdevice],
+            super::ctrl_ext3::CMD_GPU_016E,
+            &mut info,
+            &mut table,
+        );
+        assert_eq!(st, 0);
+        word(&info, 0)
+    };
+    assert_eq!(listed(&mut node), 2);
+
+    // freeing the buffer frees both sessions with it
+    assert_eq!(nvenc_free(&mut node, &who, client, device, buffer), 0);
+    assert!(node.classes.find(client, first).is_none());
+    assert!(node.classes.find(client, second).is_none());
+    assert_eq!(listed(&mut node), 0);
+
+    // freeing another memory object of the client leaves a session on its own buffer
+    let (res, buffer) = nvenc_stats_memory(&mut node, &who, client, device, STATS_V1_BYTES);
+    assert_eq!(res, 0);
+    let (res, kept) = session(&mut node, buffer);
+    assert_eq!(res, 0);
+    let (res, other) = nvenc_stats_memory(&mut node, &who, client, device, STATS_V1_BYTES);
+    assert_eq!(res, 0);
+    assert_eq!(nvenc_free(&mut node, &who, client, device, other), 0);
+    assert!(node.classes.find(client, kept).is_some());
+    assert_eq!(listed(&mut node), 1);
+    // freeing the session itself leaves its buffer
+    assert_eq!(nvenc_free(&mut node, &who, client, subdevice, kept), 0);
+    assert!(node.classes.memory.find(client, buffer).is_some());
+    assert_eq!(listed(&mut node), 0);
 }
 
 /// On a GA102 run by GSP-RM, `0x2080016e` and `0x2080016d` are CPU-RM's own and list the
