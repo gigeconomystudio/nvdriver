@@ -368,7 +368,10 @@ impl<A: RmAlloc> Table<A> {
         self.retain(|s| s.client != client || s.handle != handle);
     }
 
-    /// The sessions of a freed client.
+    /// The sessions of a freed client that are still listed when its root goes. A client's teardown
+    /// destructs each session first, in the resource server's free order (stock's
+    /// `clientUpdatePendingFreeList`), through [`Self::remove`], so that order decides the
+    /// callback; this sweep finds none of them left.
     pub fn remove_client(&mut self, client: u32) {
         self.retain(|s| s.client != client);
     }

@@ -2869,7 +2869,9 @@ Existing entries keep their original numbers.
   size (`INVALID_ARGUMENT` below 0x3000 bytes, from the memory object's length) and the backing (`GENERIC` for a
   virtual or register object). The session becomes a dependant of the very memory object it named, so freeing the
   memory destructs the session first. The callback registration and removal follow stock's rules per GPU
-  (`nvenc_session::Table`). The kernel node runs one delayed work item (`nv_rs_nvenc_stats_pass`, `rmapi_node.c`)
+  (`nvenc_session::Table`), and a client's teardown destructs its sessions one at a time in stock's free order
+  (`clientUpdatePendingFreeList`, `rs_server.c:961-1013`), so the last one destructed decides the callback as on
+  stock. The kernel node runs one delayed work item (`nv_rs_nvenc_stats_pass`, `rmapi_node.c`)
   under the RM API lock while any GPU's callback is registered: queued one second after the escape that registered it,
   then one second after the end of each run, resting during a system suspend. Each run copies a version-1 session's
   0x3000 bytes into a buffer allocated for the run, like stock's copy, through the pages' kernel mapping
@@ -2884,10 +2886,6 @@ Existing entries keep their original numbers.
   - One work item serves all GPUs, and its period is one second plus the length of a run rather than the GPU timer's
     1 Hz tick; the first run comes one second after the registering escape. The FPS is computed from the encoder's
     timestamps, so the period changes which frames a run covers, not the rate it reports.
-  - A client's teardown removes its sessions in allocation order; whether the last one removed is version 1, which
-    decides whether the callback is removed, follows that order rather than stock's free order
-    (`clientUpdatePendingFreeList`, `rs_server.c:961-1013`: depth first over each parent's children by handle, each
-    prepended to the free list).
   - A session destructed because its memory was freed keeps its handle until it is freed itself, like nvdriver's other
     dependants.
 - **Why:** the RM API keeps no kernel mapping per memory object for its lifetime; reading through the pages' existing

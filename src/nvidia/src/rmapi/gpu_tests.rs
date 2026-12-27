@@ -37503,6 +37503,71 @@ fn nvenc_version_1_sessions_report_their_stats_buffer() {
     assert!(!node.classes.nvenc_stats_pass(&mut os));
 }
 
+/// Freeing a client destructs its sessions in stock's free order, not in allocation order
+/// (`clientUpdatePendingFreeList`, `rs_server.c` :961-1013: depth first over each parent's
+/// children by handle, each prepended to the list), and the last session destructed decides the
+/// callback (:239-245). Here the `_VER_1` session that registered it has the lower handle and was
+/// allocated first, and a `_VER_0` session came after it: in allocation order the `_VER_0` session
+/// would go last and keep the callback; in stock's order the `_VER_1` session goes last and
+/// removes it.
+#[test]
+fn nvenc_client_free_settles_the_callback_in_stocks_free_order() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let mut os = super::channel_tests::TestOs::default();
+    let (client, device, subdevice) = nvenc_client(&mut node, &who);
+    let (buffer, first, second) = (0xcafe_0301, 0xcafe_0310, 0xcafe_0320);
+    let st = nvenc_alloc_with_os(
+        &mut node,
+        &mut os,
+        &who,
+        [client, device, buffer],
+        0x3e,
+        &mut nvenc_sysmem_params(0x3000),
+    );
+    assert_eq!(st, 0);
+    for (session, version) in [(first, 1), (second, 0)] {
+        let st = nvenc_alloc_with_os(
+            &mut node,
+            &mut os,
+            &who,
+            [client, subdevice, session],
+            CLASS_NVENC_SW_SESSION,
+            &mut nvenc_alloc_params(0, 1920, 1080, version, buffer),
+        );
+        assert_eq!(st, 0);
+    }
+    assert!(node.classes.nvenc.pass_armed());
+    let gpu = node.classes.find(client, subdevice).unwrap().gpu_id;
+    assert_eq!(node.classes.nvenc.count(gpu), 2);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    let mut free = [0u8; 0x10];
+    free[0..4].copy_from_slice(&client.to_le_bytes());
+    free[8..12].copy_from_slice(&client.to_le_bytes());
+    let mut writes = UserWrites::default();
+    let rc = node.execute_full(
+        &mut os,
+        &mut super::channel::NoEngine,
+        &call,
+        &mut free,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&free, 12)), (0, 0));
+    assert_eq!(node.classes.nvenc.count(gpu), 0);
+    assert!(
+        !node.classes.nvenc.pass_armed(),
+        "the _VER_1 session went last, as in stock's free order"
+    );
+}
+
 /// On a GA102 run by GSP-RM, `0x2080016e` and `0x2080016d` are CPU-RM's own and list the
 /// session, while `_V2` (`0x208001af`, ROUTE_TO_PHYSICAL) gets GSP-RM's empty list; on a V100 `_V2`
 /// lists it inline. GPU info index 0x31 reports stats reporting enabled on both.
