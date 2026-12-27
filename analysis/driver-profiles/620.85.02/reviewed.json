@@ -177,6 +177,6 @@
  },
  "control:0x4b01b3:0x2080303b": {
   "evidence": "6356b7c57bf5ec89",
-  "note": "NVLINK_PROCESS_INIT_DISABLED_LINKS: 620 widens NV2080_CTRL_NVLINK_LINK_MASK to two words (ctrl2080nvlink.h 580.178.04 :2333, 620.85.02 :2401). nvdriver sends it only to GSP-RM from the kernel during the opt-in NVLink StateLoad, in the booted firmware's layout (nvlink_stateload.rs)."
+  "note": "NVLINK_PROCESS_INIT_DISABLED_LINKS: 620 widens NV2080_CTRL_NVLINK_LINK_MASK to two words (ctrl2080nvlink.h 580.178.04 :2333, 620.85.02 :2401). nvdriver sends it only to GSP-RM from the kernel during the opt-in NVLink StateLoad, in the booted firmware's layout (nvlink_stateload.rs). Layouts compared: 580.178.04 is 32 B as well (the 24 B in the report is the base release 615.71.09): A has a one-word initDisabledLinks at +8 and bSkipHwNvlinkDisable at +24, B a two-word initDisabledLinks at +8 and no bSkipHwNvlinkDisable. On this path stock A sends no disabled links with bSkipHwNvlinkDisable 0 and B zero parameters (kernel_nvlink.c 620.85.02 :2427), so both firmwares get 32 zero bytes, which nvlink_stateload.rs encode_init_disabled sends; the answer is read with the firmware mask width (decode_init_disabled). Nothing to port."
  }
 }
