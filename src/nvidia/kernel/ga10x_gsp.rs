@@ -3424,6 +3424,17 @@ impl Ga10xGsp {
         self.fatal = true;
     }
 
+    /// One more unanswered request would not yet give GSP-RM up ([`Self::rpc_timed_out`]): a request bring-up can do
+    /// without may still be sent without risking the GPU on it.
+    pub(crate) fn optional_rpc_allowed(&self) -> bool {
+        self.rpc_timeouts.saturating_add(1) < RPC_TIMEOUT_RESET_THRESHOLD
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_rpc_timeouts(&mut self, count: u8) {
+        self.rpc_timeouts = count;
+    }
+
     /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
     /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
     /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40.

@@ -4550,7 +4550,9 @@ Existing entries keep their original numbers.
   write statuses; `bSkipChipsetCheck` and `bPcieP2PFuseDisabled` do not exist in R580 and stay false. A GMCAPI 620 or
   later GSP-RM gets the zeroed R620 parameters, as from stock; GSP-RM 615 is not asked (its 4-byte layout is not in a
   public header) and its GPUs keep the zeroed statuses. The read and write statuses decide the P2P caps of a GPU with
-  itself (0x13a self entry, 0x127 and 0x12b for one GPU).
+  itself (0x13a self entry, 0x127 and 0x12b for one GPU). Unlike stock, the request is not sent to a GSP-RM that has
+  already left two requests unanswered in this boot: a third gives it up (SD-40) and the GPU would not come up for a
+  query that only decides P2P caps, so the statuses stay as they were.
   On an RTX 3090 [HW] 580 GSP-RM answers read and write status 1 (`CHIPSET_NOT_SUPPORTED`) with the flag set and
   with it clear alike; stock 620.85.02's own GSP-RM answers 2 (`GPU_NOT_SUPPORTED`; its KernelBif disables P2P only
   on a VF, a Tegra or by `RmForceP2P`, so the 2 is GSP-RM's). So the GPU with itself now has caps 0 as on stock (it

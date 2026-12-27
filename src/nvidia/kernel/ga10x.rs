@@ -5098,7 +5098,9 @@ impl Ga10xGpu {
     /// firmware, stock divergence SD-3353; R620's 5 bytes on a GMCAPI 620 or later). As in stock, the fuse flag is
     /// cleared first, a zero-FB GPU does not ask, and a failure keeps the earlier values (`NV_ASSERT_OR_RETURN_VOID`),
     /// which are the zeroed GPU's at the first bring-up. GSP-RM 615 is not asked: its 4-byte layout is not known, so its
-    /// GPUs keep the zeroed values.
+    /// GPUs keep the zeroed values. Nor is a GSP-RM that has left so many requests unanswered that one more would give it
+    /// up (`Ga10xGsp::optional_rpc_allowed`): the statuses only decide P2P caps, which must not cost the GPU its
+    /// bring-up (`boot_transport_check`), so they keep the earlier values as after a failure.
     ///
     /// [`PcieP2pLayout`]: nv_rs_core::rmapi::client::PcieP2pLayout
     #[inline(never)]
@@ -5116,6 +5118,18 @@ impl Ga10xGpu {
         } else {
             PcieP2pLayout::R580
         };
+        // SAFETY: as in `transport_running`: a non-null `self.gsp` is this GPU's `Ga10xGsp`; one field is read
+        if self.gsp.is_null() || !unsafe { (*self.gsp).optional_rpc_allowed() } {
+            ga10x_gsp::note(
+                self.pci,
+                b"PCIe P2P caps: not asked, one more unanswered request would give GSP-RM up\0",
+                0,
+                0,
+                0,
+                0,
+            );
+            return;
+        }
         let mut p = PcieP2pCaps::request(layout);
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         let rc = self.rm_control_with_copyback(c, s, PcieP2pCaps::CMD, &mut p[..layout.bytes()]);
@@ -8216,8 +8230,9 @@ mod tests {
 
     /// Bring-up asks the 580 firmware for the GPU's PCIe P2P statuses once, with R580's 3 bytes and the switch flag a
     /// one-GPU mask has (`[1, 0, 0]`), and keeps what GSP-RM answers; a refusal or a reply without the parameters keeps
-    /// the zeroed values, and the fuse flag is cleared first. GSP-RM 615 is not asked. (The R620 request of a GMCAPI
-    /// 620 or later is checked in `PcieP2pCaps`'s own tests; this transport answers R580 framing only.)
+    /// the zeroed values, and the fuse flag is cleared first. GSP-RM 615 is not asked, nor a GSP-RM that has left two
+    /// requests unanswered: a third would give it up and fail the bring-up. (The R620 request of a GMCAPI 620 or later
+    /// is checked in `PcieP2pCaps`'s own tests; this transport answers R580 framing only.)
     #[test]
     fn bring_up_asks_gsp_rm_for_the_pcie_p2p_statuses() {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
@@ -8237,39 +8252,44 @@ mod tests {
         let refused = nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
         let none = PcieP2pCaps::default();
         let geforce = PcieP2pCaps { read: 1, write: 1, ..none };
-        // (GMCAPI release, GSP-RM's reply, the request sent, the statuses kept)
-        let cases: [(Option<u32>, Option<std::vec::Vec<u8>>, &[u8], PcieP2pCaps); 4] = [
-            (None, Some(reply(3, 0)), &[1, 0, 0], geforce),
-            (None, Some(reply(3, refused)), &[1, 0, 0], none),
-            (None, Some(reply(0, 0)), &[1, 0, 0], none),
-            (Some(615), None, &[], none),
+        // (GMCAPI release, requests GSP-RM left unanswered, its reply, the request sent, the statuses kept)
+        let cases: [(Option<u32>, u8, Option<std::vec::Vec<u8>>, &[u8], PcieP2pCaps); 6] = [
+            (None, 0, Some(reply(3, 0)), &[1, 0, 0], geforce),
+            (None, 0, Some(reply(3, refused)), &[1, 0, 0], none),
+            (None, 0, Some(reply(0, 0)), &[1, 0, 0], none),
+            (Some(615), 0, None, &[], none),
+            (None, 1, Some(reply(3, 0)), &[1, 0, 0], geforce),
+            (None, 2, None, &[], none),
         ];
-        for (gmc, answer, request, expected) in cases {
+        for (gmc, timeouts, answer, request, expected) in cases {
             let replies: std::vec::Vec<(u32, &[u8])> =
                 answer.iter().map(|r| (function::GSP_RM_CONTROL, &r[..])).collect();
             nv_rs_core::profile::select(gmc.map(|major| release(major).expect("compiled-in release")));
             crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                 gsp.gmc = gmc.is_some();
+                gsp.set_test_rpc_timeouts(timeouts);
                 let caps = with_test_control_gpu(0x0007_0ab8, gsp, || {
                     let g = get(0x0007_0ab8).unwrap();
                     g.pcie_p2p.fuse_disabled = true;
                     g.init_pcie_p2p_caps();
                     g.pcie_p2p
                 });
-                assert_eq!(caps, expected, "{gmc:?}, reply {:?}", answer.as_ref().map(|r| r.len()));
+                let what = (gmc, timeouts, answer.as_ref().map(|r| r.len()));
+                assert_eq!(caps, expected, "{what:?}");
                 if request.is_empty() {
-                    assert_eq!(gsp.test_cmdq_writes(), 0, "GSP-RM 615 is not asked");
+                    assert_eq!(gsp.test_cmdq_writes(), 0, "not asked: {what:?}");
                     return;
                 }
                 assert_eq!(gsp.test_cmdq_writes(), 1, "one RPC");
                 let sent = gsp.test_cmdq_payload(0, H + request.len());
                 assert_eq!(fw::rd32(&sent, 8).unwrap(), 0x2080_0ab8, "command");
                 assert_eq!(fw::rd32(&sent, 16).unwrap() as usize, request.len(), "parameter size");
-                assert_eq!(&sent[H..], request, "{gmc:?}");
+                assert_eq!(&sent[H..], request, "{what:?}");
             });
         }
         nv_rs_core::profile::select(None);
     }
+
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {
