@@ -1855,7 +1855,8 @@ Existing entries keep their original numbers.
   `0x20800a8e`) ends it, as stock then treats KernelNvlink as absent; a refused `0x20800a90` or `0x20800a93` is
   logged and the next query is still sent. Its requests are optional (`Ga10xGpu::optional_rpcs`): one GSP-RM leaves
   unanswered is logged but not counted toward the three that give GSP-RM up (SD-40), where stock counts every
-  request; it is not sent once a request went unanswered and stops at its first transport error.
+  request; it is not sent once a request went unanswered, counted or optional (`Ga10xGsp::any_unanswered`), and
+  stops at its first transport error.
 - **Why:** to see what GSP-RM reports on a GSP-route GPU when the CPU side has sent it nothing, before any of the
   StateLoad, training and peer setup steps are written. The probe needs only controls whose stock use is a query.
 - **Stock's likely reason:** guess: stock asks for the state of links it has set up itself, and has no use for a view
