@@ -687,14 +687,14 @@ class DriverBenchTest(unittest.TestCase):
                 if name == "cuCtxSynchronize" and (self.drain_fails or self.operations.count(name) == 1):
                     raise cuda.CudaError(999, name)
 
-        for mode, copy in (("d2d", "cuMemcpyDtoD_v2"), ("pageable", "cuMemcpyHtoD_v2")):
+        for mode, copy_op in (("d2d", "cuMemcpyDtoD_v2"), ("pageable", "cuMemcpyHtoD_v2")):
             for drain_fails in (False, True):
                 with self.subTest(mode=mode, drain_fails=drain_fails):
                     cu = FakeCuda(drain_fails)
                     with (patch.object(cuda, "TRANSFER_BYTES", 4),
                           self.assertRaises(cuda.ProbeError if drain_fails else cuda.CudaError)):
                         cuda.transfer(cu, 1, Mock(return_value=nullcontext(Mock())), mode)
-                    expected = [copy, "cuCtxSynchronize", "cuCtxSynchronize"]
+                    expected = [copy_op, "cuCtxSynchronize", "cuCtxSynchronize"]
                     if not drain_fails:
                         expected += ["cuMemFree_v2"] * (2 if mode == "d2d" else 1) + ["cuCtxDestroy_v2"]
                     self.assertEqual(cu.operations, expected)
@@ -1128,6 +1128,40 @@ class DriverBenchTest(unittest.TestCase):
                                              "--field-report", "--result-link", link]), 0)
             field = (out / "field-report-benchmark.md").read_text()
             self.assertTrue(field.endswith(f"[Benchmark result.json]({link})\n"))
+
+    def test_shared_results_keep_visible_and_pre_redaction_mismatches(self):
+        rate = "llm_cuda_tg128_tps"
+        stock = capture("nvidia", {"init_us": samples([100] * 5), rate: samples([30] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([50] * 5), rate: samples([60] * 5)})
+        for run in (stock, candidate):
+            run["driver"]["pci_device_id"] = "10de:2207"
+            run["llm"] = {"cuda": {"model": {"sha256": "a" * 64}}}
+        saved = bench.comparison_context(stock, candidate)
+        bundle = {"schema": 1, "runs": [stock, candidate], "comparison": saved}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "pair.json"
+
+            def check(better):
+                path.write_text(json.dumps(bundle))
+                bundles = list(results_table.read_bundles(root))
+                self.assertIn(f"| {better} | 0 | 0 | [B](pair.json) |", results_table.render(root, bundles))
+                combined = results_table.render_combined(bundles)
+                self.assertEqual(combined.count("× better"), better)
+                if better < 2:
+                    self.assertIn("different workloads", combined)
+
+            check(2)
+            with self.subTest(mismatch="model"):
+                candidate["llm"]["cuda"]["model"]["sha256"] = "b" * 64
+                check(1)  # Only the CUDA startup timing still matches.
+            with self.subTest(mismatch="device"):
+                candidate["driver"]["pci_device_id"] = "10de:2206"
+                check(0)
+            with self.subTest(mismatch="redacted PCI address"):
+                candidate["driver"]["pci_device_id"] = "10de:2207"
+                saved["hardware_mismatch"] = True
+                check(0)
 
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {
