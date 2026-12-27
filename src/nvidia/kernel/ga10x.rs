@@ -5245,9 +5245,11 @@ impl Ga10xGpu {
         }
         // optional (`uvm_kchan=1`): a failure only leaves the GPU without the UVM kernel channel
         crate::uvm_kchan::bring_up(self);
-        // opt-in (`ga10x_nvlink=probe`) and read-only, and the last request of the boot: skipped once a request went
-        // unanswered and stopped at its first transport error, so one unanswered probe request leaves no later boot
-        // request to reach the unanswered-request limit
+        // opt-in (`ga10x_nvlink=probe`) and read-only, and the last request of `boot_rm`: skipped once a request went
+        // unanswered and stopped at its first transport error, so it adds at most one unanswered request and is never
+        // itself the one that gives GSP-RM up. That one counts toward the session's limit like any other (SD-40): so does
+        // stock's own `GET_NVLINK_DEVICE_INFO`, sent at KernelNvlink's construction on every boot of a GPU with NVLink
+        // (SD-300). Later requests, `publish_facts`' among them, find the count where it left it.
         let _ = self.nvlink_probe();
         // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
         nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
