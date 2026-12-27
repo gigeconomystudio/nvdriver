@@ -4477,14 +4477,16 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
-    /// object or pin holds it any more (as the free of its last handle would have).
+    /// object or pin holds it any more (as the free of its last handle would have). The
+    /// free of a pinned handle staged no scrub, so video frames are scrubbed here before
+    /// the allocator may grant them again.
     pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if pin & 0xf000_0000 != PIN_HANDLES {
             return;
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
-                self.release_video_scatter(object.backing);
+                super::channel::release_video_final(self, engine, object.gpu, object.backing);
                 release(&object, os, engine);
             }
         }
