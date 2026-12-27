@@ -448,14 +448,17 @@ fn vram_limit_fb_region_reply_matches_heap_size_pma_term() {
 #[test]
 fn the_default_area_withholds_what_the_stock_cpu_rm_reserves() {
     use crate::gpu::chip_arch::ArchFamily;
-    use crate::gpu::ga10x_gsp::{bar1_usable_and_pt_bytes, plan_internal_vram_split, InternalVramSpec};
+    use crate::gpu::ga10x_gsp::{
+        bar1_usable_and_pt_bytes, plan_internal_vram_split, InternalVramSpec,
+    };
     let mib = 1u64 << 20;
     let (heap_base, heap_limit) = (0x604_0000u64, 0x5_efad_ffffu64);
     let usable = heap_limit + 1 - heap_base;
     assert_eq!(stock_extra_context(ArchFamily::Ampere, 2, usable), Some(0));
     let stock = reserved_heap(usable, 0x8_0000, 0);
     assert_eq!(stock, 0x5e4_0000);
-    let (bar1_usable, bar1_pt_bytes) = bar1_usable_and_pt_bytes(256 * mib, 24 * 1024 * mib, false).unwrap();
+    let (bar1_usable, bar1_pt_bytes) =
+        bar1_usable_and_pt_bytes(256 * mib, 24 * 1024 * mib, false).unwrap();
     let spec = InternalVramSpec {
         heap_base,
         heap_limit,
@@ -470,7 +473,11 @@ fn the_default_area_withholds_what_the_stock_cpu_rm_reserves() {
     };
     let old = plan_internal_vram_split(spec).unwrap();
     assert_eq!(old.internal_bytes, 126 * mib);
-    let new = plan_internal_vram_split(InternalVramSpec { stock_reserved_heap: stock, ..spec }).unwrap();
+    let new = plan_internal_vram_split(InternalVramSpec {
+        stock_reserved_heap: stock,
+        ..spec
+    })
+    .unwrap();
     assert_eq!(new.internal_bytes, 106 * mib);
     // at the top of the heap in both, the client heap below it
     assert_eq!((old.client_base, new.client_base), (heap_base, heap_base));
@@ -484,10 +491,19 @@ fn the_default_area_withholds_what_the_stock_cpu_rm_reserves() {
 fn stock_extra_context_follows_memmgr_get_max_context_size() {
     use crate::gpu::chip_arch::ArchFamily;
     let gib = 1u64 << 30;
-    assert_eq!(stock_extra_context(ArchFamily::Ampere, 0, 80 * gib), Some(0));
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ampere, 0, 80 * gib),
+        Some(0)
+    );
     assert_eq!(stock_extra_context(ArchFamily::Ada, 2, 24 * gib), Some(0));
-    assert_eq!(stock_extra_context(ArchFamily::Ada, 4, 12 * gib - (1 << 20)), Some(0));
-    assert_eq!(stock_extra_context(ArchFamily::Ada, 4, 11 * gib), Some(10 << 20));
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ada, 4, 12 * gib - (1 << 20)),
+        Some(0)
+    );
+    assert_eq!(
+        stock_extra_context(ArchFamily::Ada, 4, 11 * gib),
+        Some(10 << 20)
+    );
     assert_eq!(stock_extra_context(ArchFamily::Ada, 4, 12 * gib), Some(0));
     assert_eq!(stock_extra_context(ArchFamily::Turing, 2, 24 * gib), None);
     assert_eq!(stock_extra_context(ArchFamily::Hopper, 0, 80 * gib), None);

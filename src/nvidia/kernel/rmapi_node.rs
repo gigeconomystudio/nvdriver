@@ -14743,8 +14743,8 @@ fn spill_take_back(node: &mut Node, g: &mut crate::ga10x::Ga10xGpu, gpu_id: u32,
     }
 }
 
-/// After a confirmed RM_FREE, which may have emptied a lent chunk: [`spill_take_back`] on every GA10x GPU with chunks
-/// lent, so an idle session does not keep them. The caller holds the RM API node's lock.
+/// After a confirmed RM_FREE or a file's close (its clients freed), which may have emptied a lent chunk:
+/// [`spill_take_back`] on every GA10x GPU with chunks lent, so an idle session does not keep them. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn spill_after_free(node: &mut Node) {
     crate::ga10x::each_active(|g| {
@@ -17171,6 +17171,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 owner,
             ) as i32;
+            // a process that exits frees its contexts here, not by RM_FREE: a client-heap chunk they emptied goes
+            // back as after a free (`spill_after_free`, stock divergence SD-102), before RUSD shows the memory
+            spill_after_free(&mut *node);
             // the RUSD objects of the closed clients drop out of what GSP-RM polls, and RUSD's memory sections
             // show what their memory gave back
             crate::gsp_route::rusd_reconcile(&mut *node);
