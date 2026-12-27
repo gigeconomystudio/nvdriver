@@ -22,6 +22,9 @@ pub struct PeerWindow {
     /// Opaque device handles of both GPUs for the mapper (the kernel's `struct nv_rs_pci` leases).
     pub local_dev: usize,
     pub owner_dev: usize,
+    /// Which probe of `owner` the window belongs to, unique for the module's life. A removed owner that is probed
+    /// again can get the same device handle, GPU ID and BAR back: its new windows are still not its retired ones.
+    pub owner_probe: u64,
     /// CPU physical address and size of the window.
     pub phys: u64,
     pub size: u64,
@@ -35,6 +38,7 @@ impl PeerWindow {
             && self.owner == other.owner
             && self.local_dev == other.local_dev
             && self.owner_dev == other.owner_dev
+            && self.owner_probe == other.owner_probe
             && self.phys == other.phys
             && self.size == other.size
     }
@@ -249,6 +253,7 @@ mod tests {
             owner,
             local_dev: 0x1000 + local as usize,
             owner_dev: 0x1000 + owner as usize,
+            owner_probe: 1,
             phys: PHYS,
             size: SIZE,
         }
@@ -406,6 +411,34 @@ mod tests {
         assert_eq!(table.release_local(&mut m, 3, true), 1);
         assert_eq!(m.unmaps[1..], [(cb, 0x20_0000_0000)]);
         assert_eq!(table.len(), 1);
+    }
+
+    /// A removed owner probed again while the accessing GPU stays: the same device handle, GPU ID and BAR can come
+    /// back, but the new probe's window is not the retired one. It gets a mapping of its own; the retired one still
+    /// gives no address and stays until the accessing GPU ends, which unmaps both.
+    #[test]
+    fn a_reprobed_owner_gets_a_new_mapping_beside_its_retired_one() {
+        let (mut table, mut m) = (PeerIovaTable::new(), Recorder::default());
+        let old = window(1, 2);
+        let new = PeerWindow {
+            owner_probe: 2,
+            ..old
+        };
+        assert_eq!(
+            table.bus_addr(&mut m, &old, true, 0, 0x1000),
+            Some(0x10_0000_0000)
+        );
+        assert_eq!(table.retire_owner(2), 1);
+        assert_eq!(table.bus_addr(&mut m, &old, true, 0, 0x1000), None);
+        assert_eq!(
+            table.bus_addr(&mut m, &new, true, 0x1000, 0x1000),
+            Some(0x20_0000_1000)
+        );
+        assert_eq!(table.bus_addr(&mut m, &old, true, 0, 0x1000), None);
+        assert_eq!((m.maps.len(), table.len()), (2, 2));
+        assert_eq!(table.release_local(&mut m, 1, true), 2);
+        assert_eq!(m.unmaps, [(old, 0x10_0000_0000), (new, 0x20_0000_0000)]);
+        assert!(table.is_empty());
     }
 
     #[test]

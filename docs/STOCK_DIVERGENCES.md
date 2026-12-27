@@ -1942,7 +1942,9 @@ Existing entries keep their original numbers.
   accessing GPU's page tables, it is unmapped only when nothing there can use it: when the accessing GPU ends with its
   DMA confirmed stopped, and at module unload. An accessing GPU that ends without that confirmation keeps its
   mappings for good, like its other DMA mappings (`dma_leaked`). A removed owner only retires its windows: no new
-  address comes from them, and each mapping stays until its accessing GPU ends. Either way the IOMMU never gives a
+  address comes from them, and each mapping stays until its accessing GPU ends. A window is keyed by the owner's probe
+  (`Ga10xGpu::probe`), so an owner removed and probed again gets new mappings beside its retired ones even when its
+  device handle, GPU ID and BAR are the same. Either way the IOMMU never gives a
   freed IOVA to another mapping that a stale peer PTE would then reach. A refused mapping is remembered and not retried
   until the accessing GPU ends. A GPU not behind a translating IOMMU keeps the physical address. The caps (0x127
   `0x47`, 0x12b matrix), `NV50_P2P` and nvdriver's UVM report P2P for such a pair before any mapping is tried. Stock
@@ -1956,8 +1958,8 @@ Existing entries keep their original numbers.
   reachable after its last user. *(guess)*
 - **Suspect it when:** with `force_p2p=0x811` behind an IOMMU, `canAccessPeer` is 1 but a peer copy or map fails
   (the log has `P2P: peer BAR1 not mapped through the IOMMU`, and the peer map returns `INVALID_STATE`); a peer map
-  fails after the peer was removed and added again while the accessing GPU stayed up (the retired window gives no
-  address); the log has `P2P: peer BAR1 IOMMU mapping kept` (an unconfirmed end); peer access works with nvdriver's
+  fails after the peer was removed and added again while the accessing GPU stayed up (the new probe's window should
+  get its own mapping); the log has `P2P: peer BAR1 IOMMU mapping kept` (an unconfirmed end); peer access works with nvdriver's
   UVM but not with stock UVM loaded on top; or IOVA space or IOMMU page tables run short with many GPUs.
 - **Code:** `src/nvidia/src/rmapi/peer_iova.rs` (`PeerIovaTable`), `src/nvidia/kernel/peer_iova.rs`,
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_peer_bar1`), `src/nvidia/src/rmapi/system.rs` (`pcie_p2p_remap_pair`),

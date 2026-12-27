@@ -1052,9 +1052,18 @@ impl nvlink_gsp::ProbeLog for NvlinkLog {
     }
 }
 
+/// A new [`Ga10xGpu::probe`]: 1, 2, ... for the module's life (0 is a record no boot set up).
+fn next_probe() -> u64 {
+    static PROBES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    PROBES.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
+    /// This record's probe of its GPU: unique for the module's life ([`next_probe`]), so a GPU removed and probed again
+    /// is told apart from its earlier probe even with the same ID and device handle (peer IOVA windows, SD-3566).
+    pub probe: u64,
     /// Linux PAGE_SIZE used by nv_rs_rmapi_os_page_dma, independent of GPU pages.
     pub host_page_size: u64,
     pub pci: *mut c_void,
@@ -7478,6 +7487,7 @@ fn boot(
         let g = h.get();
         g.ev = ev.into_raw();
         g.gpu_id = gpu_id;
+        g.probe = next_probe();
         g.pci = pci;
         g.init_ns = ga10x_gsp::now_ns();
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);

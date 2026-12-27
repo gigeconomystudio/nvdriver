@@ -100,6 +100,7 @@ fn bar1_bus_addr_with(local: u32, owner: u32, vram_off: u64, len: u64, translati
         owner,
         local_dev,
         owner_dev: g.pci as usize,
+        owner_probe: g.probe,
         phys: g.mem.bar1_phys,
         size: g.mem.bar1_mapped,
     };
@@ -208,13 +209,22 @@ mod tests {
             assert_eq!(counts(), (2, 1, 0xb000, IOVA));
             assert_eq!(table().len(), 1);
             assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_none());
-            // A's end unmaps it, on A's device
+            // B probed again, same handle, ID and BAR: the new probe's window gets a mapping of its own, the retired one
+            // still none
+            ga10x::get(B).unwrap().probe += 1;
+            assert_eq!(bar1_bus_addr_with(A, B, 0, 0x1000, true), Some(IOVA));
+            assert_eq!(counts(), (3, 1, 0xa000, PHYS + u64::from(B)));
+            assert_eq!(table().len(), 2);
+            ga10x::get(B).unwrap().probe -= 1;
+            assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_none());
+            ga10x::get(B).unwrap().probe += 1;
+            // A's end unmaps both, on A's device
             local_ends(A, true);
-            assert_eq!(counts(), (2, 2, 0xa000, IOVA));
+            assert_eq!(counts(), (3, 3, 0xa000, IOVA));
             assert!(table().is_empty());
             assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_some());
             release_all();
-            assert_eq!(counts().1, 3);
+            assert_eq!(counts().1, 4);
         });
     }
 
