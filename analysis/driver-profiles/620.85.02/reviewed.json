@@ -165,6 +165,6 @@
  },
  "control:0x4b01b3:0x20800a93": {
   "evidence": "482a849142e7ee4b",
-  "note": "INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO grew 3880 -> 7728 B (link arrays 64 -> 128, ctrl2080internal.h 580.178.04 :5163, 620.85.02 :5254). nvdriver sends it only to GSP-RM from the kernel (ga10x_nvlink probe/status), never on a userspace caller's behalf, in the layout of the booted GSP-RM firmware (nvlink_gsp.rs Layout::for_firmware)."
+  "note": "INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO grew 3880 -> 7728 B (link arrays 64 -> 128, ctrl2080internal.h 580.178.04 :5163, 620.85.02 :5254). nvdriver sends it only to GSP-RM from the kernel (ga10x_nvlink probe/status), never on a userspace caller's behalf, in the layout of the booted GSP-RM firmware (nvlink_gsp.rs Layout::for_firmware). Size correction: 3880 B is the size in the base release 615.71.09; 580.178.04 is 3616 B (linkInfo[64] of 56 B at +32), 620.85.02 7728 B (two-word links mask, enabledNvlpwMask at +32, linkInfo[128] of 60 B at +48). nvlink_gsp.rs sends 3616 B to 580 firmware and 7728 B to 620 firmware (Layout lc_bytes); no userspace size reaches it."
  }
 }
