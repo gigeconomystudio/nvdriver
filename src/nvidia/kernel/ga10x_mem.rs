@@ -1918,13 +1918,15 @@ impl Ga10xMem {
 
 /// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways.
 /// On non-ReBAR GPUs (`fw::plan_gsp_dynamic_bar1`, both MMU v2 and MMU v3), keeps `[0, static_end)`
-/// permanently 1:1 (covering GSP-RM reserved low VRAM, `pt_wc`, and a static client prefix) and
-/// activates `dyn_bar1` over `[static_end, vram - 4 KiB)` to map arbitrary physical VRAM addresses
-/// across the full VRAM heap (strictly below the v3 2 MiB doorbell slot at `vram`).
-/// When BAR1 stops below the client heap (`client_base >= vram`) the static prefix holds only the
-/// minimum 2 MiB and there is no static client page: the root switch is then verified by the dynamic
-/// BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed activation
-/// fails this open instead of continuing without a client mapping.
+/// permanently 1:1 (the 2 MiB minimum, `pt_wc` when the area lies inside BAR1, and a static client
+/// prefix only when the client heap starts inside that) and activates `dyn_bar1` over
+/// `[dynamic_va_start, vram - 4 KiB)` to map arbitrary physical VRAM addresses across the full VRAM
+/// heap (strictly below the v3 2 MiB doorbell slot at `vram`).
+/// When the client heap starts above the static prefix (an area above BAR1, or BAR1 stopping below the
+/// client heap) there is no static client page: the root switch is then verified through the
+/// page-table slot (`pt_slot_check`, a page of the area at the top of the slot), or, without a slot, by
+/// the dynamic BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed
+/// activation without a verified root fails this open instead of continuing without a client mapping.
 /// The extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure
 /// the tables go back (and dynamic BAR1 falls back cleanly to static 1:1 if its probe fails).
 #[inline(never)]
@@ -1973,17 +1975,6 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
         static_only,
     );
     let static_end = dyn_plan.map_or(vram, |p| p.static_end);
-    // `bar1_check(static_end)` needs a client page inside the static prefix. A BAR1 that stops
-    // below the client heap (`client_base >= vram`) has none: the plan is accepted for exactly
-    // that geometry and its root switch is verified by `bar1_dyn_check` in
-    // `activate_dynamic_bar1` instead.
-    let static_verify = fw::bar1_plan_has_static_client_probe(
-        vram,
-        static_end,
-        g.mem.client_base,
-        g.mem.client_last,
-    );
-    let dyn_verified = dyn_plan.is_some() && !static_verify;
     // the top of the kernel-side area in the BAR1 space the plan left for it (2 MiB entries)
     let pt_slot = dyn_plan.map_or(0, |p| p.dynamic_va_start - p.static_end);
     let pt_slot_fb = g.mem.int_top.saturating_sub(pt_slot);
@@ -1992,6 +1983,19 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
     } else {
         0
     };
+    // `bar1_check(static_end)` needs a client page inside the static prefix. A client heap that
+    // starts above the prefix has none: its root switch is verified through the page-table slot
+    // when the plan has one (so a failed dynamic activation can still fall back to static 1:1),
+    // else by `bar1_dyn_check` in `activate_dynamic_bar1`.
+    let static_verify = fw::bar1_plan_has_static_client_probe(
+        vram,
+        static_end,
+        g.mem.client_base,
+        g.mem.client_last,
+    );
+    let slot_verify = !static_verify && pt_slot != 0;
+    let root_verified = static_verify || slot_verify;
+    let dyn_verified = dyn_plan.is_some() && !root_verified;
     // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3.
     // Place them at the top of the internal pool so `int_floor + 0` stays free for aligned GR globals.
     let uppers: u64 = if g.mem.v3 { 3 } else { 2 };
@@ -2064,6 +2068,8 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
         |g| {
             if static_verify {
                 bar1_check(g, static_end)
+            } else if slot_verify {
+                pt_slot_check(g, pt_slot_fb, static_end)
             } else if dyn_verified {
                 Ok(())
             } else {
@@ -2129,12 +2135,13 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
                     // page ownership tracked so GPU teardown can retry unlinking and reclaim.
                     g.dyn_bar1.deactivate_retaining_pt_pages();
                 }
-                if !static_verify {
-                    // No static client page exists to carry the boot round-trip probe: fail the
-                    // open closed instead of continuing with an unverified client mapping. The
-                    // root switch was deferred to this activation, so put the saved `old` root
-                    // back before returning; free our tables and withdraw the early static BAR1
-                    // ceiling only once that restore + BAR1 invalidate succeeded. If either fails,
+                if !root_verified {
+                    // Neither a static client page nor the page-table slot carried a boot
+                    // round-trip probe: fail the open closed instead of continuing with an
+                    // unverified client mapping. The root switch was deferred to this activation,
+                    // so put the saved `old` root back before returning; free our tables and
+                    // withdraw the early static BAR1 ceiling only once that restore + BAR1
+                    // invalidate succeeded. If either fails,
                     // the tables stay allocated and the ceiling stays published (fail closed),
                     // since the GPU may still walk the replacement root.
                     if kind
@@ -2321,19 +2328,58 @@ fn log_bar1_failure_diag(g: &Ga10xGpu, kind: fw::Bar1Invalidate, top_pd_pa: u64,
     }
 }
 
-/// [`Ga10xMem::map_pt_wc`] for the top of an area above BAR1, after a word went both ways through the
-/// slot. Without the window page tables stay in system memory.
+/// A word both ways between the BAR0 window and the page-table slot (the top of an area above BAR1 from
+/// `floor`, at BAR1 `bar1_va`), through the area's highest free page. `None`: no free page.
 #[inline(never)]
-fn map_pt_slot(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) {
-    let Some(page) = g.mem.alloc_top(0x1000, 0x1000) else {
-        return;
-    };
+fn pt_slot_probe(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) -> Option<Result<(u32, u32), i32>> {
+    let page = g.mem.alloc_top(0x1000, 0x1000)?;
     let probe = if page >= floor {
         bar1_roundtrip_probe(g, page, bar1_va + (page - floor))
     } else {
         Err(ENOMEM)
     };
     g.mem.free(page, 0x1000);
+    Some(probe)
+}
+
+/// The root switch's check when the static prefix holds no client page (stock divergence SD-161):
+/// [`pt_slot_probe`] instead of [`bar1_check`].
+#[inline(never)]
+fn pt_slot_check(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) -> Result<(), i32> {
+    let words = pt_slot_probe(g, floor, bar1_va).unwrap_or(Err(ENOMEM))?;
+    probe_passed(
+        g,
+        b"BAR1 check through the page-table slot: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
+        words,
+        floor,
+        bar1_va,
+    )
+}
+
+/// Logs a boot round-trip probe's two words as `what` (with `a`, `b`), and whether both came through.
+#[inline(never)]
+fn probe_passed(
+    g: &Ga10xGpu,
+    what: &'static [u8],
+    (got, back): (u32, u32),
+    a: u64,
+    b: u64,
+) -> Result<(), i32> {
+    crate::ga10x_gsp::note(g.mem.regs.0, what, u64::from(got), u64::from(back), a, b);
+    if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
+        Ok(())
+    } else {
+        Err(EIO)
+    }
+}
+
+/// [`Ga10xMem::map_pt_wc`] for the top of an area above BAR1, after a word went both ways through the
+/// slot. Without the window page tables stay in system memory.
+#[inline(never)]
+fn map_pt_slot(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) {
+    let Some(probe) = pt_slot_probe(g, floor, bar1_va) else {
+        return;
+    };
     match probe {
         Ok((0x6a10_2b1a, 0x51de_0ba1)) => g.mem.map_pt_wc(floor, bar1_va),
         other => {
@@ -2362,20 +2408,14 @@ fn bar1_roundtrip_probe(g: &mut Ga10xGpu, phys: u64, bar1_va: u64) -> Result<(u3
 #[inline(never)]
 fn bar1_check(g: &mut Ga10xGpu, mapped_len: u64) -> Result<(), i32> {
     let va = fw::bar1_probe_va(g.mem.client_base, g.mem.client_last, mapped_len).ok_or(EINVAL)?;
-    let (got, back) = bar1_roundtrip_probe(g, va, va)?;
-    crate::ga10x_gsp::note(
-        g.mem.regs.0,
+    let words = bar1_roundtrip_probe(g, va, va)?;
+    probe_passed(
+        g,
         b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
-        u64::from(got),
-        u64::from(back),
+        words,
         0,
         0,
-    );
-    if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
-        Ok(())
-    } else {
-        Err(EIO)
-    }
+    )
 }
 
 #[inline(never)]
