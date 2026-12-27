@@ -2197,16 +2197,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     }
                 } else {
-                    let Some(window) = memory::cpu_map_window(phys, length) else {
+                    if memory::cpu_map_window(phys, length).is_none() {
                         return status::INVALID_LIMIT;
-                    };
+                    }
                     match os.map_video_with_cookie(object.gpu, phys, length, read_only, descriptor)
                     {
                         Ok((address, cookie, owner)) => {
+                            // The pin holds the whole backing, as on the scatter path: a pin
+                            // of the mapped pages alone is not the object's backing, so the
+                            // last free or unpin of the object would scrub under the map and
+                            // free the rest before the record ends.
                             if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes
-                                    .memory
-                                    .commit_cpu_map_pin(slot, owner, object.gpu, window);
+                                self.classes.memory.commit_cpu_map_pin(
+                                    slot,
+                                    owner,
+                                    object.gpu,
+                                    object.backing,
+                                );
                             }
                             (address, 0, cookie, cookie != 0)
                         }

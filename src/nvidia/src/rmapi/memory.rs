@@ -3955,9 +3955,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
-    /// `(file owner, gpu, backing)` of user BAR1 video maps. The OS keeps the mmap record
-    /// of such a map on the device file until that file is released, so the frames stay
-    /// out of the allocator until then.
+    /// `(file owner, gpu, backing)` of user BAR1 video maps: the whole backing of the mapped
+    /// object. The OS keeps the mmap record of such a map on the device file until that
+    /// file is released, so the frames stay out of the allocator until then.
     cpu_map_pins: Slab<(u64, u32, Backing), 0, A>,
     /// O(1) chained hash index over `export_pins` keyed by `backing_index_key(gpu, backing)`.
     export_pin_index: HandleIndex<A>,
@@ -4416,8 +4416,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// The device file `owner` was released, with its mmap record and its last VMA: its
-    /// CPU map pins end. A scatter chain no object or pin holds any more is released.
-    pub fn release_cpu_map_pins(&mut self, owner: u64, _engine: &mut dyn Engine) {
+    /// CPU map pins end. Video memory no object or pin holds any more is released as the
+    /// free of its last handle would have: that free staged no scrub while a pin held the
+    /// memory, so the frames are scrubbed here before the allocator may grant them again.
+    pub fn release_cpu_map_pins(&mut self, owner: u64, engine: &mut dyn Engine) {
         for i in 0..self.cpu_map_pins.len() {
             if !self.cpu_map_pins[i].is_some_and(|(o, _, _)| o == owner) {
                 continue;
@@ -4426,10 +4428,8 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             self.video_cache_on_remove(gpu, backing);
-            if matches!(backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
-                && !self.has_backing_ref(gpu, backing)
-            {
-                self.release_video_scatter(backing);
+            if !self.has_backing_ref(gpu, backing) {
+                super::channel::release_video_final(self, engine, gpu, backing);
             }
         }
     }
