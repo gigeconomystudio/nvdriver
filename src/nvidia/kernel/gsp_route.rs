@@ -6377,8 +6377,9 @@ fn cc_vidmem_size(node: &mut Node, client: u32, params: &mut [u8]) -> Option<u32
         Ok(heap) => heap,
         Err(st) => return Some(st),
     };
-    params[8..16].copy_from_slice(&0u64.to_le_bytes());
-    params[16..24].copy_from_slice(&(heap.size >> 10).to_le_bytes());
+    wr64(params, 8, 0);
+    // the client heap, which is smaller than stock's PMA by the larger kernel-side area (stock divergence SD-177)
+    wr64(params, 16, heap.size >> 10);
     Some(0)
 }
 
@@ -16229,6 +16230,12 @@ mod tests {
                 assert_eq!(cc_vidmem_size(node, client, &mut params), Some(st));
                 assert!(params[4..].iter().all(|&b| b == 0xa5));
             }
+            // a subdevice of a GPU this route does not drive: not answered here, nothing written
+            insert_test_entry(&mut node.classes, client, 9, 0x2003, Kind::Subdevice, 0);
+            let mut params = [0xa5u8; 24];
+            wr(&mut params, 0, 0x2003);
+            assert_eq!(cc_vidmem_size(node, client, &mut params), None);
+            assert!(params[4..].iter().all(|&b| b == 0xa5));
         });
     }
 
