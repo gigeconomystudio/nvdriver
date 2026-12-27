@@ -1041,11 +1041,12 @@ Existing entries keep their original numbers.
   (`libnvidia-glcore.so.620.85.02` at `0xe07860`, the `VkPhysicalDeviceMemoryBudgetPropertiesEXT` filler: RUSD
   `freePmaMemory` at `0xe07b30`, else `0x20801301` index `0x16` at `0xe07a31`, KiB << 10, plus the usage at
   `0xe07a4f`). On an idle RTX 3090 stock reports a budget of 0x5e46e0000 [O].
-- **nvdriver:** `plan_internal_vram_split` places the kernel pool at the bottom of GSP-RM's heap when the BAR1 and
-  client-space checks allow it, otherwise at the top. `HEAP_FREE` and `freePmaMemory` are the client heap
+- **nvdriver:** `plan_internal_vram_split` places the kernel pool at the bottom of GSP-RM's heap only when a
+  `vram_limit_mb` cap keeps the client heap inside BAR1 and the client-space checks allow it, otherwise at the top
+  (SD-161). `HEAP_FREE` and `freePmaMemory` are the client heap
   (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`). On the measured RTX 3090
   (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so `HEAP_SIZE` is the client
-  heap too), bottom placement would leave less than 128 MiB of BAR1 for clients. The pool at the top is
+  heap too), the client heap reaches past BAR1. The pool at the top is
   126 MiB (0x7e00000 [HW]: 40 GR context
   sets of 0x1ad000 = 66.9 MiB, `heap / 512` = 47.3 MiB for page tables, GR global buffers (0x8f5000 logged plus the
   two access maps), 12 KiB BAR1 tables, 128 KiB display and scrubber, 2 MiB rounding) plus 896 KiB above it that the
@@ -4474,8 +4475,18 @@ Existing entries keep their original numbers.
   `HEAP_SIZE` and `HEAP_FREE`. Both use the non-polled sequence protocol (`gpushareddataWriteStart/Finish`). GSP-RM
   writes neither. On an idle 256 MiB BAR1 Turing board stock reports 2688 KiB of BAR1 in use.
 - **nvdriver:** on the GA10x GSP-RM route with a dynamic BAR1 window (`plan_gsp_dynamic_bar1`), BAR1 VA
-  `[0, static_end)` is a permanent 1:1 map of the bottom of VRAM (106 MiB on a GA102 with a 256 MiB BAR1: GSP-RM's
-  reserved heap, the internal pool and an 8 MiB client prefix), which stock does not have. `0x1d`, `0x1f` and RUSD's
+  `[0, static_end)` is a permanent 1:1 map of the bottom of VRAM, and with the kernel-side area above BAR1 the next
+  16 MiB (`BAR1_PT_WINDOW`) map the top of the area for page tables; stock has neither. Whenever the client heap
+  reaches past BAR1, `plan_internal_vram_split` puts the area above BAR1, and the prefix keeps a static client page
+  only when the client heap starts inside its 2 MiB minimum, so on a 256 MiB BAR1 the two take 18 MiB and the
+  dynamic window 237.9 MiB (RTX 3060, GSP-RM heap base 49 MiB). Earlier, the prefix also mapped GSP-RM's
+  reserved heap below the client heap, the area when it lay below the client heap, and an 8 MiB client prefix: 132
+  MiB on that RTX 3060, whose RM maps then stopped at 128 MiB and Vulkan's host-visible device-local allocations at
+  125 MiB (stock: 252 MiB and 240-243 MiB), and 106 MiB on a GA102. Without a static client page, a
+  `BAR1_MAPPABLE` modeset allocation fails closed as on GV100 and its caller maps through dynamic BAR1, writable
+  user and kernel maps of video memory all take dynamic BAR1 VA, CPU zeroing without the scrubber goes through the
+  BAR0 window, and BAR1 PCIe P2P (`ga10x_peer_bar1`) has no static range; the root switch is verified through the
+  page-table window. `0x1d`, `0x1f` and RUSD's
   `bar1AvailSize` are the aperture less stock's idle 2688 KiB less what the dynamic window maps (`0x1f` also less
   64 KiB and the window's free space outside its largest block); RUSD's `bar1Size` is the aperture
   (`gpu::bar1_stats`). Before, `0x1d` was the window's free space, so the prefix counted as used. The 2688 KiB is
@@ -4495,10 +4506,15 @@ Existing entries keep their original numbers.
   `FB_GET_INFO` controls and 100,000 reads of an unwritten timestamp.
 - **Stock's likely reason:** not applicable (stock has no static prefix, and its heap is the CPU-RM's own PMA).
 - **Suspect it when:** a program maps more device-local host-visible memory than the window has room for while
-  `BAR1_AVAIL_SIZE` or the Vulkan budget still shows space (the values can claim up to `static_end` - 2688 KiB more
-  than the window can map; the map then fails with `NV_ERR_NO_MEMORY`, as a full BAR1 does on stock); nvidia-smi's
-  BAR1 use differs from stock on a GA10x GPU; a ReBAR GPU's BAR1 budget queries are slow.
+  `BAR1_AVAIL_SIZE` or the Vulkan budget still shows space (the values can claim up to `static_end` plus the
+  page-table window less 2688 KiB more than the window can map, 15.4 MiB on a 256 MiB BAR1; the map then fails with
+  `NV_ERR_NO_MEMORY`, as a full BAR1 does on stock); a small-BAR1 GA10x GPU maps about 14 MiB less video memory
+  through BAR1 than stock; nvidia-smi's BAR1 use differs from stock on a GA10x GPU; a ReBAR GPU's BAR1 budget
+  queries are slow; on a small-BAR1 GPU, the dmesg line `BAR1 check through the page-table slot` shows other words
+  than `6a102b1a 51de0ba1` and the GPU does not open.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`), `src/nvidia/src/rmapi/rusd.rs` (`write_section`),
+  `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`, `plan_gsp_dynamic_bar1`),
+  `src/nvidia/kernel/ga10x_mem.rs` (`bar1_identity`, `pt_slot_check`),
   `src/nvidia/kernel/gsp_route.rs` (`bar1_stats`, `rusd_write_bar1`, `rusd_write_pma`, `rusd_mem_refresh`),
   comments `stock divergence SD-161`.
 
