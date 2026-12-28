@@ -692,14 +692,21 @@ impl Objects {
 // ---- system memory for GPU objects (method buffers, the FECS event buffer) ----
 
 const POOL_CHUNK: u64 = 0x20_0000;
-/// Up to 128 MiB. Each channel group takes two fault method buffers here (GSP-RM's CE method buffer size each): with
-/// 16 chunks (32 MiB), the 129th of 128 concurrent Vulkan clients' groups on an RTX 3060 was refused with
-/// `NV_ERR_NO_MEMORY`, where stock allocates each buffer on its own.
-const POOL_CHUNKS: usize = 64;
+/// Up to 96 MiB. Each channel group takes two fault method buffers here (GSP-RM's CE method buffer size each): with
+/// 16 chunks (32 MiB), some of 128 concurrent Vulkan clients' groups on an RTX 3060 were refused with
+/// `NV_ERR_NO_MEMORY`, where stock allocates each buffer on its own. The chunks share the pool's DMA context, which
+/// holds [`DMA_SLOTS`] allocations, with the direct buffers (`alloc_dma_buf`: the memory manager's pool, the GR global
+/// buffers, the scrub ring), so [`DMA_SLOTS_DIRECT`] slots stay theirs.
+const POOL_CHUNKS: usize = DMA_SLOTS - DMA_SLOTS_DIRECT;
+/// `NV_RS_DMA_SLOTS` in `kernel-open/nvidia/dma_adapter.c`.
+const DMA_SLOTS: usize = 64;
+/// Slots of the pool's DMA context left to direct buffers: eight are in use (one memory-manager pool, six GR global
+/// buffers, one scrub ring).
+const DMA_SLOTS_DIRECT: usize = 16;
 const POOL_PAGES: usize = (POOL_CHUNK >> 12) as usize;
 
-/// Coherent system memory handed to GSP-RM for objects: 2 MiB chunks (one DMA context, allocated as needed and, all
-/// but the first, released once empty), 4 KiB pages, first fit. Valid all-zero.
+/// Coherent system memory handed to GSP-RM for objects: 2 MiB chunks (one DMA context, allocated as needed and kept
+/// until the pool closes, after the firmware has stopped), 4 KiB pages, first fit. Valid all-zero.
 pub(crate) struct SysPool {
     pci: *mut c_void,
     dma: LinuxDma,
@@ -818,9 +825,6 @@ impl SysPool {
             if live && addr >= base && addr + bytes <= base + POOL_CHUNK {
                 let start = ((addr - base) >> 12) as usize;
                 self.mark(c, start, n, false);
-                if c != 0 && self.map[c].iter().all(|&w| w == 0) {
-                    self.chunks[c].free(&mut self.dma);
-                }
                 return;
             }
         }
@@ -7501,11 +7505,12 @@ pub(crate) mod tests {
     unsafe extern "C" {
         fn fixture_gsp_regs(on: bool);
         fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
     }
 
-    /// The pool grows past 16 chunks, and gives a chunk other than the first back once its last page is freed.
+    /// The pool grows past 16 chunks, keeps its chunks until it closes, and leaves the direct buffers their DMA slots.
     #[test]
-    fn the_object_pool_grows_past_sixteen_chunks_and_releases_empty_ones() {
+    fn the_object_pool_grows_past_sixteen_chunks_and_leaves_direct_buffers_their_slots() {
         // SAFETY: the fixture returns a freshly allocated host test PCI handle (or null, checked below).
         let pci = unsafe { fixture_pci_create() };
         assert!(!pci.is_null());
@@ -7517,19 +7522,26 @@ pub(crate) mod tests {
         assert!(POOL_CHUNKS > 16);
         assert!(sys.chunks.iter().all(|c| c.live));
         assert_eq!(sys.alloc(POOL_CHUNK), Err(ENOMEM));
+        // SAFETY: an all-zero DmaBuf is valid (not live).
+        let mut direct: [DmaBuf; DMA_SLOTS_DIRECT] = unsafe { core::mem::zeroed() };
+        for b in direct.iter_mut() {
+            sys.alloc_dma_buf(b, 0x1000).expect("a direct buffer beside a full pool");
+        }
+        for b in direct.iter_mut() {
+            sys.free_dma_buf(b);
+        }
         sys.free(whole[20], POOL_CHUNK);
-        assert!(!sys.chunks[21].live);
-        let again = sys.alloc(POOL_CHUNK).unwrap();
-        assert!(sys.chunks[21].live);
-        sys.free(again, POOL_CHUNK);
-        assert!(!sys.chunks[21].live);
+        assert!(sys.chunks[21].live, "an empty chunk stays until the pool closes");
+        assert_eq!(sys.alloc(POOL_CHUNK), Ok(whole[20]));
         sys.free(first, 0x1000);
-        assert!(sys.chunks[0].live, "the first chunk stays");
         for &a in &whole {
             sys.free(a, POOL_CHUNK);
         }
-        assert_eq!(sys.chunks.iter().filter(|c| c.live).count(), 1);
+        assert!(sys.chunks.iter().all(|c| c.live));
         assert!(sys.close());
+        assert!(sys.chunks.iter().all(|c| !c.live));
+        // SAFETY: `pci` came from `fixture_pci_create` above and the pool no longer uses it.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     pub(crate) const FB_FLUSH: u32 = 0x7_0000;
