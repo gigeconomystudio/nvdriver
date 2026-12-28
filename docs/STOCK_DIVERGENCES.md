@@ -3191,7 +3191,9 @@ Existing entries keep their original numbers.
   once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
   (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
   `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
-  an eighth free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
+  half of it free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
+  Half, not an eighth: each client brings its own page tables, instance blocks and USERD, and with an eighth 32
+  concurrent Vulkan clients filled an 80 MiB area on an RTX 3060 (stock runs 96).
   A page table the full area cannot take comes from a lent chunk (`Ga10xMem::alloc_lent_page`), zeroed and written
   through the BAR0 window like a table outside the BAR1 window; it keeps its chunk lent until it is freed.
 - **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
