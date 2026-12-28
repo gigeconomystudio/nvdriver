@@ -199,12 +199,13 @@ pub(crate) const ZERO_FB_INTERNAL_POOL_BYTES: u64 = 32 << 20;
 
 /// Client-heap video memory lent to the kernel-side area in chunks of this size when the area runs short of
 /// room for context buffers (#2489). Stock CPU-RM places those buffers anywhere in the FB heap (PMA); only
-/// [`Ga10xMem::alloc_ctx`] callers use a chunk, so page tables, instance blocks and USERD stay in the area
-/// (stock divergence SD-102).
+/// [`Ga10xMem::alloc_ctx`] callers and, once the area is full, page tables use a chunk, so instance blocks and USERD
+/// stay in the area (stock divergence SD-102).
 pub(crate) const SPILL_CHUNK: u64 = 32 << 20;
 const SPILL_PAGES: usize = (SPILL_CHUNK >> 12) as usize;
-/// At most this many chunks are lent at once (256 MiB).
-pub(crate) const SPILL_SLOTS: usize = 8;
+/// At most this many chunks are lent at once (1 GiB). Each client's context buffers and page tables take about 3.5
+/// MiB on an RTX 3060, so 96 concurrent Vulkan clients filled 8 chunks (256 MiB) and the area.
+pub(crate) const SPILL_SLOTS: usize = 32;
 
 /// Zeroes `words` one store at a time: the kernel object may not call `memset`.
 fn clear_words(words: &mut [u64]) {
@@ -4437,7 +4438,7 @@ mod tests {
         for i in 0..SPILL_SLOTS as u64 {
             assert!(mem.spill_add(lent + i * SPILL_CHUNK, 100 + i));
         }
-        assert!(!mem.spill_add(lent + 8 * SPILL_CHUNK, 200));
+        assert!(!mem.spill_add(lent + SPILL_SLOTS as u64 * SPILL_CHUNK, 200));
         assert!(!mem.spill_wanted(&[u64::MAX]));
         assert_eq!(mem.alloc_ctx(SPILL_CHUNK, 0x1000), Some(lent));
         let tokens = mem.spill_take_all();
