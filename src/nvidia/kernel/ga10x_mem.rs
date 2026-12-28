@@ -2707,18 +2707,19 @@ impl Ga10xMem {
     /// for instance blocks and USERD, which only the area holds.
     #[inline(never)]
     fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
-        let p = match self.alloc_pt() {
+        // While a chunk is lent, a table takes an area page (the BAR1 window's or another) only above the reserve, and
+        // the reserve only when no chunk has a page.
+        let area_first = !self.any_lent() || self.int_free() >= self.inst_reserve() + 0x1000;
+        let p = if area_first {
+            self.alloc_pt()
+                .or_else(|| self.alloc_inner(0x1000, 0x1000, false, true, false))
+                .or_else(|| self.alloc_lent_page())
+        } else {
+            self.alloc_lent_page().or_else(|| self.alloc_pt())
+        };
+        let p = match p {
             Some(p) => p,
-            None => {
-                let area_first = !self.any_lent() || self.int_free() >= self.inst_reserve() + 0x1000;
-                match area_first.then(|| self.alloc_inner(0x1000, 0x1000, false, true, false)).flatten() {
-                    Some(p) => p,
-                    None => match self.alloc_lent_page() {
-                        Some(p) => p,
-                        None => self.alloc(0x1000, 0x1000)?,
-                    },
-                }
-            }
+            None => self.alloc(0x1000, 0x1000)?,
         };
         self.record_or_free_vas_page(root, p).ok()
     }
@@ -4298,6 +4299,8 @@ mod tests {
     unsafe extern "C" {
         /// The kernel-unit fixture's register window on or off (`tests/kernel-unit`).
         fn fixture_gsp_regs(on: bool);
+        /// Words the fixture's BAR0 fill was asked to zero since the window was last switched on.
+        fn fixture_bar0_zero_words() -> u64;
         /// Whether the fixture's register at `offset` was read or written since the window was last switched on.
         fn fixture_gsp_reg_touched(offset: u64) -> bool;
     }
@@ -4365,10 +4368,13 @@ mod tests {
         assert_eq!(mem.alloc_lent_page(), None);
         assert!(mem.spill_add(lent, 3));
         assert!(!mem.in_lent_chunk(area));
+        // SAFETY: a fixture counter read; the kernel-unit tests run on one thread.
+        let zeroed = unsafe { fixture_bar0_zero_words() };
         let page = mem.alloc_lent_page().unwrap();
         assert_eq!(page, lent);
         assert!(mem.in_lent_chunk(page));
-        assert_eq!(mem.rd32(page + 0xffc), 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { fixture_bar0_zero_words() } - zeroed, 0x400, "the page is zeroed");
         assert_eq!(mem.spill_used, 0x1000);
         // a chunk holding a table is not given back
         assert_eq!(mem.spill_take_empty(&[]), None);
@@ -4377,25 +4383,41 @@ mod tests {
         mem.free(area, 0x1_0000);
         assert_eq!(mem.spill_take_empty(&[]), Some(3));
 
-        // A VA space's tables: from the area down to its reserve for instance blocks and USERD (two pages here) while
-        // a chunk is lent, then from the chunk, and from the reserve only when no chunk has room. All are freed with
-        // the root.
+        // A VA space's tables, the BAR1 window covering the area: from the area down to its reserve for instance
+        // blocks and USERD (two pages here) while a chunk is lent, then from the chunk. Freed with the root, the chunk
+        // can be given back.
         let root = mem.alloc(0x1000, 0x1000).unwrap();
         mem.register_vas_pages(root, &[]).unwrap();
         assert_eq!(mem.inst_reserve(), 0x2000);
+        mem.pt_wc = true;
+        mem.pt_wc_floor = mem.int_floor;
         assert!(mem.spill_add(lent, 4));
         let in_area: std::vec::Vec<u64> = (0..13).map(|_| mem.alloc_vas_page(root).unwrap()).collect();
         assert!(in_area.iter().all(|&p| !mem.in_lent_chunk(p)));
         assert_eq!(mem.int_free(), 0x2000);
         assert_eq!(mem.alloc_vas_page(root), Some(lent));
         assert_eq!(mem.int_free(), 0x2000);
-        let _ = mem.spill_take_all();
-        assert!(mem.alloc_vas_page(root).is_some());
-        assert_eq!(mem.int_free(), 0x1000);
-        assert!(mem.spill_add(lent, 5));
-        mem.spill_alloc(0x1000, 0x1000).unwrap();
+        assert_eq!(mem.spill_take_empty(&[]), None);
         assert!(mem.free_tracked_vas_pages(root));
         assert_eq!(mem.int_free(), 0xf000);
+        assert_eq!(mem.spill_used, 0);
+        assert_eq!(mem.spill_take_empty(&[]), Some(4));
+        mem.pt_wc = false;
+
+        // With every lent chunk full, a table takes a reserve page.
+        mem.register_vas_pages(root, &[]).unwrap();
+        assert!(mem.spill_add(lent, 5));
+        let full = mem.spill_alloc(SPILL_CHUNK, 0x1000).unwrap();
+        let in_area: std::vec::Vec<u64> = (0..13).map(|_| mem.alloc_vas_page(root).unwrap()).collect();
+        assert!(in_area.iter().all(|&p| !mem.in_lent_chunk(p)));
+        assert_eq!(mem.int_free(), 0x2000);
+        let reserve = mem.alloc_vas_page(root).unwrap();
+        assert!(!mem.in_lent_chunk(reserve));
+        assert_eq!(mem.int_free(), 0x1000);
+        assert!(mem.free_tracked_vas_pages(root));
+        mem.free(full, SPILL_CHUNK);
+        assert_eq!(mem.int_free(), 0xf000);
+        assert_eq!(mem.spill_take_empty(&[]), Some(5));
         mem.fini();
         // SAFETY: as above.
         unsafe { fixture_gsp_regs(false) };

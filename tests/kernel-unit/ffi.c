@@ -1572,6 +1572,11 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 256u
 static bool gsp_regs_on;
+/* Words `nv_rs_ga10x_bar0_fill32` was asked to set to zero since the register window was last switched on; the fill
+ * stores nothing. */
+static u64 bar0_zero_words;
+u64 fixture_bar0_zero_words(void);
+u64 fixture_bar0_zero_words(void) { return bar0_zero_words; }
 /* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
 static void *gsp_regs_pci;
 /* One failing register read (`fixture_gsp_read_fails_nth` / `_once`): after `skip` reads of `offset`, the next read returns `rc`. */
@@ -1673,6 +1678,7 @@ static void bar1_get(u64 rel_off, void *dst, u64 bytes)
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    bar0_zero_words = 0;
     tlb_inv_stuck = false;
     pmc_en_set_ignored = false;
     test_irq_bind_fail_once = 0;
@@ -1813,12 +1819,12 @@ static u32 *gsp_reg(u64 offset)
 int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 {
     (void)offset;
-    (void)value;
-    (void)count;
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
         abort();
     }
+    if (!value)
+        bar0_zero_words += count;
     return 0;
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
