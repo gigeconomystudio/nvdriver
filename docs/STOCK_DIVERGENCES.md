@@ -3196,8 +3196,9 @@ Existing entries keep their original numbers.
   through the BAR0 window like a table outside the BAR1 window; it keeps its chunk lent until it is freed.
 - **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
   GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Each client also brings its own page tables: 96 concurrent
-  Vulkan clients on an RTX 3060 (80 MiB area) filled the area and then 8 chunks, about 3.5 MiB a client. Chunks keep the area's own bitmap allocator. `alloc_ctx_zeroed`
-  zeroes every context buffer with the copy engine, since both can hold what an earlier context left. That waits behind
+  Vulkan clients on an RTX 3060 (80 MiB area) filled the area and then 8 chunks, about 3.5 MiB a client. Chunks keep
+  the area's own bitmap allocator. `alloc_ctx_zeroed` zeroes every context buffer with the copy engine, since both
+  can hold what an earlier context left. That waits behind
   queued scrubs, so then the CPU zeroes a buffer of the area through the 1:1 BAR1 window. A lent chunk, or an area above a
   small BAR1, still waits. So does a buffer whose window cannot be mapped.
 - **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
