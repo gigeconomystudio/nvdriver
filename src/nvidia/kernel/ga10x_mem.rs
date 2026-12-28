@@ -2696,14 +2696,46 @@ impl Ga10xMem {
 
     /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
     /// else from the rest of the area: on a card whose BAR1 does not reach the area, a table outside the window is
-    /// read and written through the BAR0 window, which costs several register accesses for each entry.
+    /// read and written through the BAR0 window, which costs several register accesses for each entry. With the area
+    /// full it comes from a lent client-heap chunk (SD-102), written the same way: every client brings its own tables,
+    /// and stock places them anywhere in its heap.
     #[inline(never)]
     fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
         let p = match self.alloc_pt() {
             Some(p) => p,
-            None => self.alloc(0x1000, 0x1000)?,
+            None => match self.alloc_inner(0x1000, 0x1000, false, true, false) {
+                Some(p) => p,
+                None => self.alloc_lent_page()?,
+            },
         };
         self.record_or_free_vas_page(root, p).ok()
+    }
+
+    /// A zeroed 4 KiB page of a lent chunk, for a page table the full area cannot take; `None` (logged) when no chunk
+    /// has one either.
+    #[inline(never)]
+    fn alloc_lent_page(&mut self) -> Option<u64> {
+        let Some(pa) = self.spill_alloc(0x1000, 0x1000) else {
+            crate::ga10x_gsp::error(
+                self.regs.0,
+                b"kernel-side video memory full (in use, wanted, lent in use, chunks lent)\0",
+                self.int_used,
+                0x1000,
+                self.spill_used,
+                self.spill.iter().filter(|c| c.base != 0).count() as u64,
+            );
+            return None;
+        };
+        if self.fill(pa, 0, 0x1000).is_err() {
+            self.free(pa, 0x1000);
+            return None;
+        }
+        Some(pa)
+    }
+
+    /// `pa` lies in a lent chunk.
+    fn in_lent_chunk(&self, pa: u64) -> bool {
+        self.spill.iter().any(|c| c.base != 0 && pa >= c.base && pa - c.base < SPILL_CHUNK)
     }
 
     /// Frees every 4 KiB page-table / directory page tracked in CPU RAM for `root` with zero PCIe
@@ -2732,7 +2764,7 @@ impl Ga10xMem {
         for list in [&mut pages, &mut detached] {
             for i in (0..list.len()).rev() {
                 let pa = list.as_slice()[i];
-                if pa >= self.int_floor && pa < self.int_top {
+                if (pa >= self.int_floor && pa < self.int_top) || self.in_lent_chunk(pa) {
                     self.free(pa, 0x1000);
                 }
             }
@@ -4314,6 +4346,33 @@ mod tests {
         }
         assert_eq!(pages, [2, 3, 15]);
         crate::ga10x_gsp::free(mem.map.cast());
+    }
+
+    /// With the area full, a page table comes from a lent chunk, zeroed; with none lent it is refused.
+    #[test]
+    fn a_page_table_takes_a_lent_chunk_once_the_area_is_full() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        let mut mem = small_area();
+        let lent = 1u64 << 30;
+        let area = mem.alloc(0x1_0000, 0x1000).unwrap();
+        assert_eq!(mem.alloc_lent_page(), None);
+        assert!(mem.spill_add(lent, 3));
+        assert!(!mem.in_lent_chunk(area));
+        let page = mem.alloc_lent_page().unwrap();
+        assert_eq!(page, lent);
+        assert!(mem.in_lent_chunk(page));
+        assert_eq!(mem.rd32(page + 0xffc), 0);
+        assert_eq!(mem.spill_used, 0x1000);
+        // a chunk holding a table is not given back
+        assert_eq!(mem.spill_take_empty(&[]), None);
+        mem.free(page, 0x1000);
+        assert_eq!(mem.spill_used, 0);
+        mem.free(area, 0x1_0000);
+        assert_eq!(mem.spill_take_empty(&[]), Some(3));
+        mem.fini();
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
     }
 
     #[test]
