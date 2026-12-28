@@ -4744,7 +4744,7 @@ impl<A: RmAlloc> Table<A> {
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
-=======
+                super::channel::release_video_final(self, engine, object.gpu, object.backing);
                 release(&object, os, engine);
             }
         }

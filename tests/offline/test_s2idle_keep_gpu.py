@@ -289,6 +289,7 @@ int main(void) {
     compressed = true;
     for (int save = 0; save < 2; ++save) {
         reset(); sleep_save_vram = save; supplied = 0;
+        assert(nv_rs_pmops_prepare(&pdev.dev) == -EBUSY && !asleep && teardowns == 0 && !gate_closed);
         assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && !asleep && teardowns == 0 && !gate_closed);
     }
     STAYS_ON((void)0);
@@ -460,7 +461,7 @@ class S2idleKeepGpu(unittest.TestCase):
             for name in (
                 "nv_rs_sleep_save_vram_set",
                 "nv_rs_pm_running", "nv_rs_pm_session_alive", "nv_rs_pm_save_state", "nv_rs_pm_target",
-                "nv_rs_pm_can_save", "nv_rs_pmops_prepare", "nv_rs_pm_stays_on", "nv_rs_pm_saved",
+                "nv_rs_pm_can_save", "nv_rs_pm_stays_on", "nv_rs_pm_raw_compr_busy", "nv_rs_pmops_prepare", "nv_rs_pm_saved",
                 "nv_rs_pm_power_on_saved", "nv_rs_pm_restore_saved", "nv_rs_pm_resume_saved",
                 "nv_rs_pm_restart_later", "nv_rs_pm_resume_last", "nv_rs_pmops_complete", "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_asleep",
                 "nv_rs_pm_restart_one", "nv_rs_pm_turn", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",

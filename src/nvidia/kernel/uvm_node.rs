@@ -16786,15 +16786,15 @@ mod tests {
             (5, GPU, 0x11, status::OK),
         ] {
             let mem = pin(handle, gpu, pte_kind);
-            assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(expected));
+            assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &attrs), Ok(expected));
             if expected == status::NOT_SUPPORTED {
                 assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, &attrs), Ok(expected));
-                assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &block), Ok(status::OK));
+                assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &block), Ok(status::OK));
                 let mut v2 = tree_with_root(GPU);
                 v2.token = token + 1;
                 v2.ga10x_leaf = true;
                 page_trees.push(v2);
-                assert_eq!(backend.external_alloc_access(token + 1, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+                assert_eq!(backend.external_alloc_access(token + 1, BASE, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
             }
             assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
         }
@@ -16808,14 +16808,14 @@ mod tests {
                     for kind in (1..=5).chain(0xa..=0xe) {
                         let mem = pin(0x100 + u32::from(kind), PEER, kind);
                         let denied = Ok(status::NOT_SUPPORTED);
-                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), denied);
+                        assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &attrs), denied);
                         assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, &attrs), denied);
                         assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
-                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &block), Ok(status::OK));
+                        assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &block), Ok(status::OK));
                     }
                     for (handle, owner, kind) in [(6, GPU, 1), (7, PEER, 6), (8, PEER, 8), (9, PEER, 9)] {
                         let mem = pin(handle, owner, kind);
-                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+                        assert_eq!(backend.external_alloc_access(token, BASE, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
                     }
                 });
             });

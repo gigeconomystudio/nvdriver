@@ -996,6 +996,26 @@ static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
            nv_rs_pm_session_alive(pdev, owner) && nv_rs_ga10x_sleep_supported(nv_rs_pdev_gpu_id(pdev));
 }
 
+/* Whether this suspend leaves the GPU running (s2idle_keep_gpu): suspend-to-idle does not cut its power, and a
+ * teardown would end the programs that use it. */
+static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    int keep = READ_ONCE(s2idle_keep_gpu);
+
+    return keep && nv_rs_pm_target() == PM_SUSPEND_TO_IDLE && nv_rs_pm_running(pdev, owner) &&
+           (keep == 2 ||
+            (power_supply_is_system_supplied() > 0 && /* a desktop has no AC adapter device and counts as supplied */
+             nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)))) &&
+           nv_rs_pm_session_alive(pdev, owner);
+}
+
+/* Neither save nor teardown preserves raw-mode compression state (stock divergence SD-109). */
+static int nv_rs_pm_raw_compr_busy(struct device *dev)
+{
+    dev_warn(dev, "system sleep refused: raw-mode compressible surfaces are live\n");
+    return -EBUSY;
+}
+
 #ifdef CONFIG_PM_SLEEP
 static int nv_rs_pmops_prepare(struct device *dev)
 {
@@ -1007,6 +1027,8 @@ static int nv_rs_pmops_prepare(struct device *dev)
     nv_rs_pm_gate_timeouts = nv_rs_gate_timeouts();
     if (!owner)
         return 1;
+    if (nv_rs_ga10x_raw_compr_live(nv_rs_pdev_gpu_id(pdev)) && !nv_rs_pm_stays_on(pdev, owner))
+        return nv_rs_pm_raw_compr_busy(dev);
     /* No device is suspended yet: a sleep that is refused here costs nothing. */
     if (READ_ONCE(s2idle_keep_gpu) == 2 && nv_rs_pm_target() > PM_SUSPEND_TO_IDLE && nv_rs_pm_running(pdev, owner) &&
         nv_rs_pm_session_alive(pdev, owner)) {
@@ -1042,19 +1064,6 @@ static int nv_rs_pmops_prepare(struct device *dev)
     return 1;
 }
 #endif
-
-/* Whether this suspend leaves the GPU running (s2idle_keep_gpu): suspend-to-idle does not cut its power, and a
- * teardown would end the programs that use it. */
-static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
-{
-    int keep = READ_ONCE(s2idle_keep_gpu);
-
-    return keep && nv_rs_pm_target() == PM_SUSPEND_TO_IDLE && nv_rs_pm_running(pdev, owner) &&
-           (keep == 2 ||
-            (power_supply_is_system_supplied() > 0 && /* a desktop has no AC adapter device and counts as supplied */
-             nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)))) &&
-           nv_rs_pm_session_alive(pdev, owner);
-}
 
 /* Saves the video memory and the GSP-RM state of a GPU (sleep_save_vram). When this fails the GPU is torn down as in
  * every other suspend. */
@@ -1339,8 +1348,7 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
      * keeps their compression state, so the sleep is refused whichever path it would take. */
     if (owner && nv_rs_ga10x_raw_compr_live(nv_rs_pdev_gpu_id(pdev))) {
         nv_rs_gate_open(dev);
-        dev_warn(dev, "system sleep refused: raw-mode compressible surfaces are live\n");
-        return -EBUSY;
+        return nv_rs_pm_raw_compr_busy(dev);
     }
     if (owner && nv_rs_pm_saved(pdev, owner, action == NV_RS_PM_ACTION_HIBERNATE)) {
         error = nv_rs_pm_enter_d3hot(pdev, false);
