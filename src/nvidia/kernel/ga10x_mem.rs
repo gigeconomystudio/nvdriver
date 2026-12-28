@@ -4368,13 +4368,21 @@ mod tests {
         assert_eq!(mem.alloc_lent_page(), None);
         assert!(mem.spill_add(lent, 3));
         assert!(!mem.in_lent_chunk(area));
+        // Stale words in the page and just past it: the fill zeroes the page's and leaves the next page's.
+        mem.wr32(lent, 0xdead_beef);
+        mem.wr32(lent + 0xffc, 0xdead_beef);
+        mem.wr32(lent + 0x1000, 0x1234_5678);
+        mem.wr32(0x1_0000, 0); // the window elsewhere
         // SAFETY: a fixture counter read; the kernel-unit tests run on one thread.
         let zeroed = unsafe { fixture_bar0_zero_words() };
         let page = mem.alloc_lent_page().unwrap();
         assert_eq!(page, lent);
         assert!(mem.in_lent_chunk(page));
         // SAFETY: as above.
-        assert_eq!(unsafe { fixture_bar0_zero_words() } - zeroed, 0x400, "the page is zeroed");
+        assert_eq!(unsafe { fixture_bar0_zero_words() } - zeroed, 0x400, "one page is zeroed");
+        assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), (lent >> 16) as u32, "through the window at the page");
+        assert_eq!((mem.rd32(lent), mem.rd32(lent + 0xffc)), (0, 0));
+        assert_eq!(mem.rd32(lent + 0x1000), 0x1234_5678);
         assert_eq!(mem.spill_used, 0x1000);
         // a chunk holding a table is not given back
         assert_eq!(mem.spill_take_empty(&[]), None);

@@ -1571,8 +1571,8 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 256u
 static bool gsp_regs_on;
-/* Words `nv_rs_ga10x_bar0_fill32` was asked to set to zero since the register window was last switched on; the fill
- * stores nothing. */
+/* Words `nv_rs_ga10x_bar0_fill32` was asked to set to zero since the register window was last switched on. The fill
+ * stores its value only in registers already read or written, so a test writes a word first to see it filled. */
 static u64 bar0_zero_words;
 u64 fixture_bar0_zero_words(void);
 u64 fixture_bar0_zero_words(void) { return bar0_zero_words; }
@@ -1817,11 +1817,13 @@ static u32 *gsp_reg(u64 offset)
 }
 int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 {
-    (void)offset;
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
         abort();
     }
+    for (unsigned i = 0; i < gsp_reg_count; i++)
+        if (gsp_reg_offsets[i] >= offset && gsp_reg_offsets[i] - offset < 4ull * count)
+            gsp_reg_values[i] = value;
     if (!value)
         bar0_zero_words += count;
     return 0;
