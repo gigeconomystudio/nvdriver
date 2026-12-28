@@ -1722,13 +1722,15 @@ impl Ga10xMem {
         None
     }
 
-    /// Returns pages of a lent chunk; false: `pa` is in none.
-    fn spill_free(&mut self, pa: u64, size: u64) -> bool {
-        let Some(ci) = self
-            .spill
+    fn spill_index(&self, pa: u64) -> Option<usize> {
+        self.spill
             .iter()
             .position(|c| c.base != 0 && pa >= c.base && pa - c.base < SPILL_CHUNK)
-        else {
+    }
+
+    /// Returns pages of a lent chunk; false: `pa` is in none.
+    fn spill_free(&mut self, pa: u64, size: u64) -> bool {
+        let Some(ci) = self.spill_index(pa) else {
             return false;
         };
         let c = &mut self.spill[ci];
@@ -2553,7 +2555,7 @@ impl Ga10xMem {
             return Err(EINVAL);
         }
         for i in 0..n {
-            match self.alloc(0x1000, 0x1000) {
+            match self.alloc_table_page() {
                 Some(p) => pd[i] = p,
                 None => {
                     for &p in pd[..i].iter() {
@@ -2707,6 +2709,13 @@ impl Ga10xMem {
     /// for instance blocks and USERD, which only the area holds.
     #[inline(never)]
     fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
+        let p = self.alloc_table_page()?;
+        self.record_or_free_vas_page(root, p).ok()
+    }
+
+    /// The caller records the page after successfully building the directory or table.
+    #[inline(never)]
+    fn alloc_table_page(&mut self) -> Option<u64> {
         // While a chunk is lent, a table takes an area page (the BAR1 window's or another) only above the reserve, and
         // the reserve only when no chunk has a page.
         let area_first = !self.any_lent() || self.int_free() >= self.inst_reserve() + 0x1000;
@@ -2717,11 +2726,7 @@ impl Ga10xMem {
         } else {
             self.alloc_lent_page().or_else(|| self.alloc_pt())
         };
-        let p = match p {
-            Some(p) => p,
-            None => self.alloc(0x1000, 0x1000)?,
-        };
-        self.record_or_free_vas_page(root, p).ok()
+        p.or_else(|| self.alloc(0x1000, 0x1000))
     }
 
     /// Room in the area page tables leave to instance blocks and USERD while chunks are lent: an eighth.
@@ -2740,9 +2745,29 @@ impl Ga10xMem {
         Some(pa)
     }
 
+    /// Only tracked tables can survive sleep in the client heap. Context buffers can change
+    /// after the copy, so keep refusing sleep while any of those pages are lent.
+    pub(crate) fn sleep_tables(&self, mut visit: impl FnMut(u64) -> bool) -> bool {
+        if self.spill_used == 0 {
+            return true;
+        }
+        let mut bytes = 0;
+        for entry in self.vas_pages.iter() {
+            for &pa in entry.pages.iter().chain(entry.detached.iter()) {
+                if self.in_lent_chunk(pa) {
+                    if !visit(pa) {
+                        return false;
+                    }
+                    bytes += 0x1000;
+                }
+            }
+        }
+        bytes == self.spill_used
+    }
+
     /// `pa` lies in a lent chunk.
     fn in_lent_chunk(&self, pa: u64) -> bool {
-        self.spill.iter().any(|c| c.base != 0 && pa >= c.base && pa - c.base < SPILL_CHUNK)
+        self.spill_index(pa).is_some()
     }
 
     /// Frees every 4 KiB page-table / directory page tracked in CPU RAM for `root` with zero PCIe
@@ -2952,7 +2977,7 @@ impl Ga10xMem {
     #[inline(never)]
     fn demote_2m_to_64k(&mut self, root: u64, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
-        let big_pt = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        let big_pt = self.alloc_table_page().ok_or(ENOMEM)?;
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let flags = low & !0x003f_ffff_ffff_ff00u64;
@@ -4372,7 +4397,7 @@ mod tests {
         mem.wr32(lent, 0xdead_beef);
         mem.wr32(lent + 0xffc, 0xdead_beef);
         mem.wr32(lent + 0x1000, 0x1234_5678);
-        mem.wr32(0x1_0000, 0); // the window elsewhere
+        mem.wr32(0x1_0000, 0xabcd); // same aperture offset, different VRAM page
         // SAFETY: a fixture counter read; the kernel-unit tests run on one thread.
         let zeroed = unsafe { fixture_bar0_zero_words() };
         let page = mem.alloc_lent_page().unwrap();
@@ -4383,6 +4408,7 @@ mod tests {
         assert_eq!(mem.regs.rd(PBUS_BAR0_WINDOW), (lent >> 16) as u32, "through the window at the page");
         assert_eq!((mem.rd32(lent), mem.rd32(lent + 0xffc)), (0, 0));
         assert_eq!(mem.rd32(lent + 0x1000), 0x1234_5678);
+        assert_eq!(mem.rd32(0x1_0000), 0xabcd);
         assert_eq!(mem.spill_used, 0x1000);
         // a chunk holding a table is not given back
         assert_eq!(mem.spill_take_empty(&[]), None);
@@ -4404,6 +4430,12 @@ mod tests {
         assert!(in_area.iter().all(|&p| !mem.in_lent_chunk(p)));
         assert_eq!(mem.int_free(), 0x2000);
         assert_eq!(mem.alloc_vas_page(root), Some(lent));
+        let mut saved = std::vec::Vec::new();
+        assert!(mem.sleep_tables(|pa| {
+            saved.push(pa);
+            true
+        }));
+        assert_eq!(saved, [lent]);
         assert_eq!(mem.int_free(), 0x2000);
         assert_eq!(mem.spill_take_empty(&[]), None);
         assert!(mem.free_tracked_vas_pages(root));
@@ -4412,10 +4444,24 @@ mod tests {
         assert_eq!(mem.spill_take_empty(&[]), Some(4));
         mem.pt_wc = false;
 
+        assert!(mem.spill_add(lent, 6));
+        let area = mem.alloc(0xf000, 0x1000).unwrap();
+        let mut params = [0; 0xb8];
+        let spilled_root = mem.vas_server_pdes(&mut params).unwrap();
+        assert_eq!(spilled_root, lent);
+        let pd0 = mem.find_pd0(spilled_root, SPLIT_VAS_START).unwrap();
+        mem.wr64(pd0, 1);
+        let big = mem.demote_2m_to_64k(spilled_root, pd0, 0).unwrap();
+        assert!(mem.in_lent_chunk(big));
+        assert!(mem.free_tracked_vas_pages(spilled_root));
+        mem.free(area, 0xf000);
+        assert_eq!(mem.spill_take_empty(&[]), Some(6));
+
         // With every lent chunk full, a table takes a reserve page.
         mem.register_vas_pages(root, &[]).unwrap();
         assert!(mem.spill_add(lent, 5));
         let full = mem.spill_alloc(SPILL_CHUNK, 0x1000).unwrap();
+        assert!(!mem.sleep_tables(|_| true));
         let in_area: std::vec::Vec<u64> = (0..13).map(|_| mem.alloc_vas_page(root).unwrap()).collect();
         assert!(in_area.iter().all(|&p| !mem.in_lent_chunk(p)));
         assert_eq!(mem.int_free(), 0x2000);

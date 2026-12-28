@@ -167,14 +167,14 @@ impl UsedPages {
 
     /// Finds the pages that are in use now, without an allocation, and returns their bytes. `None` when the programs
     /// made more allocations than [`Self::new`] left room for. The caller holds the RM API node's lock.
-    fn fill(&mut self, gpu_id: u32) -> Option<u64> {
+    fn fill(&mut self, g: &Ga10xGpu) -> Option<u64> {
         let Extent { base, last } = self.heap;
         let set = self.pages.0.as_mut_slice();
         page_set::clear(set);
         // SAFETY: the caller's lock; nothing here refers to the node.
         let found = unsafe {
             let mut seen = BackingSet::new(self.seen.0.as_mut_slice());
-            crate::rmapi_node::ga10x_visit_used_video(gpu_id, &mut seen, &mut |used| {
+            crate::rmapi_node::ga10x_visit_used_video(g.gpu_id, &mut seen, &mut |used| {
                 let (first, end) = (used.base.max(base), used.last.min(last));
                 first > end || page_set::insert(set, (first - base) / PAGE, (end - base) / PAGE)
             })
@@ -218,7 +218,7 @@ static RESERVED: Asleep = Asleep(core::cell::UnsafeCell::new(None));
 /// The bytes of the kernel side's area; `None` when the video memory cannot be saved.
 fn area_bytes(g: &Ga10xGpu) -> Option<u64> {
     let area = g.mem.int_top.saturating_sub(g.mem.int_floor);
-    (g.mem.client_last >= g.mem.client_base && is_active(g) && !g.mem.zero_fb && area != 0 && !g.mem.any_lent())
+    (g.mem.client_last >= g.mem.client_base && is_active(g) && !g.mem.zero_fb && area != 0)
         .then_some(area)
 }
 
@@ -240,7 +240,7 @@ pub(crate) fn reserve(gpu_id: u32) {
                 // under the lock: it is small, and the size of the save follows from it
                 let mut used = UsedPages::new(Extent { base: g.mem.client_base, last: g.mem.client_last })?;
                 let most = used.heap.last - used.heap.base + 1;
-                let client = (used.fill(gpu_id)? + MORE_BYTES).min(most).next_multiple_of(PAGE);
+                let client = (used.fill(g)? + MORE_BYTES).min(most).next_multiple_of(PAGE);
                 Some((used, client, area))
             });
             let Some(sizes) = sizes else {
@@ -282,7 +282,9 @@ pub(crate) fn outgrown(gpu_id: u32) -> bool {
     let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // SAFETY: the lock is held.
     match unsafe { &mut *RESERVED.0.get() } {
-        Some((id, saved)) if *id == gpu_id => saved.used.fill(gpu_id).is_none_or(|bytes| bytes > saved.client.bytes),
+        Some((id, saved)) if *id == gpu_id => crate::ga10x::get(gpu_id)
+            .and_then(|g| saved.used.fill(g))
+            .is_none_or(|bytes| bytes > saved.client.bytes),
         _ => false,
     }
 }
@@ -322,7 +324,7 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
     let reserved = take_reserved(g.gpu_id).filter(|s| s.area.bytes == area_bytes);
     let Saved { client, mut used, mut area, mut request, .. } = reserved.ok_or(ENOMEM)?;
     // this allocates nothing: the programs are frozen, and a failure here would end them
-    let bytes = used.fill(g.gpu_id).ok_or(ENOMEM)?;
+    let bytes = used.fill(g).ok_or(ENOMEM)?;
     ga10x_gsp::note(
         g.pci,
         b"sleep: used memory of the programs (bytes, runs, bytes reserved, bytes of the kernel side)\0",

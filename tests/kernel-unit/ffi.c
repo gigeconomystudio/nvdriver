@@ -1804,8 +1804,22 @@ bool fixture_gsp_reg_touched(u64 offset)
             return true;
     return false;
 }
+static u32 *gsp_reg(u64 offset);
+
+/* Keep PRAMIN keys separate from MMIO and resolve the selected 64 KiB window at access time. */
+static u64 gsp_key(u64 offset)
+{
+    if (offset < 0x700000 || offset >= 0x800000)
+        return offset;
+    u32 window = *gsp_reg(0x1700);
+    if (!window)
+        window = *gsp_reg(0x10fd40);
+    return (1ull << 63) + ((u64)window << 16) + (offset - 0x700000);
+}
+
 static u32 *gsp_reg(u64 offset)
 {
+    offset = gsp_key(offset);
     for (unsigned i = 0; i < gsp_reg_count; i++)
         if (gsp_reg_offsets[i] == offset)
             return &gsp_reg_values[i];
@@ -1821,6 +1835,7 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
         fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
         abort();
     }
+    offset = gsp_key(offset);
     for (unsigned i = 0; i < gsp_reg_count; i++)
         if (gsp_reg_offsets[i] >= offset && gsp_reg_offsets[i] - offset < 4ull * count)
             gsp_reg_values[i] = value;
