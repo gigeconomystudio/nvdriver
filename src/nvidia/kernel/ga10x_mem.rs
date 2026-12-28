@@ -2701,36 +2701,37 @@ impl Ga10xMem {
 
     /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
     /// else from the rest of the area: on a card whose BAR1 does not reach the area, a table outside the window is
-    /// read and written through the BAR0 window, which costs several register accesses for each entry. With the area
-    /// full it comes from a lent client-heap chunk (SD-102), written the same way: every client brings its own tables,
-    /// and stock places them anywhere in its heap.
+    /// read and written through the BAR0 window, which costs several register accesses for each entry. Once the area
+    /// is down to [`Self::inst_reserve`] while chunks are lent, it comes from a lent client-heap chunk (SD-102), written
+    /// the same way: every client brings its own tables, and stock places them anywhere in its heap. The reserve is
+    /// for instance blocks and USERD, which only the area holds.
     #[inline(never)]
     fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
         let p = match self.alloc_pt() {
             Some(p) => p,
-            None => match self.alloc_inner(0x1000, 0x1000, false, true, false) {
-                Some(p) => p,
-                None => self.alloc_lent_page()?,
-            },
+            None => {
+                let area_first = !self.any_lent() || self.int_free() >= self.inst_reserve() + 0x1000;
+                match area_first.then(|| self.alloc_inner(0x1000, 0x1000, false, true, false)).flatten() {
+                    Some(p) => p,
+                    None => match self.alloc_lent_page() {
+                        Some(p) => p,
+                        None => self.alloc(0x1000, 0x1000)?,
+                    },
+                }
+            }
         };
         self.record_or_free_vas_page(root, p).ok()
     }
 
-    /// A zeroed 4 KiB page of a lent chunk, for a page table the full area cannot take; `None` (logged) when no chunk
-    /// has one either.
+    /// Room in the area page tables leave to instance blocks and USERD while chunks are lent: an eighth.
+    pub fn inst_reserve(&self) -> u64 {
+        ((self.int_pages as u64) << 12) / 8
+    }
+
+    /// A zeroed 4 KiB page of a lent chunk, for a page table; `None` when no chunk has one.
     #[inline(never)]
     fn alloc_lent_page(&mut self) -> Option<u64> {
-        let Some(pa) = self.spill_alloc(0x1000, 0x1000) else {
-            crate::ga10x_gsp::error(
-                self.regs.0,
-                b"kernel-side video memory full (in use, wanted, lent in use, chunks lent)\0",
-                self.int_used,
-                0x1000,
-                self.spill_used,
-                self.spill.iter().filter(|c| c.base != 0).count() as u64,
-            );
-            return None;
-        };
+        let pa = self.spill_alloc(0x1000, 0x1000)?;
         if self.fill(pa, 0, 0x1000).is_err() {
             self.free(pa, 0x1000);
             return None;
@@ -4353,7 +4354,7 @@ mod tests {
         crate::ga10x_gsp::free(mem.map.cast());
     }
 
-    /// With the area full, a page table comes from a lent chunk, zeroed; with none lent it is refused.
+    /// A lent chunk gives a page table a zeroed page; with none lent it has none.
     #[test]
     fn a_page_table_takes_a_lent_chunk_once_the_area_is_full() {
         // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
@@ -4375,6 +4376,26 @@ mod tests {
         assert_eq!(mem.spill_used, 0);
         mem.free(area, 0x1_0000);
         assert_eq!(mem.spill_take_empty(&[]), Some(3));
+
+        // A VA space's tables: from the area down to its reserve for instance blocks and USERD (two pages here) while
+        // a chunk is lent, then from the chunk, and from the reserve only when no chunk has room. All are freed with
+        // the root.
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[]).unwrap();
+        assert_eq!(mem.inst_reserve(), 0x2000);
+        assert!(mem.spill_add(lent, 4));
+        let in_area: std::vec::Vec<u64> = (0..13).map(|_| mem.alloc_vas_page(root).unwrap()).collect();
+        assert!(in_area.iter().all(|&p| !mem.in_lent_chunk(p)));
+        assert_eq!(mem.int_free(), 0x2000);
+        assert_eq!(mem.alloc_vas_page(root), Some(lent));
+        assert_eq!(mem.int_free(), 0x2000);
+        let _ = mem.spill_take_all();
+        assert!(mem.alloc_vas_page(root).is_some());
+        assert_eq!(mem.int_free(), 0x1000);
+        assert!(mem.spill_add(lent, 5));
+        mem.spill_alloc(0x1000, 0x1000).unwrap();
+        assert!(mem.free_tracked_vas_pages(root));
+        assert_eq!(mem.int_free(), 0xf000);
         mem.fini();
         // SAFETY: as above.
         unsafe { fixture_gsp_regs(false) };
