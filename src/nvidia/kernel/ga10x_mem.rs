@@ -2851,26 +2851,6 @@ impl Ga10xMem {
         Some(pa)
     }
 
-    /// Only tracked tables can survive sleep in the client heap. Context buffers can change
-    /// after the copy, so keep refusing sleep while any of those pages are lent.
-    pub(crate) fn sleep_tables(&self, mut visit: impl FnMut(u64) -> bool) -> bool {
-        if self.spill_used == 0 {
-            return true;
-        }
-        let mut bytes = 0;
-        for entry in self.vas_pages.iter() {
-            for &pa in entry.pages.iter().chain(entry.detached.iter()) {
-                if self.in_lent_chunk(pa) {
-                    if !visit(pa) {
-                        return false;
-                    }
-                    bytes += 0x1000;
-                }
-            }
-        }
-        bytes == self.spill_used
-    }
-
     /// `pa` lies in a lent chunk.
     fn in_lent_chunk(&self, pa: u64) -> bool {
         self.spill_index(pa).is_some()
@@ -4542,12 +4522,6 @@ mod tests {
         assert!(in_area.iter().all(|&p| !mem.in_lent_chunk(p)));
         assert_eq!(mem.int_free(), 0x2000);
         assert_eq!(mem.alloc_vas_page(root), Some(lent));
-        let mut saved = std::vec::Vec::new();
-        assert!(mem.sleep_tables(|pa| {
-            saved.push(pa);
-            true
-        }));
-        assert_eq!(saved, [lent]);
         assert_eq!(mem.int_free(), 0x2000);
         assert_eq!(mem.spill_take_empty(&[]), None);
         assert!(mem.free_tracked_vas_pages(root));
@@ -4573,7 +4547,6 @@ mod tests {
         mem.register_vas_pages(root, &[]).unwrap();
         assert!(mem.spill_add(lent, 5));
         let full = mem.spill_alloc(SPILL_CHUNK, 0x1000).unwrap();
-        assert!(!mem.sleep_tables(|_| true));
         let in_area: std::vec::Vec<u64> = (0..13).map(|_| mem.alloc_vas_page(root).unwrap()).collect();
         assert!(in_area.iter().all(|&p| !mem.in_lent_chunk(p)));
         assert_eq!(mem.int_free(), 0x2000);
