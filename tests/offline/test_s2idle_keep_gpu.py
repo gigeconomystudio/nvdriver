@@ -307,7 +307,10 @@ int main(void) {
         assert(nv_rs_pmops_prepare(&pdev.dev) == -EBUSY && !asleep && teardowns == 0 && !gate_closed);
         assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && !asleep && teardowns == 0 && !gate_closed);
     }
-    STAYS_ON((void)0);
+    /* on AC s2idle_keep_gpu=1 would keep it on, but it can be unplugged before .suspend: refused before any teardown */
+    reset();
+    assert(nv_rs_pmops_prepare(&pdev.dev) == -EBUSY && teardowns == 0 && !gate_closed);
+    STAYS_ON(s2idle_keep_gpu = 2; in_use = false; supplied = 0);
     compressed = false;
     /* a GPU whose GSP-RM cannot save itself is not prepared either */
     reset(); sleep_save_vram = 1; unsupported = true; quiesces = 0;

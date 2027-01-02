@@ -1646,7 +1646,8 @@ Existing entries keep their original numbers.
   When the scrubber is down, the synchronous path does the same: `scrub_video_memory_for_kind` refuses the
   compressible kind and `video_memory` downgrades. The GSP-RM sessions of `gsp_bringup` keep compression when their
   scrubber has a BAR1 scratch window.
-- **nvdriver (`ga10x_raw_compr=1`):** at each publish of the facts the kernel asks GSP-RM's static config
+- **nvdriver (`ga10x_raw_compr=1`):** at each publish of the facts without live compressible surfaces (with them the
+  earlier answer stays) the kernel asks GSP-RM's static config
   (`Ga10xGpu::probe_raw_compr`, logged as `raw compression: (on, status, flags, compression page)`). When it is raw
   mode, not 1:1, with compbit backing and a 64 KiB compression page (`MemsysCompr::raw_mode_usable`; nvdriver aligns
   compressible allocations to 64 KiB, stock to `comprPageSize`), `GpuFacts::raw_compr` is set and:
@@ -1662,8 +1663,10 @@ Existing entries keep their original numbers.
     same for the owner GPU (`make_pte_4k_kind` carries the comptagline of its kind word).
   - refused with NOT_SUPPORTED where stock would map the surface with its kind but nvdriver can only give a PITCH view:
     CPU/BAR1 `RM_MAP_MEMORY` (`memory::raw_compr_no_cpu_view`), dma-buf export, and a peer GPU's UVM map. RM peer maps
-    were already refused. System sleep is refused (EBUSY) while such surfaces live (`sleep_copy::sleep`), and no
-    idle sleep starts (`nv_rs_ga10x_idle_blockers`). Eviction already skips compressible kinds.
+    were already refused. System sleep is refused (EBUSY) while such surfaces live, in `.prepare` before any GPU
+    suspends (`nv_rs_pmops_prepare`, again in `nv_rs_pm_system_suspend` and `sleep_copy::sleep`). Only a
+    suspend-to-idle with `s2idle_keep_gpu=2` proceeds: with 1 the GPU stays on only on AC power, which can be lost
+    after `.prepare`. No idle sleep starts (`nv_rs_ga10x_idle_blockers`). Eviction already skips compressible kinds.
   Observed [O] on an RTX 3090 (580 GSP-RM): the probe reads raw mode, compbit backing, 64 KiB pages. CUDA
   `CU_MEM_ALLOCATION_COMP_GENERIC` handles come back compressed as on stock (`cuMemGetAllocationPropertiesFromHandle`
   GENERIC, `EnabledNoPlc` UVM maps taking kind 0x09); 18 GiB written compressed reads back what was written, and the

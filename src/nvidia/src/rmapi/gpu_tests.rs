@@ -32143,7 +32143,9 @@ mod pr10_tests {
             }
             node.classes.memory.unpin_object(pin, &mut os, &mut eng);
             if kept {
-                assert!(matches!(eng.async_scrubs.as_slice(), [(gpu, _, 0x20_0000)] if *gpu == gpu_id));
+                assert!(
+                    matches!(eng.async_scrubs.as_slice(), [(gpu, _, 0x20_0000)] if *gpu == gpu_id)
+                );
             }
             let expect: &[(u32, bool)] = if kept {
                 &[(gpu_id, true), (gpu_id, false)]

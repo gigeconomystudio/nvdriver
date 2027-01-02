@@ -1155,7 +1155,10 @@ static int nv_rs_pmops_prepare(struct device *dev)
     nv_rs_pm_gate_timeouts = nv_rs_gate_timeouts();
     if (!owner)
         return 1;
-    if (nv_rs_ga10x_raw_compr_live(nv_rs_pdev_gpu_id(pdev)) && !nv_rs_pm_stays_on(pdev, owner))
+    /* Only s2idle_keep_gpu=2 keeps the GPU on whatever the power source is. With 1, AC power lost before .suspend would
+     * refuse the sleep there, when another GPU may have ended its programs already. */
+    if (nv_rs_ga10x_raw_compr_live(nv_rs_pdev_gpu_id(pdev)) &&
+        !(READ_ONCE(s2idle_keep_gpu) == 2 && nv_rs_pm_stays_on(pdev, owner)))
         return nv_rs_pm_raw_compr_busy(dev);
     /* No device is suspended yet: a sleep that is refused here costs nothing. */
     if (READ_ONCE(s2idle_keep_gpu) == 2 && nv_rs_pm_target() > PM_SUSPEND_TO_IDLE && nv_rs_pm_running(pdev, owner) &&

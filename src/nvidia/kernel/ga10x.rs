@@ -1741,7 +1741,12 @@ impl Ga10xGpu {
     #[inline(never)]
     pub(crate) fn probe_raw_compr(&mut self) {
         use nv_rs_core::gpu::raw_compr::{CMD_MEMSYS_GET_STATIC_CONFIG, MemsysCompr, STATIC_CONFIG_BYTES};
-        // A reopen keeps the count of surfaces that are still live, and the CPU-zero mark.
+        // A reopen with live surfaces keeps the configuration they were granted under, which does not change while this
+        // GSP-RM runs: their mappings and refusals depend on it, and a failed control must not clear it.
+        if self.raw_compr.surfaces != 0 {
+            return;
+        }
+        // The CPU-zero mark stays.
         (self.raw_compr.usable, self.raw_compr.page_size) = (false, 0);
         // SAFETY: reads a module parameter.
         if !unsafe { nv_rs_ga10x_raw_compr_enabled() } || self.mem.v3 || self.mem.zero_fb {
@@ -9572,6 +9577,23 @@ mod tests {
             therm_pol_state: ht::PROBE_UNSUPPORTED,
             ..pending_thermal_limits()
         }
+    }
+
+    /// The host fixture has `ga10x_raw_compr=0`, so a probe that runs ends with raw mode off, as a failed one does.
+    #[test]
+    fn a_reopen_probe_keeps_the_raw_mode_of_live_surfaces() {
+        ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            with_test_control_gpu(1, gsp, || {
+                let g = get(1).unwrap();
+                g.raw_compr = RawCompr { usable: true, page_size: 0x1_0000, surfaces: 1, cpu_zeroed: true };
+                g.probe_raw_compr();
+                assert_eq!((g.raw_compr.usable, g.raw_compr.page_size), (true, 0x1_0000));
+                g.raw_compr.surfaces = 0;
+                g.probe_raw_compr();
+                assert_eq!((g.raw_compr.usable, g.raw_compr.page_size), (false, 0));
+                assert!(g.raw_compr.cpu_zeroed);
+            });
+        });
     }
 
     #[test]
